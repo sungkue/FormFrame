@@ -137,15 +137,21 @@ fn with_notes(mut response: J, notes: Vec<J>) -> R<J> {
 /// write instead of a parser error.
 fn input_file_hint(given: &Path, op: Option<&str>) -> String {
     let field = op
-        .and_then(op_schema)
-        .and_then(|s| {
-            s["required"]
+        .and_then(|name| match ops::lookup(name)? {
+            ops::Op::Builtin(spec) => spec
+                .schema
+                .required
+                .iter()
+                .copied()
+                .find(|k| ops::INPUT_FIELDS.contains(k))
+                .map(str::to_owned),
+            ops::Op::Ext(h) => h.spec().schema["required"]
                 .list()
                 .ok()?
                 .iter()
                 .filter_map(|k| k.s().ok())
                 .find(|k| ops::INPUT_FIELDS.contains(k))
-                .map(str::to_owned)
+                .map(str::to_owned),
         })
         .unwrap_or_else(|| "model".into());
     let op = op.unwrap_or("<op>");
@@ -170,19 +176,8 @@ fn op_schema(op: &str) -> Option<J> {
     }
 }
 /// `formframe <op> --help`: what to supply and where the rest is, not the schema.
-fn op_usage(op: &str, schema: &J) -> String {
-    let required: Vec<&str> = schema["required"]
-        .list()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|k| k.s().ok())
-        .filter(|k| *k != "op")
-        .collect();
-    let dry = if schema["properties"]["dry_run"] != J::Null {
-        " [--dry-run]"
-    } else {
-        ""
-    };
+fn op_usage_parts(op: &str, required: &[&str], has_dry_run: bool) -> String {
+    let dry = if has_dry_run { " [--dry-run]" } else { "" };
     let mut out = format!(
         "formframe {op} [--auto-start|--standalone]{dry} [--json] JOB.json|-\n  required: {}\n",
         if required.is_empty() {
@@ -205,15 +200,25 @@ fn op_usage(op: &str, schema: &J) -> String {
     ));
     out
 }
+fn op_usage(op: &str, schema: &J) -> String {
+    let required: Vec<&str> = schema["required"]
+        .list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|k| k.s().ok())
+        .filter(|k| *k != "op")
+        .collect();
+    op_usage_parts(op, &required, schema["properties"]["dry_run"] != J::Null)
+}
 /// `--renderer` goes into a job whose op schema takes `renderer` and that sets none.
 fn with_renderer(job: &mut J, mode: Option<&str>) {
     if let Some(mode) = mode
         && job["renderer"] == J::Null
-        && job["op"]
-            .s()
-            .ok()
-            .and_then(op_schema)
-            .is_some_and(|s| s["properties"]["renderer"] != J::Null)
+        && job["op"].s().ok().is_some_and(|op| match ops::lookup(op) {
+            Some(ops::Op::Builtin(spec)) => spec.has_field("renderer"),
+            Some(ops::Op::Ext(h)) => h.spec().schema["properties"]["renderer"] != J::Null,
+            None => false,
+        })
     {
         job["renderer"] = st(mode);
     }
@@ -478,26 +483,44 @@ Examples:
             );
             return Ok(());
         }
-        let schema = discovery::schema();
         if let Some(op) = args.first().filter(|s| !s.starts_with('-'))
-            && let Some(mut spec) = op_schema(op)
+            && let Some(found) = ops::lookup(op)
         {
             if args.iter().any(|a| a == "--schema") {
-                if spec["$defs"] == J::Null {
-                    let schema = ext::job_schema();
-                    let defs = discovery::shake_defs(&[&spec], schema["$defs"].obj()?);
-                    if !defs.obj()?.is_empty() {
-                        spec["$defs"] = defs;
+                if let Some(mut spec) = op_schema(op) {
+                    if spec["$defs"] == J::Null {
+                        let schema = ext::job_schema();
+                        let defs = discovery::shake_defs(&[&spec], schema["$defs"].obj()?);
+                        if !defs.obj()?.is_empty() {
+                            spec["$defs"] = defs;
+                        }
+                    }
+                    println!("{}", spec.dump());
+                }
+            } else {
+                match found {
+                    ops::Op::Builtin(spec) => {
+                        let required: Vec<&str> = spec
+                            .schema
+                            .required
+                            .iter()
+                            .copied()
+                            .filter(|k| *k != "op")
+                            .collect();
+                        println!(
+                            "{}",
+                            op_usage_parts(op, &required, spec.has_field("dry_run"))
+                        );
+                    }
+                    ops::Op::Ext(h) => {
+                        println!("{}", op_usage(op, &h.spec().schema));
                     }
                 }
-                println!("{}", spec.dump());
-            } else {
-                println!("{}", op_usage(op, &spec));
             }
             return Ok(());
         }
         if args.iter().any(|s| s == "--json") {
-            println!("{}", schema["x-cli"].dump())
+            println!("{}", crate::spec::shared::CLI_SPEC.to_j().dump())
         } else {
             println!(
                 "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n{PHOTO_HELP}  formframe init (print agent instructions only)  |  formframe guide (CLI usage)\n  jobs: --dry-run shows recommendations, --prefer speed|quality applies one before --override\n  --summary FILE for shot, make-model or make-model eval: save full JSON, print summary\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--compact|--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]  |  {}\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Jobs automatically share one daemon. --pipe and FORMFRAME_PIPE are legacy aliases. --standalone and stream use the same daemon.\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (at least 256), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 0 = no idle expiry), FORMFRAME_CACHE_MB (one shared RAM cache in MiB, default 25% of physical RAM or 220 MB if unavailable, 0 disables asset caching. GPU residency is subject to separate VRAM limits. See job-list result.cache.shared_budget_bytes), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json",
@@ -507,12 +530,12 @@ Examples:
                     .collect::<Vec<_>>()
                     .join("  |  ")
             );
-            println!("  {}", schema["x-cli"]["stream"].s()?);
-            let mut cmds: Vec<String> = schema["$defs"]
-                .obj()?
-                .keys()
-                .filter_map(|k| k.strip_prefix("op_").map(str::to_owned))
+            println!("  {}", crate::spec::shared::CLI_STREAM_HELP);
+            let mut cmds: Vec<String> = crate::spec::OPS
+                .iter()
+                .map(|op| op.name.to_owned())
                 .collect();
+            cmds.sort();
             if let Some(reg) = ext::current() {
                 for h in reg.ops() {
                     let s = h.spec().op;

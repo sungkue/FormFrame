@@ -940,8 +940,7 @@ fn step_run(
     }
     // batch-level marks reach every op that takes marks; the step's own entries win
     if let Ok(shared) = action["marks"].obj()
-        && crate::validate::op_schema(&op)
-            .is_ok_and(|(spec, _)| spec["properties"]["marks"] != J::Null)
+        && crate::spec::find_op(&op).is_some_and(|s| s.has_field("marks"))
     {
         let mut marks = shared.clone();
         marks.extend(step["marks"].obj().cloned().unwrap_or_default());

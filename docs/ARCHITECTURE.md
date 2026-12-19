@@ -47,8 +47,9 @@
 - `src/autotune.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — `shot` CLI layer: `--override` fragments over a read-only scene, `--scope` outputs, `--final`, `--out-patch`, `--allow`, the `explore` sweep sheet with `--pick-cell`; first-frame probe numbers (codes only for limits the request gives in `probe_thresholds`), GLSL uniform reflection and shader check, and the contract types they share.
 - `src/tx.rs` — Motion-edit checkpoints (`DeltaSnapshot`, `TxStore`) and `undo`.
 - `src/json.rs`, `src/math.rs`, `src/image.rs`, `src/tracks.rs`, `src/timeline.rs` — Core value types: JSON `J`, vectors/quaternions/matrices, RGB image and PNG writer, 2D/3D track tables (`.npy`), time maps and easing.
-- `src/ops.rs` — Built-in op table `OPS`: one `OpDef` row per op (domain, `OpMeta`, executor with its dry-run preview and undo rules, scheduling, batch defaults, input checks, hook fields, camera output). `ops::lookup` resolves a name to a built-in row or a registered extension op for dispatch, validation, discovery and batch planning. Also the list of top-level path fields and manifest relative-path resolution.
-- `src/validate.rs` — Schema-driven request validation (`additionalProperties: false` via `OUT_DIR/job.schema.json`) and preflight input checks.
+- `src/spec/` (`mod.rs`, `modeling.rs`, `rigging.rs`, `motion.rs`, `lookdev.rs`, `cinematic.rs`, `pipeline.rs`, `shared.rs`, `docs.rs`, bootstrapped by `tools/bootstrap_spec.py`) — Forward single source of truth (SSOT) for all 42 built-in operations, 6 domains, presets, and `SchemaSpec` definitions. Emits `job.schema.json` losslessly (`emit_job_schema` / `emit_job_schema_pretty`) and verifies/syncs `AGENTS.md`, `docs/REFERENCE.md`, `docs/ARCHITECTURE.md`, and `job.schema.json` via `docs::check_docs_sync` and `docs::sync_docs_and_schema` (enforced by `tests/p1_doc_drift_gate.rs`).
+- `src/ops.rs` — Thin dispatch/lookup shim over `crate::spec::OPS` (`ops::lookup` resolves a name to a built-in `OpSpec` row or a registered extension op for dispatch, validation, discovery, and batch planning), plus top-level path fields and manifest relative-path resolution.
+- `src/validate.rs` + `src/bind.rs` — Precompiled zero-parse schema-driven request validation (`additionalProperties: false` directly from `src/spec/` without parsing `job.schema.json` at runtime) and preflight input checks / typed binding helpers.
 - [Server](../src/server.rs) handles shared IPC, concurrent jobs, per-path model loading and LRU eviction. Idle expiry is opt-in. The startup lock only covers cold starts.
 - `src/autostart.rs` — Detached daemon spawning + readiness synchronization (`CreateProcessW` + Win32 Event on Windows; `setsid` + marker file on Unix/macOS).
 - `src/jobs.rs` — Non-blocking async job queue, `job-wait` (`any: true`), cancellation cleanup, bounded history (`1,024..=4,096`).
@@ -121,6 +122,19 @@ The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GP
 - `src/system.rs` — Cross-platform memory budgets, child tracking/termination, CPU% measurement, Windows Job Object CPU cap (`DEFAULT_CPU_PCT=80`) & `trim_working_set`, Unix `getrusage`/`kill`.
 - `src/replay.rs` — Frame replay spooler (Win32 Cabinet LZMS compression on Windows; unlinked temp spool file on Unix/macOS).
 
+### OpSpec Domain & Operation Inventory
+
+<!-- BEGIN OPSPEC DOMAIN TABLE -->
+| Domain | Ops | Operations |
+|---|---|---|
+| `modeling` | 7 | `make-model`, `mesh-polish`, `retopo`, `bake-maps`, `assemble`, `mesh-qa`, `shape-diff` |
+| `rigging` | 2 | `rig`, `inspect` |
+| `motion` | 13 | `sync-check`, `triangulate`, `contact-detect`, `mirror-fix`, `game-timing`, `retarget`, `align`, `root-motion`, `clip-edit`, `calibrate-camera`, `silhouette-fit`, `sample`, `undo` |
+| `lookdev` | 7 | `shot`, `start`, `sheet`, `motion-sheet`, `compare`, `trails`, `shell` |
+| `cinematic` | 6 | `edit`, `framing-qa`, `beat-detect`, `sound`, `reference`, `overlay` |
+| `pipeline` | 7 | `batch`, `score`, `diff`, `job-status`, `job-wait`, `job-cancel`, `job-list` |
+<!-- END OPSPEC DOMAIN TABLE -->
+
 ---
 
 ## 3. Cross-Platform Compatibility Matrix
@@ -141,7 +155,7 @@ The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GP
 
 | Change | Owner | Check before merging |
 |---|---|---|
-| Add a built-in operation | [OPS and OpDef](../src/ops.rs) declare execution, preview, scheduling, batch outputs and side effects. Add the input definition and its reference to [the schema](../job.schema.json). | [Discovery](../tests/modular_discovery.rs) compares the actual operation sets. [Schema semantics](../tests/schema_semantics.rs) checks units, field summaries and result types. |
+| Add a built-in operation | Define the operation, `SchemaSpec`, and doc metadata once in `src/spec/` (`modeling`/`rigging`/`motion`/`lookdev`/`cinematic`/`pipeline.rs`) and register its row in `crate::spec::OPS` (`src/spec/mod.rs`). Run `formframe::spec::docs::sync_docs_and_schema` to update `job.schema.json`, `AGENTS.md`, `docs/REFERENCE.md`, and `docs/ARCHITECTURE.md` deterministically. | [Doc drift gate](../tests/p1_doc_drift_gate.rs) checks `src/spec/` parity against `job.schema.json` and all docs. [Discovery](../tests/modular_discovery.rs) compares the actual operation sets. [Schema semantics](../tests/schema_semantics.rs) checks units, field summaries and result types. |
 | Register an extension | [ExtensionRegistry](../src/ext.rs) owns registration. The first handler for a name takes precedence over later registrations and the built-in handler. Register under an existing discovery domain. | [Extension tests](../tests/open_core_extensions.rs) exercise overrides, template generation, validation, scene hooks and dispatch. |
 | Change a render rule | [Frame preparation](../src/shot/frames.rs) combines keyed lights at the absolute frame with emitter lights at the shot-relative index. [Views](../src/shot/views.rs) also resolves keyed lights for exported tracks. | Compare a nonzero start frame, a cut and an attached emitter across CPU and GPU. Preserve the light track's separate semantics. See [temporal continuity](../tests/temporal_continuity.rs) and [GPU coverage](../tests/gpu_renderer.rs). |
 | Change encoding or tool selection | [Media](../src/media.rs) selects the executables, caches tool identities and probes encoders. [Batch receipts](../src/batch.rs) use those same paths and identities. Each consumer owns its stream format and child lifetime. | Check the CPU and small-frame fallback, automatic hardware probing, explicit codec arguments and cache invalidation. Test a complete [cutscene](../examples/cutscene-vfx-batch.json) with FFmpeg. |

@@ -7,6 +7,7 @@ use crate::{
     math::*,
     model::{Model, World},
     shot_beats::Timeline,
+    spec::{AddlProps, SchemaSpec, TypeSpec},
     vfx::Clock,
 };
 use std::{
@@ -836,46 +837,65 @@ fn at_mut<'j>(j: &'j mut J, p: &[Seg]) -> &'j mut J {
     }
 }
 
-/// Annotation `k` of a schema node: on the node itself or on the `$defs` entry it refers to.
-fn note<'a>(s: &'a J, defs: &'a J, k: &str) -> &'a J {
-    match &s[k] {
-        J::Null => &deref(s, defs)[k],
-        x => x,
-    }
-}
-
-fn deref<'a>(mut s: &'a J, defs: &'a J) -> &'a J {
-    while let J::Str(r) = &s["$ref"] {
-        s = &defs[r.rsplit('/').next().unwrap_or("")];
+fn deref(mut s: &'static SchemaSpec) -> &'static SchemaSpec {
+    while let Some(r) = s.ref_name {
+        let key = r.rsplit('/').next().unwrap_or(r);
+        let next = if let Some(op) = key.strip_prefix("op_") {
+            crate::spec::find_op(op).map(|o| &o.schema)
+        } else {
+            crate::spec::find_facet(key)
+        };
+        match next {
+            Some(target) => s = target,
+            None => return &SchemaSpec::EMPTY,
+        }
     }
     s
 }
 
-fn branches(s: &J) -> impl Iterator<Item = &J> {
-    ["allOf", "oneOf", "anyOf"]
-        .into_iter()
-        .flat_map(move |k| s[k].list().unwrap_or(&[]))
+/// `x-time` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_time(s: &'static SchemaSpec) -> Option<&'static str> {
+    s.x_time.or_else(|| deref(s).x_time)
+}
+
+/// `x-pos` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_pos(s: &'static SchemaSpec) -> bool {
+    s.x_pos || deref(s).x_pos
+}
+
+/// `x-span` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_span(s: &'static SchemaSpec) -> &'static [&'static str] {
+    if !s.x_span.is_empty() {
+        s.x_span
+    } else {
+        deref(s).x_span
+    }
+}
+
+fn branches(s: &'static SchemaSpec) -> impl Iterator<Item = &'static SchemaSpec> {
+    s.all_of.iter().chain(s.one_of).chain(s.any_of)
 }
 
 /// Schema of property `k`, through `$ref` and `allOf`/`oneOf`/`anyOf` branches.
-fn prop<'a>(s: &'a J, defs: &'a J, k: &str) -> Option<&'a J> {
-    let s = deref(s, defs);
-    let p = &s["properties"][k];
-    if let J::Obj(_) = p {
+fn prop(s: &'static SchemaSpec, k: &str) -> Option<&'static SchemaSpec> {
+    let s = deref(s);
+    if let Some(p) = s.property(k) {
         return Some(p);
     }
-    if let Some(p) = branches(s).find_map(|b| prop(b, defs, k)) {
+    if let Some(p) = branches(s).find_map(|b| prop(b, k)) {
         return Some(p);
     }
-    let extra = &s["additionalProperties"];
-    matches!(extra, J::Obj(_)).then_some(extra)
+    match s.additional_properties {
+        AddlProps::Schema(extra) => Some(extra),
+        _ => None,
+    }
 }
 
-fn items<'a>(s: &'a J, defs: &'a J) -> Option<&'a J> {
-    let s = deref(s, defs);
-    match &s["items"] {
-        i @ J::Obj(_) => Some(i),
-        _ => branches(s).find_map(|b| items(b, defs)),
+fn items(s: &'static SchemaSpec) -> Option<&'static SchemaSpec> {
+    let s = deref(s);
+    match s.items {
+        Some(i) => Some(i),
+        None => branches(s).find_map(items),
     }
 }
 
@@ -998,11 +1018,13 @@ struct Found {
     pos: Vec<Vec<Seg>>,
 }
 
-fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
-    let sp = note(it, defs, "x-span").list().ok()?;
-    let key = |i: usize| sp.get(i).and_then(|k| k.s().ok());
-    let start = key(0)?;
-    let kind_of = |k: &str| parse_kind(note(prop(it, defs, k)?, defs, "x-time").s().ok()?);
+fn span(path: &[Seg], it: &'static SchemaSpec) -> Option<List> {
+    let sp = note_x_span(it);
+    if sp.is_empty() {
+        return None;
+    }
+    let start = *sp.first()?;
+    let kind_of = |k: &str| parse_kind(note_x_time(prop(it, k)?)?);
     let Some(Kind::At(clock, unit)) = kind_of(start) else {
         return None;
     };
@@ -1010,7 +1032,7 @@ fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
         Some(Kind::At(_, u) | Kind::Len(u)) => Some(u),
         _ => None,
     };
-    let end = match key(1) {
+    let end = match sp.get(1).copied() {
         None => End::Start,
         Some(k) => match k.strip_prefix('+') {
             Some(k) => End::Plus(k.to_owned(), unit_of(k)?),
@@ -1028,32 +1050,32 @@ fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
 
 /// Collects, guided by the request's own keys: strings at `x-time` fields, objects at `x-pos`
 /// fields, `x-span` lists, span fills.
-fn walk(v: &J, s: &J, defs: &J, path: &mut Vec<Seg>, f: &mut Found) {
-    if let J::Str(k) = note(s, defs, "x-time") {
+fn walk(v: &J, s: &'static SchemaSpec, path: &mut Vec<Seg>, f: &mut Found) {
+    if let Some(k) = note_x_time(s) {
         if let (J::Str(e), Some(kind)) = (v, parse_kind(k))
             && kind != Kind::Edit
         {
-            let int = deref(s, defs)["type"].s().ok() == Some("integer");
+            let int = deref(s).ty == TypeSpec::One("integer");
             f.slots.push(Slot::field(path.clone(), int, e, kind));
         }
         return;
     }
-    if *note(s, defs, "x-pos") != J::Null {
+    if note_x_pos(s) {
         if let J::Obj(_) = v {
             f.pos.push(path.clone());
         }
         return;
     }
-    let s = deref(s, defs);
+    let s = deref(s);
     match v {
         J::Arr(a) => {
-            let Some(it) = items(s, defs) else { return };
-            if let Some(l) = span(path, it, defs) {
+            let Some(it) = items(s) else { return };
+            if let Some(l) = span(path, it) {
                 if let End::Field(k, _) = &l.end
-                    && let Some(p) = prop(it, defs, k)
-                    && let Some(kind) = note(p, defs, "x-time").s().ok().and_then(parse_kind)
+                    && let Some(p) = prop(it, k)
+                    && let Some(kind) = note_x_time(p).and_then(parse_kind)
                 {
-                    let int = deref(p, defs)["type"].s().ok() == Some("integer");
+                    let int = deref(p).ty == TypeSpec::One("integer");
                     for (i, x) in a.iter().enumerate() {
                         let Ok(e) = x[l.start.as_str()].s() else {
                             continue;
@@ -1077,15 +1099,15 @@ fn walk(v: &J, s: &J, defs: &J, path: &mut Vec<Seg>, f: &mut Found) {
             }
             for (i, x) in a.iter().enumerate() {
                 path.push(Seg::I(i));
-                walk(x, it, defs, path, f);
+                walk(x, it, path, f);
                 path.pop();
             }
         }
         J::Obj(o) => {
             for (k, x) in o {
-                if let Some(p) = prop(s, defs, k) {
+                if let Some(p) = prop(s, k) {
                     path.push(Seg::K(k.clone()));
-                    walk(x, p, defs, path, f);
+                    walk(x, p, path, f);
                     path.pop();
                 }
             }
@@ -1206,9 +1228,13 @@ pub fn resolve(j: &J, mode: Mode, load: &dyn Fn(&Path) -> R<Arc<Model>>) -> R<Op
         None
     };
     let j = prepared.as_ref().unwrap_or(j);
-    let (spec, defs) = crate::validate::op_schema(op)?;
+    let Some(op_spec) = crate::spec::find_op(op) else {
+        return fail(&format!(
+            "unknown operation '{op}'; run: formframe tool index"
+        ));
+    };
     let mut found = Found::default();
-    walk(j, spec, defs, &mut vec![], &mut found);
+    walk(j, &op_spec.schema, &mut vec![], &mut found);
     if prepared.is_some() {
         for key in ["layers", "camera", "report_at"] {
             graphics_slots(
