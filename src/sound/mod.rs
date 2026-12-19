@@ -1670,9 +1670,15 @@ fn layer(c: &Ctx, l: &J, i: usize, notes: &mut Notes) -> R<(Layer, ReverbSends, 
     };
     let follow = match follow_label {
         Some(lb) if trig.is_empty() => {
+            let boom = match l["space"]["sonic_boom"] {
+                J::Null => l["preset"].s().ok() == Some("turbulent_jet"),
+                J::Bool(on) => on,
+                _ => return fail(&format!("{at}.space.sonic_boom: expected boolean")),
+            };
             let path = c.scene.follow(
                 lb,
                 &space,
+                boom,
                 c.sr,
                 c.known.map_or(0, |d| (d * c.sr).round() as usize),
             );
@@ -3009,7 +3015,7 @@ impl<'p> Voice<'p> {
             if ch == 2 {
                 self.blk = self.blk.max(x[1].abs());
             }
-            let (y, sd) = self.ear.tick(x, ch);
+            let (y, sd) = self.ear.tick(x, ch, self.pos, g);
             let (gl, gr) = (self.pan[0].next(), self.pan[1].next());
             let v = if ch == 1 {
                 [y[0] * gl, y[0] * gr]

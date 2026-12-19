@@ -56,9 +56,24 @@ const STAGE_FIELDS: [&str; 13] = [
     "pbr",
 ];
 
+/// Physical shots inherit photographic defaults. Keep diagnostic and authored looks exact.
+pub(crate) fn photographic(j: &J) -> bool {
+    (j["render_profile"].s().ok() == Some("cinematic")
+        || (j["quality"].s().ok() == Some("high") && j["pbr"] == J::Bool(true)))
+        && j["auto"] != J::Bool(false)
+        && j["pbr"] != J::Bool(false)
+        && j["quality"].s().ok() != Some("fast")
+        && j["lighting"].s().ok() != Some("legacy")
+        && j["default_lights"] != J::Bool(false)
+        && j["tonemap"] != J::Bool(false)
+        && ["look_preset", "npr", "outline", "passes"]
+            .iter()
+            .all(|k| j[*k] == J::Null)
+}
+
 impl AutoSwitch {
     /// `j["auto"]` of `j`, the shot job as the request wrote it (before its look_preset is merged: a preset's values
-    /// are not the request's). Absent or `false`: all off. `true`: every component. An object names them: `camera`
+    /// are not the request's). Absent: meter photographic shots only. `false`: all off. `true`: every component. An object names them: `camera`
     /// bool (true), `stage` "studio" | "exterior" | bool (true = "studio"), `exposure` bool |
     /// {"band", "meter_frame"} (true), or "temporal" for adaptive gain over a GPU shot. A component applies only where the job leaves it open:
     /// - camera: none of `camera_keys`, `follow_actor`, `follow_bone`, `coverage`, `camera_mode: "first_person"`,
@@ -79,6 +94,7 @@ impl AutoSwitch {
     fn resolve(j: &J, report: bool) -> R<Self> {
         let auto = &j["auto"];
         let (camera, stage, exposure) = match auto {
+            J::Null if photographic(j) => (&J::Bool(false), &J::Bool(false), &J::Null),
             J::Null | J::Bool(false) => return Ok(Self::default()),
             J::Bool(true) => (&J::Null, &J::Null, &J::Null),
             J::Obj(_) => (&auto["camera"], &auto["stage"], &auto["exposure"]),
@@ -237,7 +253,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_is_off_unless_the_request_writes_it() -> R<()> {
+    fn photo_defaults_respect_authored_exposure() -> R<()> {
+        let mut j = job(r#"{"render_profile":"cinematic"}"#);
+        let a = AutoSwitch::parse(&j)?;
+        assert!(a.exposure.is_some() && !a.camera && a.stage.is_none());
+        j["light_keys"] = job(r#"[{"exposure":0.5}]"#);
+        assert!(AutoSwitch::parse(&j)?.exposure.is_none());
+        j["light_keys"] = J::Null;
+        j["auto"] = J::Bool(false);
+        assert!(!photographic(&j));
+        assert!(AutoSwitch::parse(&j)?.exposure.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_is_off_for_plain_jobs_unless_requested() -> R<()> {
         assert_eq!(
             AutoSwitch::parse(&job(r#"{"op":"shot"}"#))?,
             AutoSwitch::default()

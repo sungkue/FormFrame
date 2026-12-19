@@ -6,6 +6,18 @@ Create 3D models, rig and animate characters, simulate physics, render shots wit
 
 ![Source motion and the rendered character side by side](docs/showcase-mocap-compare.gif)
 
+## Free Core and paid Pro
+
+**Photoreal rendering, terrain, instancing and actor paths are included in Core.** It supports static GLB scenes with camera motion. Check [Path hardware and runtime requirements](docs/GUIDE.md) first. This comparison covers current source. Older releases may differ.
+
+| Task | Free Core | Paid Pro module |
+|---|---|---|
+| Space | Flight paths, lighting and shaders | **Cosmos** simulates mutual gravity and renders black-hole lensing and planetary rings. |
+| Physics | Particles, 2D fluid, [2.5D ground mist and smoke](docs/FLUID_25D.md) and sway | **Terra FSI** couples bodies and water, including buoyancy and waves. |
+| Short video | Camera, animation, lighting and editing tools | **Shortform** provides four guides for AI agents in builds that include the guides. |
+
+Pro requires a separate binary and the relevant module entitlement. [Ask about availability and pricing](mailto:skue1004@gmail.com?subject=FormFrame%20Pro) · [Separate engine licensing](LICENSE-COMMERCIAL.md)
+
 ## Install
 
 Ask your agent to **install FormFrame from this repository**. With Rust 2024 support, run from the repository root:

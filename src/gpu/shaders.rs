@@ -330,6 +330,8 @@ uniform vec3 u_lights_dir[3];
 uniform vec3 u_lights_color[3];
 uniform float u_lights_intensity[3];
 uniform vec3 u_lights_ambient;
+uniform int u_ff_bounce_count;
+uniform vec4 u_ff_bounce[12];
 
 uniform int u_has_dir_shadow;
 uniform sampler2D u_dir_shadow_tex;
@@ -680,6 +682,22 @@ vec3 shade_surface(
     if (u_hdri_gain > 0.0) ambient_light += ff_hdri_diffuse(n) * surf_ao;
 
     if (!npr_active) {
+        // Projected solid angle of finite diffuse discs. Back faces and
+        // coplanar receivers see no bounce; AO limits untracked occlusion.
+        vec3 bounce_rgb = vec3(0.0);
+        float bounce_weight = 0.0;
+        for (int j = 0; j < u_ff_bounce_count; ++j) {
+            vec4 disc = u_ff_bounce[2*j];
+            vec4 flux = u_ff_bounce[2*j+1];
+            vec3 delta = disc.xyz - p;
+            float d2 = max(dot(delta, delta), 1e-12);
+            float h = -sign(flux.w) * delta[int(abs(flux.w))-1];
+            float weight = max(0.0, dot(n,delta)) * max(0.0,h) / d2
+                         * (disc.w / (disc.w + d2));
+            bounce_rgb += weight * flux.rgb;
+            bounce_weight += weight;
+        }
+        ambient_light += surf_ao * bounce_rgb / max(1.0, bounce_weight);
         vec3 fres = f0 + (1.0 - f0) * grazing;
         vec3 direct = visibility * nl * (u_lights_intensity[0] / 1.6) * u_lights_color[0];
         // The key reflects off the half-vector facet, so its Fresnel angle is V.H, not N.V.
@@ -1288,13 +1306,17 @@ vec4 eval_proc(
         float plank = ff_noise(vec3(floor(up) * 1.618 + 0.37, row * 2.414 + 0.61, 0.5));
         vec3 pore_arg = vec3(up * 9.0, v * 60.0, q.y * 9.0);
         vec4 pg = need_bump ? ff_noise_grad(pore_arg) : vec4(ff_noise(pore_arg), 0.0, 0.0, 0.0);
-        float pore_k = smoothstep(0.58, 0.86, pg.x);
-        float tone = (0.78 + gg.x * 0.42) * (0.58 + 0.42 * joint) * (0.90 + 0.20 * plank) * (1.0 - 0.12 * pore_k);
+        // Pores open in the dark grain and its fine octaves fray their edges; cel and ink ramps keep the plain pores.
+        float fray = u_npr_ramp == 0 ? 0.5 : 0.0;
+        float pore_sig = pg.x + (0.5 - gg.x) * fray;
+        float pore_k = smoothstep(0.58, 0.86, pore_sig);
+        float tone = (0.78 + gg.x * 0.42) * (0.58 + 0.42 * joint) * (0.90 + 0.20 * plank) * (1.0 - (0.12 + 0.16 * fray) * pore_k);
         rgb = base_color * tone;
-        out_rough = clamp(base_rough + (1.0 - tone) * 0.28 + (plank - 0.5) * 0.10 + 0.10 * pore_k, 0.02, 1.0);
+        out_rough = clamp(base_rough + (1.0 - tone) * 0.28 + (plank - 0.5) * 0.10 + (0.10 + 0.08 * fray) * pore_k, 0.02, 1.0);
         if (need_bump) {{
-            vec3 dh_g = ax0 * (gg.y * 2.2 / 1.3) + ax1 * (gg.z * 45.0) + vec3(0.0, 1.0, 0.0) * (gg.w * 2.0)
-                - (ax0 * (pg.y * 9.0 / 1.3) + ax1 * (pg.z * 60.0) + vec3(0.0, pg.w * 9.0, 0.0)) * (smoothstep_deriv_ff(0.58, 0.86, pg.x) * 0.2);
+            vec3 grain_g = ax0 * (gg.y * 2.2 / 1.3) + ax1 * (gg.z * 45.0) + vec3(0.0, gg.w * 2.0, 0.0);
+            vec3 pore_g = ax0 * (pg.y * 9.0 / 1.3) + ax1 * (pg.z * 60.0) + vec3(0.0, pg.w * 9.0, 0.0) - grain_g * fray;
+            vec3 dh_g = grain_g - pore_g * (smoothstep_deriv_ff(0.58, 0.86, pore_sig) * (0.2 + 0.4 * fray));
             vec3 qt = q + t_ax * eps;
             float rt = floor(dot(qt, ax1) / 0.18);
             float upt = dot(qt, ax0) / 1.3 + 0.5 * mod(rt, 2.0);
@@ -2849,11 +2871,14 @@ void main() {
             if (abs(az + bz - 2.0 * jz) > 0.01 * jz) lod = 1.0;
         }
         vec2 tuv = (vec2(qx) + 0.5) / u_size;
+        // A bad HDR mip sample must never subtract light or contaminate GI history.
         vec3 lt = textureLod(u_hdr, tuv, lod).rgb;
+        if (any(isnan(lt)) || any(isinf(lt))) continue;
+        lt = max(lt, vec3(0.0));
         if (cine) {
             // Scale, not per-channel min: a clipped saturated emitter keeps its hue so the bleed keeps its colour.
             lt *= 2.2 / max(max(lt.r, max(lt.g, lt.b)), 2.2);
-            rho_sum += texelFetch(u_rt3, qx, 0).rgb * w;
+            rho_sum += clamp(texelFetch(u_rt3, qx, 0).rgb, 0.0, 1.0) * w;
             w_sum += w;
         } else {
             lt = min(lt, vec3(2.2));
@@ -2862,17 +2887,16 @@ void main() {
         hits++;
     }
     if (hits > 0) {
-        vec3 alb = texelFetch(u_rt3, px, 0).rgb;
+        vec3 alb = clamp(texelFetch(u_rt3, px, 0).rgb, 0.0, 1.0);
         // Cinematic divides by on-screen taps, not hits: coplanar taps flip in and out of hits and flicker the gain.
         float sc = cine ? u_strength * 0.6 / float(max(seen, 4)) : u_strength * 0.42 / float(max(hits, 3));
-        vec3 gi = sum * sc * alb;
+        vec3 gi = sum * sc;
         if (cine) {
             // Secondary bounce: light reflected by this surface returns via the same visible neighbours,
             // a geometric series 1/(1 - rho_r * rho_n * coverage). Per-tap w <= 1, so coverage is in [0,1].
             vec3 rho_n = rho_sum / max(w_sum, 1e-6);
             float cover = clamp(w_sum / float(max(seen, 4)), 0.0, 1.0);
             gi /= max(vec3(1.0) - clamp(alb, 0.0, 1.0) * rho_n * cover, vec3(0.5));
-            gi *= 2.5 / max(max(gi.r, max(gi.g, gi.b)), 2.5);
             if (u_gi_valid != 0) {
                 vec4 p = vec4(p_cam, 1.0);
                 float z = -dot(u_gi_z, p);
@@ -2886,10 +2910,14 @@ void main() {
                     gi += clamp(last.rgb - gi, -tol, tol) * reuse;
                 }
             }
-            out_gi = vec4(gi, min(iz, 65504.0));
-            out_hdr.rgb += gi;
+            // History holds light before albedo: camera reprojection cannot follow a moving texture, so its old colour would ghost.
+            if (any(isnan(gi)) || any(isinf(gi))) return;
+            gi = max(gi, vec3(0.0));
+            out_gi = vec4(min(gi, vec3(65504.0)), min(iz, 65504.0));
+            gi *= alb;
+            out_hdr.rgb += gi * (2.5 / max(max(gi.r, max(gi.g, gi.b)), 2.5));
         } else {
-            out_hdr.rgb += min(gi, vec3(2.5));
+            out_hdr.rgb += min(gi * alb, vec3(2.5));
         }
     }
 }
@@ -4195,6 +4223,36 @@ void main() {
 "#
 );
 
+/// Cloud coverage shared by the sky march and the ground cloud shadow. Needs `GLSL_COMMON_NOISE`.
+const GLSL_WEATHER_COV: &str = r#"
+uniform int u_weather_rules;
+uniform int u_weather_rows[8];
+float weather_row(int x, int y, float t) {
+    int bits = u_weather_rows[y >> 1] >> ((y & 1) * 16);
+    return mix(float((bits >> x) & 1), float((bits >> ((x+1) & 15)) & 1), t);
+}
+float weather_cov(vec2 xz, float cov_param, float seed, float time_off) {
+    vec2 p = xz + vec2(time_off * 18.0 + seed * 131.0, seed * 97.0);
+    vec2 wq = p * 0.00018;
+    float merged = ff_fbm(vec3(wq.x, 0.0, wq.y));
+    float thresh = 0.68 - cov_param * 0.42;
+    if (u_weather_rules != 0) {
+        vec2 q = wq * 2.4;
+        ivec2 ij = ivec2(floor(q)) & ivec2(15);
+        vec2 t = smoothstep(vec2(0.0), vec2(1.0), fract(q));
+        float front = mix(weather_row(ij.x, ij.y, t.x),
+                          weather_row(ij.x, (ij.y+1) & 15, t.x), t.y);
+        thresh += 0.13 - 0.26 * front;
+    }
+    // The broad field tops out at 0.55: it cannot change the result once either term reaches that.
+    if (max(merged, thresh) < 0.55) {
+        float wl = ff_fbm(vec3(wq.x * 0.37 + 0.71, 0.5, wq.y * 0.37 + 0.23));
+        merged = max(merged, smoothstep(0.42, 0.80, wl) * 0.55);
+    }
+    return clamp((merged - thresh) / 0.28, 0.0, 1.0);
+}
+"#;
+
 pub(crate) fn vol_sky_bake_fs() -> String {
     format!(
         r#"#version 330 core
@@ -4235,15 +4293,7 @@ vec3 dir_haze(vec3 rd, vec3 sd, vec3 sc) {{
     return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
 }}
 
-float weather_cov(vec2 xz, float cov_param, float seed, float time_off) {{
-    vec2 p = xz + vec2(time_off * 18.0 + seed * 131.0, seed * 97.0);
-    vec2 wq = p * 0.00018;
-    float c0 = ff_fbm(vec3(wq.x, 0.0, wq.y));
-    float wl = ff_fbm(vec3(wq.x * 0.37 + 0.71, 0.5, wq.y * 0.37 + 0.23));
-    float merged = max(c0, smoothstep(0.42, 0.80, wl) * 0.55);
-    return clamp((merged - (0.68 - cov_param * 0.42)) / 0.28, 0.0, 1.0);
-}}
-
+{GLSL_WEATHER_COV}
 float cloud_h_prof(float y) {{
     float h_frac = clamp((y - 1200.0) / 1400.0, 0.0, 1.0);
     return smoothstep(0.0, 0.14, h_frac) * (1.0 - smoothstep(0.35, 1.0, h_frac));
@@ -4490,6 +4540,7 @@ uniform float u_cloud_time;
 uniform float u_atmo_altitude;
 uniform float u_atmo_offset;
 uniform vec3 u_atmo_density_terms;
+uniform vec4 u_atmo_af; // aerial fog near_start, far_end, density, height_falloff; all 0 = off
 
 float hg_a(float cos_t, float g) {{
     float g2 = g * g;
@@ -4503,6 +4554,13 @@ float mean_density_a(float a, float b, float scale) {{
     return exp(-min(a, b) / scale) * (1.0 - exp(-delta)) / delta;
 }}
 
+// Mean height-fog density between two heights above the fog base; constant below the base.
+float mean_height_fog_a(float a, float b, float falloff) {{
+    float lo = min(a, b), hi = max(a, b);
+    float below = clamp(-lo / max(hi - lo, 1e-5), 0.0, 1.0);
+    return below + (1.0 - below) * mean_density_a(max(lo, 0.0), max(hi, 0.0), 1.0 / max(falloff, 1e-6));
+}}
+
 vec3 dir_haze_a(vec3 rd, vec3 sd, vec3 sc) {{
     vec2 h = sd.xz / max(length(sd.xz), 1e-5);
     vec2 r = rd.xz / max(length(rd.xz), 1e-5);
@@ -4510,15 +4568,11 @@ vec3 dir_haze_a(vec3 rd, vec3 sd, vec3 sc) {{
     return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
 }}
 
+{GLSL_WEATHER_COV}
 float cloud_shadow_2d(vec2 xz, vec3 sd, float cov_param, float sh_str, float seed, float t_off) {{
     if (sh_str <= 0.0 || cov_param <= 0.01) return 1.0;
     float sy = max(sd.y, 0.08);
-    vec2 p = xz + sd.xz * (1400.0 / sy) + vec2(t_off * 18.0 + seed * 131.0, seed * 97.0);
-    vec2 wq = p * 0.00018;
-    float c0 = ff_fbm(vec3(wq.x, 0.0, wq.y));
-    float wl = ff_fbm(vec3(wq.x * 0.37 + 0.71, 0.5, wq.y * 0.37 + 0.23));
-    float merged = max(c0, smoothstep(0.42, 0.80, wl) * 0.55);
-    float cov = clamp((merged - (0.68 - cov_param * 0.42)) / 0.28, 0.0, 1.0);
+    float cov = weather_cov(xz + sd.xz * (1400.0 / sy), cov_param, seed, t_off);
     return clamp(1.0 - cov * sh_str, 0.15, 1.0);
 }}
 
@@ -4553,28 +4607,40 @@ void main() {{
     float end_altitude = max(wp_abs.y + u_atmo_offset, 0.0);
     float dh = end_altitude - u_atmo_altitude;
     float density = abs(dh) < 12.0 ? u_atmo_density_terms.x + dh * (-u_atmo_density_terms.y + dh * u_atmo_density_terms.z) : 0.35 * mean_density_a(u_atmo_altitude, end_altitude, 8000.0) + 0.65 * mean_density_a(u_atmo_altitude, end_altitude, 1200.0);
-    float h_rel = max(wp_abs.y + u_atmo_offset - u_atmo_p0.w, 0.0);
-    float h_den = u_atmo_p0.y * exp(-h_rel * u_atmo_p0.z);
-    float optical = clamp((u_atmo_p0.x * density + h_den) * d, 0.0, 8.0);
-    float fog_t = 1.0 - exp(-optical);
+    vec3 ro = u_view_ortho != 0 ? wp + u_view_back * d : u_view_eye;
+    float fog_y = u_atmo_offset - u_atmo_p0.w;
+    float h_den = u_atmo_p0.y * mean_height_fog_a(ro.y + u_render_origin.y + fog_y, wp_abs.y + fog_y, u_atmo_p0.z);
+    // Rayleigh extinction follows wavelength^-4 relative to green, so haze_density stays the green value.
+    float rayleigh = 0.35 * mean_density_a(u_atmo_altitude, end_altitude, 8000.0);
+    vec3 optical = clamp((u_atmo_p0.x * (density + rayleigh * vec3(-0.57, 0.0, 1.44)) + h_den) * d, 0.0, 8.0);
+    // Aerial fog hides its own share; only the haze beyond it is added, so the denser of the two wins.
+    float af_t = 1.0;
+    if (u_atmo_af.y > u_atmo_af.x) {{
+        float u = clamp((d - u_atmo_af.x) / (u_atmo_af.y - u_atmo_af.x), 0.0, 1.0);
+        float share = u_atmo_af.z > 0.0 ? (1.0 - exp(-u * u_atmo_af.z)) / (1.0 - exp(-u_atmo_af.z)) : u;
+        float v = clamp((gl_FragCoord.y - 1.0) / u_size.y, 0.0, 1.0);
+        af_t = 1.0 - clamp(share * exp(-v * max(u_atmo_af.w, 0.0)), 0.0, 1.0);
+    }}
+    vec3 fog_t = 1.0 - min(exp(-optical) / max(af_t, 1e-4), vec3(1.0));
     vec3 haze_col = dir_haze_a(rd, sd, sc);
     float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
 
-    float vol = u_atmo_p1.x * density;
+    float vol = u_atmo_p1.x * fog_t.g;
     vec3 in_scat = vec3(0.0);
     if (vol > 0.0) {{
-        float march_d = min(d, 120.0);
         float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * (u_size.y - 1.0 - float(px.y))));
+        float opacity = 1.0 - exp(-optical.g);
         float vis_acc = 0.0;
         const int VSTEPS = 12;
         for (int s = 0; s < VSTEPS; s++) {{
-            float t = (float(s) + ign) / float(VSTEPS) * march_d;
-            vec3 sp = u_view_eye + rd * t;
+            // Equal steps of scattered light over the whole path.
+            float xi = (float(s) + ign) / float(VSTEPS);
+            vec3 sp = mix(ro, wp, min(-log(1.0 - xi * opacity) / optical.g, 1.0));
             vis_acc += dir_shadow_vis(sp, vec3(0.0, 1.0, 0.0));
         }}
         float avg_vis = vis_acc / float(VSTEPS);
         float ph = 0.25 + 0.75 * hg_a(cos_t, 0.65);
-        in_scat = sc * (vol * avg_vis * ph * (1.0 - exp(-d * 0.002)) * 0.25);
+        in_scat = sc * (vol * avg_vis * ph * 0.25);
     }}
 
     col = mix(col, haze_col, fog_t) + in_scat;
@@ -5417,6 +5483,14 @@ mod tests {
             cut.starts_with("gl_FragCoord.y >= 1.0 && u_sky_frustum.z > 0.0 &&"),
             "{cut}"
         );
+    }
+
+    #[test]
+    fn sky_and_ground_shadow_share_one_gated_cloud_coverage() {
+        for fs in [vol_sky_bake_fs(), atmosphere_fs()] {
+            assert_eq!(fs.matches("float weather_cov(").count(), 1);
+            assert_eq!(fs.matches("if (max(merged, thresh) < 0.55) {").count(), 1);
+        }
     }
 
     #[test]

@@ -2046,6 +2046,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::err_expect)]
     fn fields_the_kind_does_not_read_are_rejected() -> R<()> {
         for (json, needle) in [
             (
@@ -2079,6 +2080,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::err_expect)]
     fn duration_is_limited_by_working_memory_not_a_fixed_cap() -> R<()> {
         assert!(build_config(&parse(br#"{"duration_s": 601}"#)?, 4.0).is_ok());
         let e = build_config(&parse(br#"{"duration_s": 1000000000}"#)?, 4.0)

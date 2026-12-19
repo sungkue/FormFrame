@@ -1,4 +1,5 @@
 // Derived from flatbed scans. See surfaces/SOURCES.md for attribution.
+#[allow(dead_code)]
 pub(super) const HACKBERRY: [[f64; 3]; 7] = [
     [0.00000, 0.00000, 0.00000],
     [0.16667, 0.68459, 1.26933],
@@ -8,6 +9,7 @@ pub(super) const HACKBERRY: [[f64; 3]; 7] = [
     [0.83333, 0.16189, 0.50567],
     [1.00000, 0.00000, 0.00000],
 ];
+#[allow(dead_code)]
 pub(super) const OAK: [[f64; 3]; 9] = [
     [0.00000, 0.00000, 0.00000],
     [0.12500, 0.25388, 0.31823],

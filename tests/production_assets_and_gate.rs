@@ -1,3 +1,8 @@
+#![allow(
+    clippy::type_complexity,
+    clippy::useless_format,
+    clippy::chunks_exact_to_as_chunks
+)]
 mod common;
 use common::json::result_slice;
 use common::{

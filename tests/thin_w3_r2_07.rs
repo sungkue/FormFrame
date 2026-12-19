@@ -17,9 +17,6 @@ use std::{
     sync::Mutex,
 };
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 /// The timing test must not share the GPU with the other tests of this file.
 static GPU: Mutex<()> = Mutex::new(());
 
@@ -59,8 +56,10 @@ fn submit(exe: &str, dir: &Path, job: &str) -> Val {
 }
 
 fn baseline() -> Option<String> {
-    let exe = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    Path::new(&exe).is_file().then_some(exe)
+    let exe = std::env::var_os("FORMFRAME_BASELINE_EXE")?;
+    Path::new(&exe)
+        .is_file()
+        .then(|| exe.to_string_lossy().into_owned())
 }
 
 fn texture(path: &Path, px: impl Fn(u32, u32) -> [u8; 4]) {

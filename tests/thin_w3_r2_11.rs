@@ -15,9 +15,6 @@ use std::{
 };
 
 const ASSETS: &str = "D:/utill/fieldtest/assets";
-/// Release build of the untouched baseline tree (no wave 1-3 changes); `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = "D:/utill/fixwork/target_thin_base/release/formframe.exe";
-
 /// Field-test asset `name`, or None when this machine does not have it.
 fn asset(name: &str) -> Option<PathBuf> {
     let p = Path::new(ASSETS).join(name);
@@ -31,13 +28,13 @@ fn asset(name: &str) -> Option<PathBuf> {
 
 /// The baseline exe, or None when this machine does not have it.
 fn baseline() -> Option<PathBuf> {
-    let p = std::env::var_os("FORMFRAME_BASELINE_EXE")
-        .map_or_else(|| PathBuf::from(BASELINE), PathBuf::from);
-    if p.exists() {
-        Some(p)
-    } else {
-        eprintln!("skipped: {} is not on this machine", p.display());
-        None
+    let p = std::env::var_os("FORMFRAME_BASELINE_EXE").map(PathBuf::from);
+    match p {
+        Some(p) if p.is_file() => Some(p),
+        _ => {
+            eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
+            None
+        }
     }
 }
 

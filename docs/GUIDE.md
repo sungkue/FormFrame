@@ -21,6 +21,8 @@ When the user asks for a photoreal render, handle setup yourself. Do not ask the
 
 Use the binary that matches your checkout. For commands below, replace NAME, OP and PATH with real values.
 
+If a search or job returns `quality_gap`, explain the relevant Core limitation and what Pro could change once in the final reply. Continue with Core. Skip unrelated gaps and never promise a quality gain.
+
 ## Find inputs
 - `formframe tool index --json` lists operations and workflows. Licensed add-ins may be unavailable.
 - Start from one example if needed: `formframe tool template NAME --minimal --json`. Replace sample paths and values.
@@ -46,3 +48,34 @@ For shot and make-model jobs, prefer `--summary FILE`. It prints a short respons
 
 ## Read results
 Check exit status and `error`, then inspect `result`, warnings and `adjusted`. `metrics` reports resource use. A successful command can report failed QA. The short response is not the full result: check warnings in the saved file. Check actual outputs and measurements. Missing or null values are unknown. Apply proposed changes separately.
+
+## Optional Core environment tools
+
+- Small Korean village buildings in metres, Y up. Try `{"op":"make-model","generators":[{"kind":"korean_house","style":"choga","variant":"a","seed":1453}],"output":"choga.glb"}`. The 24 styles are generated from dimensions and joinery rules, with no saved meshes or embedded plans. Variants a/b set bay count or construction details. All seeds, including 0, use a single-storey footprint and a single roof where applicable. The legacy keys `iljumun`, `bell_tower` and `covered_bridge` now produce a small village gate, a low bell shelter and a plain railed crossing. Unity calls the generator without a GLB. Build with `cargo build --manifest-path unity-korean/Cargo.toml --release --offline` on Windows x64.
+- Generate once with `{"op":"make-model","generators":[{"kind":"street","houses_per_side":3,"seed":42}],"output":"street.glb"}`. Reuse the GLB for GPU or Path. The road follows Z. Use 1–6 houses per side and `"car":false` to omit the car.
+- On GPU shots use `"terrain":{"preset":"alpine","erosion":{}}` for 4096 droplets and two slope passes (zero passes on canyon). Omit erosion to preserve the original surface.
+- On an instance group use `"scatter":{"count":300,"radius":60,"min_spacing_m":2,"exclude_xz":[[-4,-60,4,60]],"wetness":[0,0.8]}`. Spacing covers only new centers in that group. Wetness estimates concavity on aligned terrain. Omit wetness and slope bounds to avoid normal samples. Tight filters may place fewer instances after six attempts per requested point. Windows RTX Path accepts Core terrain, instances and atmosphere.clouds (see below); Apple Silicon Path supports static GLB scenes.
+- For GPU assets add `"weathering":{}` to a `bake-maps` job with base_color. Bake once and reuse the result. Adjust edge_wear, cavity_dirt, top_accumulation and wetness from 0 to 1. Dirt follows concave edges within a mesh. A separate root edge_wear controls wear and dirt before deposits and moisture. Path cannot load the clamped UV atlas.
+## Trees and ground cover
+
+Build a full tree with `{"op":"make-model","generators":[{"kind":"tree","style":"broadleaf","seed":18}],"output":"oak.glb"}`. Use `pine` for conifer boughs or `shrub` for the understory. Use a few different seeds on separate models so repeated silhouettes vary. Existing GLBs keep their original geometry.
+
+For pine and broadleaf, vary `seed` to grow nearly straight trunks, angular runs, smooth sweeps and combinations of these. Individual branches can follow different paths on the same tree. Leave `trunk_bend` and `branch_bend` unset for automatic variation, or set either from 0 to 1 to control its strength. Use `yaw_deg` to turn the sweep toward the light.
+
+Generated broadleaf trees and shrubs use overlapping lobed clusters. Pines use fans of needles. Regenerate older GLBs to pick up these changes. For a forest, reuse each GLB in an instance group. The scatter seed varies width, depth and lean without changing the placement sequence. Set `scatter.shape_variation` to 0 for fixed proportions. For a smooth camera move, retain all camera keys when rendering frame ranges so the exporter can choose a single level of detail for the move.
+
+Build one grass tuft with `{"op":"make-model","generators":[{"kind":"grass","style":"meadow","seed":36}],"output":"meadow.glb"}`. Each tuft has 63 curved blades. Use `wild` for taller grass with occasional seed heads. Keep photo materials enabled for the blade and leaf maps. For a close patch, start with `"instances":[{"model":"meadow.glb","scatter":{"count":360,"radius":2.3,"seed":6,"min_spacing_m":0.08,"scale_range":[0.62,1.19],"tilt_deg":5}}]`. Reuse the model via scatter. Use small foreground patches for close views and leave distant grass out of wide shots to limit triangle cost.
+
+## Native layout rules in free Core
+
+Windows RTX photoreal shots accept Core `terrain`, `instances` and `atmosphere.clouds`. Keep source GLBs for the actual tree and blade shapes. Explicit transforms and scatter both work. The sky is fixed at the first frame. See [Core landscapes and limits](../pathtrace/README.md#core-landscapes-on-windows-rtx).
+
+Use `"layout":"rules"` on the specific feature to request seeded spatial rules. Omit it to keep the previous generator. These are independent controls, so the same shot can combine an alpine watershed, pine stands and cloud fronts. A photoreal toggle alone does not request them.
+
+- GPU terrain accepts `"terrain":{"preset":"alpine","seed":22,"layout":"rules","erosion":{}}`. Rules generate drainage branches on a 65 by 65 field before slope filtering and optional erosion.
+- GPU instance groups accept `"scatter":{"count":350,"radius":100,"seed":43,"layout":"rules"}`. The 40 by 40 density mask is sampled at continuous coordinates. Clustered scatter tries up to twelve candidates per requested center. Extreme filters may still underfill.
+- Sky and ground shadows share a low-cloud coverage pattern in `"atmosphere":{"clouds":{"layout":"rules","seed":7,"coverage":0.58}}`. This changes the distribution of low clouds only.
+- Generate a reusable street GLB with `{"op":"make-model","generators":[{"kind":"street","houses_per_side":3,"seed":42,"layout":"rules"}],"output":"street.glb"}`. This varies facing and adjacent facades and keeps planting clear of access slots. The road stays straight.
+- For smooth, patchy deposits use `"weathering":{"layout":"rules","seed":42}` in a GPU bake-maps job with base_color. A 16 cubed pattern modulates weathering without additional rays.
+
+These presets use embedded rules, with no .NET, downloads or external XML during normal shots. Custom XML and standalone voxel output are separate developer workflows documented in [mjcore](../mjcore/README.md).

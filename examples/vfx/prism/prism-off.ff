@@ -1,0 +1,1 @@
+{"background":{"bottom":[4,7,19],"horizon":[15,18,38],"horizon_y":0.51,"top":[4,6,17]},"camera":{"fov_deg":40,"pos":[0,0,4],"target":[0,0,0]},"fps":60,"height":720,"op":"shot","output":"prism-off.png","renderer":"gpu","width":1280,"frame":0}

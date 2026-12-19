@@ -9,6 +9,7 @@ mod generators;
 pub mod grain;
 mod grain_uv;
 pub mod kits;
+pub mod korean;
 pub mod layout;
 pub(crate) mod leaf_lod;
 pub mod materials;

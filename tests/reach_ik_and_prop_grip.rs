@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, clippy::redundant_closure)]
 mod common;
 use common::fixtures::cup_reach;
 use common::fixtures::fx_cup;

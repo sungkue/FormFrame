@@ -36,7 +36,8 @@ struct Scene {
 };
 
 inline uint trace(thread const Scene &ctx, float3 o, float3 d, bool shadow,
-                  thread uint &u, thread uint &v, float farT = 1.e30f) {
+                  thread uint &u, thread uint &v, float farT = 1.e30f, uint mask = 255) {
+    (void)mask; // Metal traverses a single static mesh with no instance masks.
     intersector<triangle_data> query;
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(shadow);

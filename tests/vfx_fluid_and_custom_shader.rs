@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
 mod common;
 use common::png::write_png_rgba;
 use common::{TempDir, esc_path as jstr, mae_rgb, png::decode_png_rgb24, run_cli};

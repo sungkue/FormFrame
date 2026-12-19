@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "../src/json.rs"]
 pub mod json;
 #[path = "../src/cli/reel.rs"]

@@ -60,7 +60,7 @@ impl<'j> OutputPlan<'j> {
                 } else {
                     0
                 };
-            let buffered = buffered + queued_frames(w, h, scene.fps, end - start + 1);
+            let buffered = buffered + queued_frames(w, h, scene.fps, end - start + 1, codec[0]);
             encoder_bytes = scene.names.len() * (w * h * (12 + 3 * buffered) + (12 << 20));
             if scene.budget + encoder_bytes > scene.video_limit() {
                 return over_budget(
@@ -106,12 +106,15 @@ impl<'j> OutputPlan<'j> {
 }
 
 /// RGB copies the writer, sender and bounded queue own in addition to the codec.
-fn queued_frames(w: usize, h: usize, fps: f64, frames: usize) -> usize {
-    2 + super::Movie::queue_depth(w, h, fps).min(frames)
+fn queued_frames(w: usize, h: usize, fps: f64, frames: usize, codec: &str) -> usize {
+    2 + super::Movie::queue_depth(w, h, fps, codec).min(frames)
 }
 
 #[test]
 fn a_short_movie_reserves_only_the_frames_it_can_queue() {
-    assert_eq!(queued_frames(1920, 1080, 24., 2), 4);
-    assert_eq!(queued_frames(1920, 1080, 24., 240), 26);
+    assert_eq!(queued_frames(1920, 1080, 24., 2, "h264_nvenc"), 4);
+    assert_eq!(queued_frames(1920, 1080, 24., 240, "libx264"), 26);
+    assert_eq!(queued_frames(960, 540, 24., 48, "h264_nvenc"), 50);
+    assert_eq!(queued_frames(960, 540, 24., 144, "h264_nvenc"), 98);
+    assert_eq!(queued_frames(1920, 1080, 24., 240, "h264_nvenc"), 28);
 }

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::manual_is_multiple_of,
+    clippy::type_complexity,
+    clippy::chunks_exact_to_as_chunks
+)]
+
 pub fn build_glb(doc_json: &str, bin_raw: &[u8]) -> Vec<u8> {
     let mut json_bytes = doc_json.as_bytes().to_vec();
     while json_bytes.len() % 4 != 0 {

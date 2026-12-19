@@ -4,10 +4,13 @@
 #include "energy.h"
 struct Vertex {float3 p,n; struct {float x,y;} uv; float3 color;};
 struct Mat {float3 base; float metallic; float roughness; float normalScale; int baseMap, mrMap, normalMap; float3 emission;};
-static_assert(sizeof(Vertex)==44 && sizeof(Mat)==48, "IR mismatch");
+// Object to world, stored as columns.
+struct Transform {float3 x,y,z,t;};
+static_assert(sizeof(Vertex)==44 && sizeof(Mat)==48 && sizeof(Transform)==48, "IR mismatch");
 struct Camera {float3 pos,target; float fov,roll;};
 struct Params {
- OptixTraversableHandle gas;
+ OptixTraversableHandle scene; // one GAS, or an IAS when transforms is set
+ const Transform *transforms;  // indexed by IAS instance; null for FFT1
  Vertex *vertices; uint4 *triangles; Mat *materials;
  cudaTextureObject_t *textures;
  // Different lanes fetch different entries. Avoid serial constant-memory reads.

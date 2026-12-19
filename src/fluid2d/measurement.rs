@@ -94,6 +94,7 @@ mod height_measurement {
 
     #[test]
     #[ignore = "release benchmark, run alone with --nocapture"]
+    #[allow(clippy::needless_range_loop)]
     fn measure_height_flow() {
         for n in [48, 96] {
             let mut ms = [[0.; 7]; 2];
@@ -208,6 +209,7 @@ mod height_transport {
 }
 
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn solid_body_spin_produces_curl_without_vertical_lift() {
     let mut g = FluidGrid::new(16, 32, 4., [0.; 2]);
     let cfg = Fluid2dConfig {

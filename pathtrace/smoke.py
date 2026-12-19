@@ -64,6 +64,22 @@ with tempfile.TemporaryDirectory() as name, contextlib.chdir(name):
  struct.pack_into('<3f',data,len(data)-48,5/255/12.92,((128/255+.055)/1.055)**2.4,1.)
  scene.write_bytes(data)
  reference=frame(spp=49)
+ if sys.platform!='darwin':
+  # Each copy covers half the view. Both must use the very same material and normals.
+  data[:4]=b'FFT2'
+  count=struct.unpack_from('<I',data,8)[0]
+  identity=struct.pack('<16f',1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)
+  scene.write_bytes(data+struct.pack('<4I',1,0,count,1)+identity)
+  same=frame(spp=49,depth=True)
+  assert np.array_equal(z,np.fromfile('output/0000.depth','<f4').reshape(z.shape))
+  assert np.all(same[:,:,2]>same[:,:,0])
+  placements=b''.join(struct.pack('<16f',1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1) for x in (-100,100))
+  scene.write_bytes(data+struct.pack('<4I',1,0,count,2)+placements)
+  placed=frame(spp=49,depth=True)
+  moved_z=np.fromfile('output/0000.depth','<f4').reshape(z.shape)
+  assert np.all((moved_z>.8)&(moved_z<1.2))
+  print('translated plane max depth delta',float(np.abs(z-moved_z).max()),file=sys.stderr)
+  assert np.all(placed[:,:,2]>placed[:,:,0]),'both translated copies must cover the frame'
  assert np.abs(mapped-reference).mean()<.002,'sRGB texture decode mismatch'
  scene.write_bytes(original)
  a=frame()

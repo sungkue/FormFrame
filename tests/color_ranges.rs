@@ -1,3 +1,4 @@
+#![allow(clippy::redundant_closure, clippy::chunks_exact_to_as_chunks)]
 mod common;
 
 use common::{

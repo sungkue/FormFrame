@@ -209,6 +209,15 @@ fn connect(name: &str) -> R<Option<std::os::unix::net::UnixStream>> {
 }
 
 // Do not silently run a Pro or different-schema job on an incompatible engine.
+fn schema_fingerprint() -> u64 {
+    // Additive fields can change while the public schema major stays the same.
+    // A client must not silently dispatch new fields to an older resident engine.
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        crate::contract_types::fnv1a64(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))
+    })
+}
+
 fn identity() -> u64 {
     crate::contract_types::fnv1a64(
         concat!(
@@ -217,7 +226,8 @@ fn identity() -> u64 {
             env!("FORMFRAME_SCHEMA_VERSION")
         )
         .as_bytes(),
-    ) ^ crate::ext::current().map_or(0, |r| r.op_identity())
+    ) ^ schema_fingerprint()
+        ^ crate::ext::current().map_or(0, |r| r.op_identity())
 }
 
 fn read_request(f: &mut impl Read) -> R<J> {
@@ -233,6 +243,8 @@ fn read_request(f: &mut impl Read) -> R<J> {
 }
 
 pub fn request(j: &J, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+    // An already-running daemon may still advertise a retired module.
+    crate::ext::check_community_pro_request(j)?;
     let name = pipe_name(opts.pipe)?;
     let mut conn = if let Some(conn) = connect(&name)? {
         conn
@@ -267,7 +279,12 @@ pub fn wait_for(id: &str, opts: crate::autostart::LaunchOptions<'_>) -> R<()> {
     Ok(())
 }
 
-pub fn print_response(j: &J, res: J) -> R<()> {
+pub fn print_response(j: &J, mut res: J) -> R<()> {
+    // Advise at the CLI boundary, even when an older daemon handled the job.
+    // Leave persisted results, job inputs and individual batch steps untouched.
+    if res["error"] == J::Null && matches!(res["result"], J::Obj(_)) {
+        crate::recommend::pro::attach(j, &mut res);
+    }
     if std::env::args().any(|a| a == "--human") {
         eprintln!(
             "{} · {} · {:.3} s · {:.1} MB",

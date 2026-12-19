@@ -440,6 +440,7 @@ fn compact_rgb(raw: &mut [u8]) {
 }
 
 #[test]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn compact_rgb_matches_scalar_for_tail_pixels() {
     for n in 0..32 {
         let mut data: Vec<u8> = (0..4 * n).map(|v| v as u8).collect();
@@ -1064,7 +1065,8 @@ struct UploadedMesh {
     resident: bool,
     vao: GLuint,
     ebo: GLuint,
-    leaf_lod: Option<(GLuint, usize, std::sync::Arc<[[u32; 3]]>)>,
+    /// Coarse index buffer and the clusters that choose between it and `ebo`.
+    leaf_lod: Option<(GLuint, std::sync::Arc<crate::modeler::leaf_lod::LeafLod>)>,
     blend_ebo: GLuint,
     pos_vbo: GLuint,
     uv_vbo: GLuint,
@@ -1118,6 +1120,8 @@ struct ActiveShot {
     gi_frame: std::cell::Cell<Option<usize>>,
     mirror: Option<geometry::MirrorTarget>,
     rain: Option<rain::RainMap>,
+    bounce: bounce::Cache,
+    shadow_bounds: std::cell::RefCell<lighting::CasterBounds>,
     setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
@@ -1254,6 +1258,7 @@ struct CustomProg {
     spec: usize,
 }
 
+mod bounce;
 mod combustion;
 mod geometry;
 mod lighting;
@@ -1384,6 +1389,11 @@ impl FrameCtx<'_> {
         gl.u3fv(prog, "u_lights_color", &input.lights.color);
         gl.u1fv(prog, "u_lights_intensity", &input.lights.intensity);
         gl.u3f(prog, "u_lights_ambient", input.lights.ambient);
+        let bounce = &self.shot.bounce;
+        gl.u1i(prog, "u_ff_bounce_count", bounce.count);
+        if bounce.count > 0 {
+            gl.u4fv(prog, "u_ff_bounce", &bounce.discs);
+        }
 
         if let Some((r, u, k, lo, sc, sz, span, texel)) = self.dir_shadow {
             gl.u1i(prog, "u_has_dir_shadow", 1);
@@ -1633,6 +1643,7 @@ impl WorkerState {
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
             }
+            #[allow(clippy::collapsible_if)]
             if let (Some(volume), Some(config)) = (s.plume, s.setup.combustion) {
                 if let Some(old) = self.combustion.replace(combustion::Checkpoint {
                     config,
@@ -1802,6 +1813,7 @@ impl WorkerState {
             }
         }
 
+        let mut extra_bytes = 0;
         let leaf_lod = if inst_vbo == 0
             && sm
                 .paint
@@ -1809,20 +1821,16 @@ impl WorkerState {
                 .and_then(|p| p.finish)
                 .is_some_and(|f| f.shader_id == 14)
         {
-            crate::modeler::leaf_lod::build(&sm.uv0, &sm.indices).map(|(indices, probes)| {
+            crate::modeler::leaf_lod::build(&sm.uv0, &sm.indices).map(|(indices, lod)| {
                 let buffer = gl.gen_buffer();
                 gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
                 gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &indices, GL_STATIC_DRAW);
-                (
-                    buffer,
-                    indices.len(),
-                    std::sync::Arc::<[[u32; 3]]>::from(probes),
-                )
+                extra_bytes = indices.len() * 4 + lod.probes.len() * 12;
+                (buffer, std::sync::Arc::new(lod))
             })
         } else {
             None
         };
-        let extra_bytes = leaf_lod.as_ref().map_or(0, |x| x.1 * 4 + x.2.len() * 12);
         gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
         gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
 
@@ -2191,6 +2199,8 @@ impl WorkerState {
             gi_frame: std::cell::Cell::new(gi_frame),
             mirror: None,
             rain: None,
+            bounce: bounce::Cache::default(),
+            shadow_bounds: Default::default(),
             setup,
             meshes,
             inst_groups,
@@ -2306,6 +2316,7 @@ impl WorkerState {
             pos: vec![usize::MAX; shot.meshes.len()],
             blend: vec![usize::MAX; shot.meshes.len()],
         };
+        shot.bounce.update(&shot.setup, &input, &slots.keys);
         lighting::upload_env_mips(gl, shot, &input);
         let env_max_lod = shot.env_max_lod;
         let dir_shadow = lighting::dir_shadow_pass(gl, progs, targets, shot, &input, &mut slots)?;

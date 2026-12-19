@@ -332,6 +332,7 @@ impl Track {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn low_take(
         &self,
         m: &Model,

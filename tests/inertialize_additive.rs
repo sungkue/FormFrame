@@ -1,4 +1,9 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::manual_is_multiple_of,
+    clippy::type_complexity,
+    clippy::redundant_closure
+)]
 use std::{
     collections::BTreeMap,
     fs,

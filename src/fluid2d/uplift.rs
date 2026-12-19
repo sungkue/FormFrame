@@ -78,6 +78,7 @@ impl FluidGrid {
                 // Damped Jacobi step of -lap(psi) = c * shear. The air above is taken at rest, so shear = -spin.
                 let keep = (-dt * (0.7 + 30.0 * (1.0 - pad(x) * pad_z))).exp();
                 let mut next = [0.0f64; 4];
+                #[allow(clippy::needless_range_loop)]
                 for k in 0..3 {
                     let c = k + 1;
                     let near = 0.25

@@ -6,6 +6,7 @@ use std::f64::consts::TAU;
 /// Rows are `[fraction of length, left half-width, right half-width]`: fractions strictly increase
 /// from 0 to 1 and only the two end rows have zero width. Emits left margin, midrib and right margin
 /// per row, so `n` rows give `4 * (n - 2)` triangles.
+#[allow(dead_code)]
 pub(super) fn blade(
     rows: &[[f64; 3]],
     len: f64,

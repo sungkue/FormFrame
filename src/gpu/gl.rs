@@ -672,6 +672,11 @@ impl Gl {
     pub fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
         unsafe { (self.draw_elements)(mode, count, GL_UNSIGNED_INT, null()) };
     }
+    /// Draws `range` of the bound index buffer, counted in indices.
+    pub fn draw_elements_range_u32(&self, mode: GLenum, range: std::ops::Range<usize>) {
+        let offset = (range.start * 4) as *const c_void;
+        unsafe { (self.draw_elements)(mode, range.len() as GLsizei, GL_UNSIGNED_INT, offset) };
+    }
     pub fn draw_elements_instanced_u32(
         &self,
         mode: GLenum,

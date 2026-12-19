@@ -3575,9 +3575,10 @@ impl Drop for Movie {
     }
 }
 impl Movie {
-    // Absorb up to one second of encoder startup without unbounded frame allocation.
-    fn queue_depth(w: usize, h: usize, fps: f64) -> usize {
-        (fps.ceil() as usize).min((160 << 20) / (w * h * 3).max(1))
+    // NVENC can block on the third input frame during startup. Keep the same byte cap.
+    fn queue_depth(w: usize, h: usize, fps: f64, codec: &str) -> usize {
+        let seconds = if codec == "h264_nvenc" { 4. } else { 1. };
+        ((fps * seconds).ceil() as usize).min((160 << 20) / (w * h * 3).max(1))
     }
     /// Hands one frame to the writer in order; a dead writer surfaces the encoder failure.
     fn write(&mut self, rgb: &[u8]) -> R<()> {
@@ -3710,7 +3711,7 @@ impl Movie {
         crate::system::track_child(&movie.child, !matches!(codec[0], "libx264" | "mpeg4"))?;
         let mut stdin = movie.child.stdin.take().ok_or("encoder stdin missing")?;
         let (queue, frames) =
-            std::sync::mpsc::sync_channel::<Vec<u8>>(Self::queue_depth(w, h, fps));
+            std::sync::mpsc::sync_channel::<Vec<u8>>(Self::queue_depth(w, h, fps, codec[0]));
         movie.queue = Some(queue);
         movie.writer = Some(std::thread::Builder::new().spawn(move || {
             for frame in frames {
@@ -3803,9 +3804,28 @@ fn initial_anchors(
 }
 
 fn prepare_look(j: &mut Cow<'_, J>, stage: Option<crate::film::auto::StageKind>) -> R<()> {
+    let photo = crate::film::auto::photographic(j);
     crate::film::fill_look_preset(j)?;
     if let Some(stage) = stage {
         crate::film::fill(j.to_mut(), &stage.fields());
+    }
+    if photo {
+        let job = j.to_mut();
+        if job["terrain"] != J::Null
+            && ["hdri", "background", "atmosphere", "light_keys", "lighting"]
+                .iter()
+                .all(|k| job[*k] == J::Null)
+        {
+            job["atmosphere"] = obj([]);
+        }
+        let daylight = &crate::film::look_presets()["daylight_exterior"]["defaults"];
+        crate::film::fill(&mut job["ssgi"], &daylight["ssgi"]);
+        if matches!(job["atmosphere"], J::Obj(_) | J::Bool(true))
+            && job["fog"] == J::Null
+            && job["atmosphere"]["haze_density"] == J::Null
+        {
+            crate::film::fill(&mut job["aerial_fog"], &J::Bool(true));
+        }
     }
     direct::switches(j);
     Ok(())
@@ -3823,6 +3843,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         j = Cow::Owned(scene);
     }
     let preset = j["look_preset"].clone();
+    let auto_haze = crate::film::auto::photographic(&j) && j["aerial_fog"] == J::Null;
     let fog_distances = crate::film::AerialFogConfig::has_distances(&j["aerial_fog"]);
     prepare_look(&mut j, auto.stage)?;
     direct::physical_materials(&mut j)?;
@@ -3903,6 +3924,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             scene.film.aerial_fog.as_mut(),
         ) {
             af.fit(near, far);
+            if auto_haze && let Some(sky) = scene.film.atmosphere {
+                af.density = af
+                    .density
+                    .min(f64::from(sky.haze_density) * (af.far_end - af.near_start));
+            }
         }
     }
     if scene.ui.is_some() {

@@ -25,12 +25,13 @@ extern "C" __global__ void __closesthit__main(){
  float2 uv=optixGetTriangleBarycentrics();
  optixSetPayload_0(optixGetPrimitiveIndex());
  optixSetPayload_1(__float_as_uint(uv.x));optixSetPayload_2(__float_as_uint(uv.y));
+ if(params.transforms)optixSetPayload_3(optixGetInstanceIndex());
 }
-D unsigned trace(float3 o,float3 d,bool shadow,unsigned &u,unsigned &v,float farT=1.e30f){
- unsigned id=0;
- optixTrace(params.gas,o,d,0.f,farT,0.f,255,OPTIX_RAY_FLAG_DISABLE_ANYHIT |
+D HitId trace(float3 o,float3 d,bool shadow,unsigned &u,unsigned &v,float farT=1.e30f,unsigned mask=255){
+ HitId id={0,0};
+ optixTrace(params.scene,o,d,0.f,farT,0.f,mask,OPTIX_RAY_FLAG_DISABLE_ANYHIT |
  (shadow?(OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT|OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT):0),
- 0,1,0,id,u,v);
+ 0,1,0,id.primitive,u,v,id.instance);
  return id;
 }
 D float mis(float a,float b){
@@ -76,7 +77,7 @@ D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
   if(li)light=sampleEmitter(o,wi,dist,p,rng);
   else {wi=sampleSky(rng);light=sky(wi,p);}
   if(!(p>0.f)||(!scatter&&!validSide(s,wi)))continue;
-  float3 origin=!scatter&&dot(wi,s.ng)<0.f?offsetRay(s.p,mul(s.ng,-1.f)):o;
+  float3 origin=!scatter&&dot(wi,s.ng)<0.f?offsetRay(s.p,mul(s.ng,-1.f),s.eps):o;
   unsigned u=0,v=0;
   if(trace(origin,wi,true,u,v,dist*(1.f-2.e-6f))!=~0u)continue;
   float q,start;
@@ -94,12 +95,12 @@ D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
 // Closed wax/skin meshes, glTF metres. Sample an interior random walk
 // and shade at its exit; open shells and exhausted walks use the entry surface.
 D void subsurface(Surface &s,float3 &wo,unsigned material,Rng &rng){
- float3 o=offsetRay(s.p,mul(s.ng,-1.f)),d=mul(s.ng,-1.f);
+ float3 o=offsetRay(s.p,mul(s.ng,-1.f),s.eps),d=mul(s.ng,-1.f);
  float3 weight=make_float3(1,1,1);
  for(int i=0;i<params.depth;i++){
   float step=-.001f*logf(1.f-rnd(rng));
   unsigned u=0,v=0;
-  unsigned id=trace(o,d,false,u,v,step);
+  HitId id=trace(o,d,false,u,v,step);
   if(id!=~0u){
    if(params.triangles[id].w!=material)return;
    Surface exit=surface(id,__uint_as_float(u),__uint_as_float(v),d);
@@ -117,7 +118,7 @@ D float3 path(float3 o,float3 d,Rng &rng){
  float last=0;
  for(int i=0;i<=params.depth;i++){
   unsigned u=0,v=0;
-  unsigned id=trace(o,d,false,u,v);
+  HitId id=trace(o,d,false,u,v,1.e30f,i==0?1:255);
   float3 wo=mul(d,-1.f);
   Surface s={};
   if(id!=~0u)s=surface(id,__uint_as_float(u),__uint_as_float(v),wo);
@@ -154,7 +155,7 @@ D float3 path(float3 o,float3 d,Rng &rng){
    d=glassDir(s.ng,wo,inside?params.ior:1.f,inside?1.f:params.ior,rng,factor);
    bool transmitted=dot(s.ng,d)<0.f;
    inside^=transmitted;
-   o=offsetRay(s.p,transmitted?mul(s.ng,-1.f):s.ng);
+   o=offsetRay(s.p,transmitted?mul(s.ng,-1.f):s.ng,s.eps);
    T=mul(T,factor);last=0.f;continue;
   }
   if(params.hasSSS && s.metal<1.f){
@@ -163,7 +164,7 @@ D float3 path(float3 o,float3 d,Rng &rng){
    if(slot<-1&&(-(slot+2)&255)==0&&rnd(rng)<.5f)subsurface(s,wo,material,rng);
   }
   float3 prev=o;
-  o=offsetRay(s.p,s.ng);
+  o=offsetRay(s.p,s.ng,s.eps);
   float3 incident=direct(o,s,wo,false,rng);
   if(params.pilot&&last>0.f)learn(prev,d,add(incident,s.emission));
   L=add(L,mul(T,incident));
@@ -171,7 +172,7 @@ D float3 path(float3 o,float3 d,Rng &rng){
   d=sampleDir(s.n,wo,s.base,s.metal,s.rough,s.thin,rng);
   d=guide.sample(d,rng);
   if(!validSide(s,d))break;
-  if(dot(d,s.ng)<0.f)o=offsetRay(s.p,mul(s.ng,-1.f));
+  if(dot(d,s.ng)<0.f)o=offsetRay(s.p,mul(s.ng,-1.f),s.eps);
   float3 f=evaluate(s.n,wo,d,s.base,s.metal,s.rough,s.thin,last);
   last=guide.pdf(d,last);
   if(!(last>0.f))break;
@@ -192,12 +193,12 @@ extern "C" __global__ void __raygen__main(){
   float3 o,d;
   float3 fwd=primary(k.x,k.y,.5f,.5f,o,d);
   unsigned u=0,v=0;
-  unsigned id=trace(o,d,false,u,v);
+  HitId id=trace(o,d,false,u,v,1.e30f,1);
   float z=0.f;
   if(id!=~0u){
    uint4 t=params.triangles[id];
    const Mat &mat=params.materials[t.w];
-   float3 hit=surf_lerp(params.vertices[t.x].p,params.vertices[t.y].p,params.vertices[t.z].p,__uint_as_float(u),__uint_as_float(v));
+   float3 hit=toWorld(id,surf_lerp(params.vertices[t.x].p,params.vertices[t.y].p,params.vertices[t.z].p,__uint_as_float(u),__uint_as_float(v)));
    const Camera &cam=params.camera;
    // First-hit motion is unreliable through glass and on polished metal.
    if(int(t.w)!=params.glassMaterial && !(mat.metallic>.5f && mat.roughness<.3f))

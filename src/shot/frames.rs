@@ -56,6 +56,8 @@ struct FrameCtx<'a> {
     sensors: Option<Sensors>,
     /// `auto.exposure` gain on every frame's exposure (1 without a metered change).
     exposure_gain: f64,
+    balance_gain: Option<[f32; 3]>,
+    implicit_meter: bool,
     gpu_profile: Option<Arc<OnceLock<J>>>,
     /// Cinematic RGB video only: when each frame reached the encoder.
     frame_done: Option<std::sync::Mutex<Vec<std::time::Instant>>>,
@@ -302,6 +304,8 @@ pub(super) fn render(
         hero_offset,
         sensors,
         exposure_gain: 1.,
+        balance_gain: None,
+        implicit_meter: j["auto"] == J::Null,
         gpu_profile: (j["gpu_profile"] == J::Bool(true)).then(Default::default),
         frame_done: (scene.film.cinematic && scene.names.iter().any(|n| n == "rgb"))
             .then(Default::default),
@@ -499,7 +503,10 @@ fn meter_exposure(
     let scene = ctx.scene;
     let film = &scene.film;
     let mut metered: Option<[f64; 2]> = None;
-    for _ in 0..METER_PASSES {
+    let photo = film.pbr && !film.npr.active() && film.outline.is_none() && !film.transparent;
+    let mut first = None;
+    let mut last = None;
+    for pass in 0..METER_PASSES {
         let (images, hero) = match lease {
             Some(lease) => {
                 let (setup, static_map) = gpu_setup(ctx, frames);
@@ -523,21 +530,69 @@ fn meter_exposure(
         let Some((_, rgb)) = images.iter().find(|(n, _)| n == "rgb") else {
             break;
         };
-        let Some((gain, [y, after])) = meter::meter(rgb, &hero, cfg.band, film) else {
+        let probe = photo.then(|| meter::Probe::read(rgb)).flatten();
+        let mut correction = meter::meter(rgb, &hero, cfg.band, film);
+        if let Some(sample) = probe {
+            first.get_or_insert(sample);
+            last = Some(sample);
+            // The implicit photographic default meters the composition, not the
+            // first actor (often a small prop). Explicit requests retain hero weighting.
+            if ctx.implicit_meter {
+                correction = if sample.tails[0] + sample.tails[1] >= 1. {
+                    None
+                } else {
+                    meter::adjust(sample.median, cfg.band, film)
+                };
+            }
+            if pass == 0 {
+                if film.balance().is_none() && sample.balance != [1.; 3] {
+                    ctx.balance_gain = Some(sample.balance);
+                }
+                if correction.is_none() && ctx.implicit_meter {
+                    let gain = sample.protect(sample.median, cfg.band, film);
+                    if gain != 1. {
+                        correction = Some((gain, [sample.median; 2]));
+                    }
+                }
+            }
+            // Reserve the final implicit probe for a measured result.
+            if ctx.implicit_meter && (pass + 1 == METER_PASSES || correction.is_none()) {
+                metered = Some([first.unwrap().median, sample.median]);
+                if pass == 0 && ctx.balance_gain.is_some() {
+                    continue;
+                }
+                break;
+            }
+        }
+        let Some((gain, [y, after])) = correction else {
+            if pass == 0 && ctx.balance_gain.is_some() {
+                continue;
+            }
             break;
         };
         ctx.exposure_gain *= gain;
         metered = Some([metered.map_or(y, |m| m[0]), after]);
     }
+    if metered.is_none() && ctx.balance_gain.is_some() {
+        metered = first.zip(last).map(|(a, b)| [a.median, b.median]);
+    }
     Ok(metered.map(|y| {
-        obj([
+        let mut report = obj([
             (
                 "value",
                 J::Num((film.exposure * ctx.exposure_gain * 1000.).round() / 1000.),
             ),
             ("meter", nums(y)),
             ("frame", num(f)),
-        ])
+        ]);
+        if let Some((a, b)) = first.zip(last) {
+            report["black_white_before"] = nums(a.tails);
+            report["black_white_last_probe"] = nums(b.tails);
+        }
+        if let Some(gain) = ctx.balance_gain {
+            report["balance_gain"] = nums(gain.map(f64::from));
+        }
+        report
     }))
 }
 
@@ -567,6 +622,9 @@ fn gpu_setup(ctx: &FrameCtx, frames: &Frames) -> (crate::gpu::GpuShotSetup, Shot
         &ctx.ext_passes,
     );
     setup.volumetric_scale = ctx.volumetric_scale;
+    if let Some(gain) = ctx.balance_gain {
+        setup.film.balance = Some([[1.; 3], [1.; 3], gain]);
+    }
     setup.hero_node_offset = ctx.hero_offset;
     if let Some(s) = &ctx.sensors {
         (setup.slot_ids, setup.actor_id_max) = s.slot_ids();
@@ -1489,6 +1547,11 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         &effects.impacts,
         ctx.readability,
     );
+    if let Some(gain) = ctx.balance_gain
+        && let Some((_, image)) = frame.images.iter_mut().find(|(n, _)| n == "rgb")
+    {
+        meter::Probe::apply_cpu(gain, image);
+    }
     if fp_cfg.show_gizmo
         && let Some(Some(fp_v)) = fp_views.get(i)
     {

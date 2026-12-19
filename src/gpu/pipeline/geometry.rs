@@ -201,6 +201,11 @@ pub(super) fn bake_vol_sky(
                 "u_sky_min_el",
                 crate::film::atmosphere::sky_min_el(altitude),
             );
+            let rows = atmo.clouds.as_ref().and_then(|c| c.rule_rows.as_ref());
+            gl.u1i(bake_prog, "u_weather_rules", rows.is_some() as i32);
+            if let Some(data) = rows {
+                gl.u1iv(bake_prog, "u_weather_rows[0]", data);
+            }
             if let Some(cl) = atmo.clouds {
                 gl.u1i(bake_prog, "u_has_clouds", 1);
                 gl.u4f(
@@ -1652,16 +1657,25 @@ fn draw_mesh_indices(
         }
     } else {
         let view = f.reflected.as_ref().unwrap_or(&f.input.view);
-        let coarse = um.leaf_lod.as_ref().filter(|(_, _, probes)| {
-            mf.paint_override
-                .as_ref()
-                .or(um.paint.as_ref())
-                .and_then(|p| p.finish)
-                .is_some_and(|fin| fin.shader_id == 14)
-                && leaf_lod_fits(view, f.input.origin, &mf.pos_norms, probes)
-        });
-        let (buffer, count) = coarse.map_or((um.ebo, um.index_count), |(id, n, _)| (*id, *n));
-        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
-        gl.draw_elements_u32(GL_TRIANGLES, count as i32);
+        let foliage = mf
+            .paint_override
+            .as_ref()
+            .or(um.paint.as_ref())
+            .and_then(|p| p.finish)
+            .is_some_and(|fin| fin.shader_id == 14);
+        if let Some((coarse_ebo, lod)) = um.leaf_lod.as_ref().filter(|_| foliage) {
+            let fits =
+                |probes: &[[u32; 3]]| leaf_lod_fits(view, f.input.origin, &mf.pos_norms, probes);
+            for (coarse, range) in lod.runs(fits) {
+                gl.bind_buffer(
+                    GL_ELEMENT_ARRAY_BUFFER,
+                    if coarse { *coarse_ebo } else { um.ebo },
+                );
+                gl.draw_elements_range_u32(GL_TRIANGLES, range);
+            }
+        } else {
+            gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+            gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+        }
     }
 }

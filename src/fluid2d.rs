@@ -1938,6 +1938,7 @@ impl FluidSystem {
                     }
                     let mut checkpoints =
                         Vec::with_capacity(interval.map_or(0, |stride| (end + 1).div_ceil(stride)));
+                    #[allow(clippy::needless_range_loop)]
                     for f in first..=end {
                         crate::tick()?;
                         for s in &key.frames[f] {

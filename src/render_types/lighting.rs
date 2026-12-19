@@ -513,6 +513,7 @@ pub struct Environment {
     levels: Vec<(usize, usize, Vec<[f32; 3]>)>,
 }
 impl Environment {
+    #[allow(dead_code)]
     pub(crate) fn levels(&self) -> &[(usize, usize, Vec<[f32; 3]>)] {
         &self.levels
     }

@@ -8,6 +8,10 @@ use crate::{
 use std::path::Path;
 use std::sync::Arc;
 
+mod erosion;
+mod forest;
+mod landscape;
+
 /// The relief a terrain preset draws; only `preset` picks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerrainShape {
@@ -17,8 +21,10 @@ pub enum TerrainShape {
     Dunes,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TerrainConfig {
+    erosion: Option<erosion::Grid>,
+    landscape: Option<landscape::Landscape>,
     pub radius: f64,
     pub rings: usize,
     pub sectors: usize,
@@ -52,6 +58,8 @@ impl TerrainConfig {
                 ground_color: [0.22, 0.25, 0.16],
                 rock_color: [0.28, 0.27, 0.26],
                 bake_shadows: true,
+                erosion: None,
+                landscape: None,
                 shape: TerrainShape::Alpine,
             }),
             "canyon" => Ok(Self {
@@ -68,6 +76,8 @@ impl TerrainConfig {
                 ground_color: [0.42, 0.27, 0.17],
                 rock_color: [0.46, 0.23, 0.14],
                 bake_shadows: true,
+                erosion: None,
+                landscape: None,
                 shape: TerrainShape::Canyon,
             }),
             "valley" => Ok(Self {
@@ -84,6 +94,8 @@ impl TerrainConfig {
                 ground_color: [0.25, 0.27, 0.18],
                 rock_color: [0.34, 0.30, 0.25],
                 bake_shadows: true,
+                erosion: None,
+                landscape: None,
                 shape: TerrainShape::Valley,
             }),
             "dunes" => Ok(Self {
@@ -100,6 +112,8 @@ impl TerrainConfig {
                 ground_color: [0.58, 0.46, 0.30],
                 rock_color: [0.50, 0.38, 0.24],
                 bake_shadows: true,
+                erosion: None,
+                landscape: None,
                 shape: TerrainShape::Dunes,
             }),
             _ => fail("unknown terrain preset; expected alpine, canyon, valley, or dunes"),
@@ -194,6 +208,13 @@ impl TerrainConfig {
                         "terrain radius, height, flat_radius, base_y and seed must be finite",
                     );
                 }
+                if j["layout"] != J::Null {
+                    if j["layout"].s()? != "rules" || cfg.shape != TerrainShape::Alpine {
+                        return fail("terrain.layout rules requires the alpine preset");
+                    }
+                    cfg.landscape = Some(landscape::Landscape::build(cfg.seed)?);
+                }
+                cfg.erosion = erosion::Grid::build(&cfg, &j["erosion"])?;
                 Ok(Some(cfg))
             }
             _ => fail("terrain must be boolean or object"),
@@ -211,7 +232,9 @@ impl TerrainConfig {
             self.flat_radius,
             self.flat_radius
                 + self.radius
-                    * if self.shape == TerrainShape::Alpine {
+                    * if self.landscape.is_some() {
+                        0.08
+                    } else if self.shape == TerrainShape::Alpine {
                         0.50
                     } else {
                         0.35
@@ -221,66 +244,84 @@ impl TerrainConfig {
         let u = dx / self.radius;
         let v = dz / self.radius;
         let seed = self.seed * 0.71;
-        let shape = match self.shape {
-            TerrainShape::Dunes => {
-                let bend = (fbm2(v * 2.0 + seed, u * 0.4 - seed) - 0.5) * 0.22;
-                let cycles = (self.radius * (5.5 * 55.0 / 1800.0) / self.height.max(1.0))
-                    .min(self.sectors as f64 * 0.25);
-                let phase = (u * cycles + bend + seed).rem_euclid(1.0);
-                let rise = 0.72;
-                let dune = if phase < rise {
-                    phase / rise
-                } else {
-                    (1.0 - phase) / (1.0 - rise)
-                };
-                let e = 0.09;
-                let rounded = if dune < e {
-                    let q = dune / e;
-                    e * q * q * (2.0 - q)
-                } else if dune > 1.0 - e {
-                    let q = (1.0 - dune) / e;
-                    1.0 - e * q * q * (2.0 - q)
-                } else {
-                    dune
-                };
-                rounded.powf(self.ridge_power / 1.25)
-            }
-            TerrainShape::Canyon => {
-                let river = 0.08 * (v * 4.0 + seed).sin() - 0.08 * seed.sin();
-                let channel = (u - river).abs();
-                let terraces = 0.06 * smoothstep(0.12, 0.15, channel)
-                    + 0.08 * smoothstep(0.19, 0.22, channel)
-                    + 0.68 * smoothstep(0.30, 0.310, channel);
-                let mx = (u - river - 0.19) / 0.10;
-                let mz = (v - 0.48) / 0.15;
-                let mesa1 = 1.0 - smoothstep(0.72, 1.0, (mx * mx + mz * mz).sqrt());
-                let mx2 = (u - river + 0.19) / 0.10;
-                let mz2 = (v + 0.48) / 0.15;
-                let mesa2 = 1.0 - smoothstep(0.72, 1.0, (mx2 * mx2 + mz2 * mz2).sqrt());
-                let bed = (1.0 - smoothstep(0.030, 0.045, channel)) * 0.08;
-                terraces
-                    .max(0.82 * mesa1.max(mesa2) * (1.0 - smoothstep(0.23, 0.31, channel)))
-                    .clamp(0.0, 1.0)
-                    .powf(self.ridge_power / 1.65)
-                    - bed
-            }
-            TerrainShape::Alpine => {
-                let wx = u * 9.5 + seed;
-                let wz = v * 9.5 - seed * 0.6;
-                let warp_x = wx + (fbm2(wx * 0.7 + 3.1, wz * 0.7 - 2.7) - 0.5) * 0.8;
-                let warp_z = wz + (fbm2(wx * 0.7 - 5.2, wz * 0.7 + 4.4) - 0.5) * 0.8;
-                ridged_fbm2(warp_x, warp_z).powf(self.ridge_power)
-            }
-            TerrainShape::Valley => {
-                let center = 0.08 * (v * 3.0 + seed).sin() - 0.08 * seed.sin();
-                let side = (u - center).abs();
-                let valley = smoothstep(0.06, 0.25, side);
-                let ridges = 0.90
-                    + 0.10 * ridged_fbm2(u * 4.0 + seed, v * 4.0 - seed).powf(self.ridge_power);
-                valley * ridges
+        let shape = if let Some(field) = &self.landscape {
+            let angular = std::f64::consts::TAU / self.sectors as f64;
+            let radial = (self.radius / (0.35 * self.flat_radius.max(3.))).ln() / self.rings as f64;
+            field
+                .sample_filtered(u, v, angular.max(radial) * dist / self.radius)
+                .powf(self.ridge_power / 1.9)
+        } else {
+            match self.shape {
+                TerrainShape::Dunes => {
+                    let bend = (fbm2(v * 2.0 + seed, u * 0.4 - seed) - 0.5) * 0.22;
+                    let cycles = (self.radius * (5.5 * 55.0 / 1800.0) / self.height.max(1.0))
+                        .min(self.sectors as f64 * 0.25);
+                    let phase = (u * cycles + bend + seed).rem_euclid(1.0);
+                    let rise = 0.72;
+                    let dune = if phase < rise {
+                        phase / rise
+                    } else {
+                        (1.0 - phase) / (1.0 - rise)
+                    };
+                    let e = 0.09;
+                    let rounded = if dune < e {
+                        let q = dune / e;
+                        e * q * q * (2.0 - q)
+                    } else if dune > 1.0 - e {
+                        let q = (1.0 - dune) / e;
+                        1.0 - e * q * q * (2.0 - q)
+                    } else {
+                        dune
+                    };
+                    rounded.powf(self.ridge_power / 1.25)
+                }
+                TerrainShape::Canyon => {
+                    let river = 0.08 * (v * 4.0 + seed).sin() - 0.08 * seed.sin();
+                    let channel = (u - river).abs();
+                    let terraces = 0.06 * smoothstep(0.12, 0.15, channel)
+                        + 0.08 * smoothstep(0.19, 0.22, channel)
+                        + 0.68 * smoothstep(0.30, 0.310, channel);
+                    let mx = (u - river - 0.19) / 0.10;
+                    let mz = (v - 0.48) / 0.15;
+                    let mesa1 = 1.0 - smoothstep(0.72, 1.0, (mx * mx + mz * mz).sqrt());
+                    let mx2 = (u - river + 0.19) / 0.10;
+                    let mz2 = (v + 0.48) / 0.15;
+                    let mesa2 = 1.0 - smoothstep(0.72, 1.0, (mx2 * mx2 + mz2 * mz2).sqrt());
+                    let bed = (1.0 - smoothstep(0.030, 0.045, channel)) * 0.08;
+                    terraces
+                        .max(0.82 * mesa1.max(mesa2) * (1.0 - smoothstep(0.23, 0.31, channel)))
+                        .clamp(0.0, 1.0)
+                        .powf(self.ridge_power / 1.65)
+                        - bed
+                }
+                TerrainShape::Alpine => {
+                    let wx = u * 9.5 + seed;
+                    let wz = v * 9.5 - seed * 0.6;
+                    let warp_x = wx + (fbm2(wx * 0.7 + 3.1, wz * 0.7 - 2.7) - 0.5) * 0.8;
+                    let warp_z = wz + (fbm2(wx * 0.7 - 5.2, wz * 0.7 + 4.4) - 0.5) * 0.8;
+                    // Fade detail below the angular mesh spacing, including the cusp
+                    // of the main ridge. Keep the same field for shadows and scatter.
+                    let angular = std::f64::consts::TAU / self.sectors as f64;
+                    let radial =
+                        (self.radius / (0.35 * self.flat_radius.max(3.))).ln() / self.rings as f64;
+                    let footprint = 9.5 * angular.max(radial) * dist / self.radius;
+                    alpine_ridges(warp_x, warp_z, footprint).powf(self.ridge_power)
+                }
+                TerrainShape::Valley => {
+                    let center = 0.08 * (v * 3.0 + seed).sin() - 0.08 * seed.sin();
+                    let side = (u - center).abs();
+                    let valley = smoothstep(0.06, 0.25, side);
+                    let ridges = 0.90
+                        + 0.10 * ridged_fbm2(u * 4.0 + seed, v * 4.0 - seed).powf(self.ridge_power);
+                    valley * ridges
+                }
             }
         };
-        self.base_y + self.height * blend * shape
+        let original = self.base_y + self.height * blend * shape;
+        match &self.erosion {
+            Some(grid) => original + grid.offset(dx, dz, dist, self),
+            None => original,
+        }
     }
 
     pub fn normal_at(&self, x: f64, z: f64, center_xz: [f64; 2], eps: f64) -> V {
@@ -332,6 +373,69 @@ impl TerrainConfig {
 pub struct TerrainBuilt {
     pub model: Model,
     pub paint: Materials,
+}
+
+impl TerrainBuilt {
+    // Scatter against the actual polygon, not the unsampled peaks between its vertices.
+    fn surface(&self, cfg: &TerrainConfig, x: f64, z: f64) -> Option<(f64, V)> {
+        let mesh = &self.model.meshes[0];
+        let v = &mesh.verts;
+        let n = cfg.sectors;
+        let p = V(x, 0., z);
+        let faces = if cfg.shape == TerrainShape::Dunes {
+            // Interior rows have constant X. The two curved end caps use the end strips.
+            let mut row = 0;
+            let mut hi = cfg.rings - 1;
+            while row + 1 < hi {
+                let mid = (row + hi) / 2;
+                if x < v[1 + mid * n].0 {
+                    hi = mid;
+                } else {
+                    row = mid;
+                }
+            }
+            // The center quad is split into four faces instead of two.
+            let start = |i: usize| 2 * (i * (n - 1) + usize::from(i >= cfg.rings / 2));
+            &mesh.triangles[start(row)..start(row + 1)]
+        } else {
+            let d = p - v[0];
+            let tau = std::f64::consts::TAU;
+            let sector = ((d.2.atan2(d.0).rem_euclid(tau) * n as f64 / tau) as usize) % n;
+            let mut lo = 0;
+            let mut hi = cfg.rings;
+            // Search the chords, not the nominal radii. The outer polygon is inscribed.
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let base = 1 + mid * n;
+                let a = v[base + sector];
+                let b = v[base + (sector + 1) % n];
+                if (b - a).cross(p - a).1 > 0. {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == cfg.rings {
+                return None;
+            }
+            if lo == 0 {
+                &mesh.triangles[sector..sector + 1]
+            } else {
+                let i = n + 2 * ((lo - 1) * n + sector);
+                &mesh.triangles[i..i + 2]
+            }
+        };
+        for &[i, j, k] in faces {
+            let (a, b, c) = (v[i], v[j], v[k]);
+            let normal = (b - a).cross(c - a);
+            let u = (p - a).cross(c - a).1 / normal.1;
+            let w = (b - a).cross(p - a).1 / normal.1;
+            if u >= -1e-9 && w >= -1e-9 && u + w <= 1. + 1e-9 {
+                return Some((a.1 + u * (b.1 - a.1) + w * (c.1 - a.1), normal));
+            }
+        }
+        None
+    }
 }
 
 pub fn build_terrain_mesh(
@@ -506,7 +610,7 @@ pub struct InstanceGroupBuilt {
 
 pub fn parse_instance_groups(
     j: &J,
-    terrain: Option<&TerrainConfig>,
+    terrain: Option<(&TerrainConfig, &TerrainBuilt)>,
     center_xz: [f64; 2],
     load: &mut impl FnMut(&Path) -> R<Arc<Model>>,
     mem_limit: usize,
@@ -517,6 +621,7 @@ pub fn parse_instance_groups(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(groups_j.len());
+    let mut textures = crate::material::InstanceTextures::default();
     let over = |what: String, need: usize| {
         let mb = |b: usize| b as f64 / (1 << 20) as f64;
         format!(
@@ -550,7 +655,11 @@ pub fn parse_instance_groups(
         };
         let mat_src = ov_holder.as_ref().unwrap_or(j);
         let paint = if j["appearance"].s().unwrap_or("material") == "material" {
-            let mat = Materials::load_budget(&model, mat_src, mem_limit - *budget)?;
+            let mat = if groups_j.len() == 1 {
+                Materials::load_budget(&model, mat_src, mem_limit - *budget)?
+            } else {
+                textures.load(&model, mat_src, mem_limit - *budget)?
+            };
             *budget += mat.footprint();
             if *budget > mem_limit {
                 return fail(&over(format!("instances[{gi}] textures"), *budget));
@@ -651,6 +760,14 @@ pub fn parse_instance_groups(
 
         if g["scatter"] != J::Null {
             let sc = &g["scatter"];
+            let generated_tree = model.doc["materials"]
+                .list()?
+                .iter()
+                .any(|m| matches!(m["name"].s(), Ok("bark_pine_0" | "bark_broadleaf_0")));
+            let variation = sc["shape_variation"].opt_f(if generated_tree { 1. } else { 0. })?;
+            if !(0.0..=1.0).contains(&variation) {
+                return fail("scatter.shape_variation must be in 0..=1");
+            }
             let radius = sc["radius"].opt_f(40.0)?;
             let min_radius = sc["min_radius"].opt_f(0.0)?;
             if !radius.is_finite()
@@ -701,12 +818,66 @@ pub fn parse_instance_groups(
                 sc["tint_hi"].numbers::<3>()?
             };
 
+            let spacing = sc["min_spacing_m"].opt_f(0.)?;
+            if !(0.0..=40000.).contains(&spacing) {
+                return fail("instances.scatter.min_spacing_m must be 0..40000");
+            }
+            let zones = sc["exclude_xz"].list()?;
+            if zones.len() > 64 {
+                return fail("instances.scatter.exclude_xz allows at most 64 rectangles");
+            }
+            let zones = zones
+                .iter()
+                .map(|v| {
+                    let [a, b, c, d] = v.numbers::<4>()?;
+                    if a > c || b > d {
+                        return fail("exclude_xz expects [xmin,zmin,xmax,zmax]");
+                    }
+                    Ok([a, b, c, d])
+                })
+                .collect::<R<Vec<_>>>()?;
+            let wet = if sc["wetness"] == J::Null {
+                None
+            } else {
+                let [lo, hi] = sc["wetness"].numbers::<2>()?;
+                if !align_to_terrain
+                    || terrain.is_none()
+                    || !(0.0..=1.).contains(&lo)
+                    || !(lo..=1.).contains(&hi)
+                {
+                    return fail("scatter.wetness needs aligned terrain and [min,max] within 0..1");
+                }
+                Some([lo, hi])
+            };
+            // Each cell points into the transform array. Only its eight neighbours can overlap.
+            let slots = if spacing > 0. { scatter_count } else { 0 };
+            let scratch = slots.saturating_mul(96);
+            if budget.saturating_add(scratch) > mem_limit {
+                return fail(&over(
+                    format!("instances[{gi}] spacing grid"),
+                    budget.saturating_add(scratch),
+                ));
+            }
+            let mut heads = std::collections::HashMap::<(i64, i64), usize>::with_capacity(slots);
+            let mut prev = Vec::<usize>::with_capacity(slots);
+            let limited_slope = min_slope > 0. || max_slope < 90.;
             let mut rng = SplitMix::new(seed_f.to_bits() ^ 0x9e37_79b9_7f4a_7c15);
+            let forest = if sc["layout"] == J::Null {
+                None
+            } else {
+                if sc["layout"].s()? != "rules" {
+                    return fail("scatter.layout must be rules");
+                }
+                Some(forest::Forest::build(seed_f)?)
+            };
+            let mut density = SplitMix::new(seed_f.to_bits() ^ 0x5adb_b16c_2af1_9982);
             let r0_2 = min_radius * min_radius;
             let r1_2 = radius * radius;
-            let max_attempts = scatter_count.saturating_mul(6);
+            // Cluster masks discard candidates before terrain and spacing queries.
+            let max_attempts = scatter_count.saturating_mul(if forest.is_some() { 12 } else { 6 });
             let mut attempts = 0usize;
             while items.len() < target && attempts < max_attempts {
+                #[allow(clippy::manual_is_multiple_of)]
                 if attempts % 1024 == 0 {
                     crate::tick()?;
                 }
@@ -717,26 +888,85 @@ pub fn parse_instance_groups(
                 let ang = u_a * std::f64::consts::TAU;
                 let x = sc_center[0] + r * ang.cos();
                 let z = sc_center[1] + r * ang.sin();
-                let (y, nrm) = if align_to_terrain && let Some(terr) = terrain {
-                    let h = terr.height_at(x, z, center_xz);
-                    let n = terr.normal_at(x, z, center_xz, 0.8);
-                    (h, n)
+                #[allow(clippy::collapsible_if)]
+                if let Some(f) = &forest {
+                    if !f.accept(
+                        (x - sc_center[0]) / radius,
+                        (z - sc_center[1]) / radius,
+                        density.f64(),
+                    ) {
+                        continue;
+                    }
+                }
+                // Compare stored f32 positions, including at exclusion boundaries.
+                let px = x as f32 as f64;
+                let pz = z as f32 as f64;
+                if zones
+                    .iter()
+                    .any(|&[a, b, c, d]| a <= px && px <= c && b <= pz && pz <= d)
+                {
+                    continue;
+                }
+                let cell = if spacing > 0. {
+                    let step = spacing.max(1e-6);
+                    let ix = (px / step).floor() as i64;
+                    let iz = (pz / step).floor() as i64;
+                    let mut blocked = false;
+                    'near: for u in ix.saturating_sub(1)..=ix.saturating_add(1) {
+                        for v in iz.saturating_sub(1)..=iz.saturating_add(1) {
+                            let Some(&first) = heads.get(&(u, v)) else {
+                                continue;
+                            };
+                            let mut idx = first;
+                            while idx != usize::MAX {
+                                let m = &items[idx].mat;
+                                let dx = px - m[12] as f64;
+                                let dz = pz - m[14] as f64;
+                                if dx * dx + dz * dz < (spacing * spacing).max(f64::MIN_POSITIVE) {
+                                    blocked = true;
+                                    break 'near;
+                                }
+                                idx = prev[idx - transforms.len()];
+                            }
+                        }
+                    }
+                    if blocked {
+                        continue;
+                    }
+                    Some((ix, iz))
                 } else {
-                    (0.0, V::Y)
+                    None
                 };
-                if let Some(mh) = min_h
-                    && y < mh
-                {
+                let (y, normal) = if let Some((t, built)) = terrain.filter(|_| align_to_terrain) {
+                    let Some(surface) = built.surface(t, px, pz) else {
+                        continue;
+                    };
+                    if let Some([lo, hi]) = wet {
+                        // Sample the same continuous field at all five points for concavity.
+                        let e = t.erosion.as_ref().map_or(0.8, |grid| grid.cell.max(0.8));
+                        let [l, r, b, f] = [(x - e, z), (x + e, z), (x, z - e), (x, z + e)]
+                            .map(|(u, v)| t.height_at(u, v, center_xz));
+                        let h = t.height_at(x, z, center_xz);
+                        let w = (((l + r + b + f) * 0.25 - h) / (0.25 * e)).clamp(0., 1.);
+                        if w < lo || w > hi {
+                            continue;
+                        }
+                    }
+                    surface
+                } else {
+                    (0., V::Y)
+                };
+                if min_h.is_some_and(|mh| y < mh) || max_h.is_some_and(|mh| y > mh) {
                     continue;
                 }
-                if let Some(mxh) = max_h
-                    && y > mxh
-                {
-                    continue;
+                if limited_slope {
+                    let slope = normal.unit().1.abs().min(1.).acos().to_degrees();
+                    if slope < min_slope || slope > max_slope {
+                        continue;
+                    }
                 }
-                let slope_deg = nrm.1.clamp(-1.0, 1.0).acos().to_degrees();
-                if slope_deg < min_slope || slope_deg > max_slope {
-                    continue;
+                if let Some(key) = cell {
+                    prev.push(heads.insert(key, items.len()).unwrap_or(usize::MAX));
                 }
                 let s = scale_range[0] + rng.f64() * (scale_range[1] - scale_range[0]);
                 let yaw = if yaw_random { rng.f64() * 360.0 } else { 0.0 };
@@ -754,10 +984,30 @@ pub fn parse_instance_groups(
                 let seed_u = rng.f64() as f32;
                 let tint: [f32; 3] =
                     std::array::from_fn(|k| (tint_lo[k] + (tint_hi[k] - tint_lo[k]) * tf) as f32);
+                // Independent stream keeps the placement, tint and seed of every later tree intact.
+                let mut scale = [s; 3];
+                let mut rot = [rx, yaw, rz];
+                if variation > 0. {
+                    let mut shape = SplitMix::new(u64::from(seed_u.to_bits()));
+                    for axis in [0, 2] {
+                        scale[axis] *= 1. + variation * 0.14 * (2. * shape.f64() - 1.);
+                        if sc["tilt_deg"] == J::Null {
+                            rot[axis] += variation * 2.5 * (2. * shape.f64() - 1.);
+                        }
+                    }
+                }
                 items.push(InstanceItem {
-                    mat: compose_trs([x, y, z], [rx, yaw, rz], [s; 3]),
+                    mat: compose_trs([x, y, z], rot, scale),
                     tint_seed: [tint[0], tint[1], tint[2], seed_u],
                 });
+            }
+            if items.len() < target
+                && (forest.is_some() || spacing > 0. || wet.is_some() || !zones.is_empty())
+            {
+                crate::system::input_warning(format!(
+                    "instances[{gi}].scatter placed {} of {scatter_count} after {attempts} attempts; relax the filters or spacing",
+                    items.len() - transforms.len()
+                ));
             }
         }
 
@@ -849,6 +1099,30 @@ fn ridged2(x: f64, z: f64) -> f64 {
     t * t
 }
 
+fn alpine_ridges(x: f64, z: f64, step: f64) -> f64 {
+    let ridge = |x, z, freq| {
+        let mix = smoothstep(0.12, 0.55, step * freq);
+        if mix >= 1. {
+            0.55
+        } else {
+            ridged2(x, z) * (1. - mix) + 0.55 * mix
+        }
+    };
+    let d = (2. * noise2(x, z) - 1.).abs();
+    // Average the sharp apex across a fraction of the sample footprint.
+    let width = (step * 0.6).min(0.45);
+    let d = if d < width {
+        (width + d * d / width) * 0.5
+    } else {
+        d
+    };
+    // Preserve crest height when filtering, so the snow line still crosses peaks.
+    (((1. - d) / (1. - 0.5 * width)).powi(2)
+        + 0.5 * ridge(x * 2.13 + 3.7, z * 2.13 - 1.9, 2.13)
+        + 0.25 * ridge(x * 4.31 - 1.2, z * 4.31 + 4.1, 4.31))
+        / 1.75
+}
+
 fn ridged_fbm2(x: f64, z: f64) -> f64 {
     (ridged2(x, z)
         + 0.5 * ridged2(x * 2.13 + 3.7, z * 2.13 - 1.9)
@@ -881,6 +1155,27 @@ mod tests {
         let min_sh = m.colors.iter().map(|c| c[0]).fold(1.0f32, f32::min);
         let max_sh = m.colors.iter().map(|c| c[0]).fold(0.0f32, f32::max);
         assert!(max_sh > min_sh, "baked shadows should vary across terrain");
+    }
+
+    #[test]
+    fn filtered_alpine_preserves_snow_and_suppresses_subcell_noise() {
+        let cfg = TerrainConfig::preset("alpine").unwrap();
+        let built = build_terrain_mesh(&cfg, [0.; 2], [0., 1., 0.]);
+        assert!(
+            built.model.meshes[0]
+                .verts
+                .iter()
+                .any(|p| p.1 > cfg.snow_line.unwrap())
+        );
+        let variation = |step| {
+            (0..100)
+                .map(|i| {
+                    let x = i as f64 * 0.1;
+                    (alpine_ridges(x, 1., step) - alpine_ridges(x + 0.05, 1., step)).abs()
+                })
+                .sum::<f64>()
+        };
+        assert!(variation(0.6) < variation(0.));
     }
 
     #[test]
@@ -1119,9 +1414,147 @@ mod tests {
     }
 
     #[test]
+    fn scatter_shape_only_changes_generated_linear_transforms() {
+        let model = dummy_model();
+        let mut req = parse(
+            br#"{"appearance":"clay","instances":[{"model":"bush.glb",
+            "transforms":[{"pos":[1,2,3]}],"scatter":{"count":8,"seed":23}}]}"#,
+        )
+        .unwrap();
+        let build = |j: &J| {
+            parse_instance_groups(
+                j,
+                None,
+                [0.; 2],
+                &mut |_| Ok(Arc::clone(&model)),
+                1 << 26,
+                &mut 0,
+            )
+            .unwrap()
+            .remove(0)
+            .items
+        };
+        let base = build(&req);
+        let J::Arr(groups) = &mut req["instances"] else {
+            unreachable!()
+        };
+        groups[0]["scatter"]["shape_variation"] = crate::json::num(1);
+        let shaped = build(&req);
+        assert_eq!(base[0].mat, shaped[0].mat);
+        assert_ne!(base[1].mat, shaped[1].mat);
+        for ((a, b), again) in base.iter().zip(shaped).zip(build(&req)) {
+            assert_eq!(a.tint_seed, b.tint_seed);
+            assert_eq!(a.mat[12..], b.mat[12..]);
+            assert_eq!(b.mat, again.mat);
+        }
+    }
+
+    #[test]
+    fn scatter_spacing_and_exclusion() {
+        let dummy = dummy_model();
+        let req=parse(br#"{"appearance":"clay","instances":[{"model":"tree.glb","transforms":[{"pos":[0,0,0]}],"scatter":{"count":300,"radius":30,"min_spacing_m":1.8,"exclude_xz":[[-2,-30,2,30]]}}]}"#).unwrap();
+        let build = || {
+            parse_instance_groups(
+                &req,
+                None,
+                [0.; 2],
+                &mut |_| Ok(Arc::clone(&dummy)),
+                1 << 28,
+                &mut 0,
+            )
+            .unwrap()
+            .remove(0)
+            .items
+        };
+        let items = build();
+        assert_eq!(items.len(), 301);
+        for (i, a) in items.iter().enumerate().skip(1) {
+            assert!(a.mat[12].abs() > 2.);
+            for b in &items[1..i] {
+                assert!((a.mat[12] - b.mat[12]).hypot(a.mat[14] - b.mat[14]) >= 1.799999);
+            }
+        }
+        assert!(items.iter().zip(build()).all(|(a, b)| a.mat == b.mat));
+    }
+
+    #[test]
+    fn scatter_contacts_every_mesh_strip() {
+        for preset in ["alpine", "dunes", "canyon", "valley"] {
+            for (rings, sectors) in [(12, 24), (13, 25)] {
+                let mut cfg = TerrainConfig::preset(preset).unwrap();
+                cfg.rings = rings;
+                cfg.sectors = sectors;
+                let built = build_terrain_mesh(&cfg, [17., -31.], [0., 1., 0.]);
+                let mesh = &built.model.meshes[0];
+                for &[a, b, c] in &mesh.triangles {
+                    let v = &mesh.verts;
+                    let p = (v[a] + v[b] + v[c]) * (1. / 3.);
+                    let (y, _) = built.surface(&cfg, p.0, p.2).unwrap();
+                    assert!((y - p.1).abs() < 1e-6, "{preset} {p:?}");
+                }
+                assert!(built.surface(&cfg, cfg.radius * 2., 0.).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rule_layout_with_erosion_and_cluster_filters() {
+        let invalid = parse(br#"{"preset":"canyon","layout":"rules"}"#).unwrap();
+        assert!(TerrainConfig::parse(&invalid).is_err());
+        let params=parse(br#"{"preset":"alpine","layout":"rules","seed":22,"erosion":{},"radius":140,"height":24,"rings":40,"sectors":64}"#).unwrap();
+        let terrain = TerrainConfig::parse(&params).unwrap().unwrap();
+        let built = build_terrain_mesh(&terrain, [0.; 2], [0., 1., 0.]);
+        let dummy = dummy_model();
+        let req=parse(br#"{"appearance":"clay","instances":[{"model":"tree.glb","scatter":{"layout":"rules","count":300,"radius":110,"exclude_xz":[[-110,-110,36,110]]}}]}"#).unwrap();
+        let run = || {
+            parse_instance_groups(
+                &req,
+                Some((&terrain, &built)),
+                [0.; 2],
+                &mut |_| Ok(Arc::clone(&dummy)),
+                1 << 28,
+                &mut 0,
+            )
+            .unwrap()
+            .remove(0)
+            .items
+        };
+        let items = run();
+        assert_eq!(items.len(), 300);
+        for (a, b) in items.iter().zip(run()) {
+            assert_eq!(a.mat, b.mat);
+            assert!(a.mat[12] > 36.);
+            let (h, _) = built
+                .surface(&terrain, a.mat[12] as f64, a.mat[14] as f64)
+                .unwrap();
+            assert_eq!(h as f32, a.mat[13]);
+        }
+    }
+    #[test]
+    fn scatter_impossible_spacing_and_wetness() {
+        let dummy = dummy_model();
+        let terrain = TerrainConfig::preset("alpine").unwrap();
+        let built = build_terrain_mesh(&terrain, [0.; 2], [0., 1., 0.]);
+        let req = parse(br#"{"appearance":"clay","instances":[{"model":"tree.glb","scatter":{"count":20,"radius":10,"min_spacing_m":30,"wetness":[0,1]}}]}"#).unwrap();
+        let build = |ground| {
+            parse_instance_groups(
+                &req,
+                ground,
+                [0.; 2],
+                &mut |_| Ok(Arc::clone(&dummy)),
+                1 << 28,
+                &mut 0,
+            )
+        };
+        assert!(build(None).is_err());
+        assert_eq!(build(Some((&terrain, &built))).unwrap()[0].items.len(), 1);
+    }
+
+    #[test]
     fn scatter_determinism_and_slope_filter() {
         let dummy = dummy_model();
         let terrain = TerrainConfig::preset("alpine").unwrap();
+        let built = build_terrain_mesh(&terrain, [0.; 2], [0., 1., 0.]);
         let req = parse(
             br#"{
                 "op":"shot",
@@ -1138,7 +1571,7 @@ mod tests {
         let mut b1 = 0usize;
         let g1 = parse_instance_groups(
             &req,
-            Some(&terrain),
+            Some((&terrain, &built)),
             [0.0, 0.0],
             &mut |_| Ok(Arc::clone(&dummy)),
             1 << 28,
@@ -1148,7 +1581,7 @@ mod tests {
         let mut b2 = 0usize;
         let g2 = parse_instance_groups(
             &req,
-            Some(&terrain),
+            Some((&terrain, &built)),
             [0.0, 0.0],
             &mut |_| Ok(Arc::clone(&dummy)),
             1 << 28,

@@ -1,6 +1,6 @@
 # FormFrame Architecture, Cross-Platform Matrix & Refactoring Roadmap
 
-> Pure Rust (0 external Cargo crates, default auto: OpenGL GPU first, CPU fallback) — Windows x64, macOS (Apple Silicon & Intel), Linux.
+> Pure Rust (0 external `crates.io` crates; in-tree zero-dep `mjcore`, default auto: OpenGL GPU first, CPU fallback) — Windows x64, macOS (Apple Silicon & Intel), Linux.
 
 ---
 
@@ -8,13 +8,17 @@
 
 | Document | Audience | Scope |
 |---|---|---|
-| [README.md](../README.md) | Humans (English) | Overview, operation map, cross-platform quickstart, feature highlights |
-| [README.ko.md](../README.ko.md) | Humans (한국어) | 전체 기능 설명, 렌더링·VFX·모션·배치 상세 가이드 |
-| [AGENTS.md](../AGENTS.md) | AI Agents | Discovery commands (`tool index` → `domain` → `describe`, `template`, `preset`) with their size bounds, workflow lookup, 6-domain op table with built-in commands, CLI flags (connection, resources, `shot` explore/override/scope tools), response shape |
+| [README.md](../README.md) | Humans (English) | Landing overview, free Core vs paid Pro comparison, install, `formframe init` setup, quick try-it |
+| [README.ko.md](../README.ko.md) | Humans (한국어) | 개요, 무료 Core / 유료 Pro 비교, 설치, `formframe init` 연동, 바로 써보기 |
+| [docs/REFERENCE.md](REFERENCE.md) | Humans & AI (English) | Full 42-op / 6-domain technical reference (grouped 6+12+11+13), feature highlights, build & test, licensing |
+| [docs/REFERENCE.ko.md](REFERENCE.ko.md) | Humans & AI (한국어) | 전체 42개 op / 6개 도메인 기술 참조(분류표 6+12+11+13), 기능 상세, 빌드·테스트, 라이선스 |
+| [docs/GUIDE.md](GUIDE.md) | CLI Users & AI Agents | Embedded CLI guide (`formframe guide`), photoreal setup, `make-model` environment/tree/grass guides, native `layout: "rules"` |
+| [docs/CLI.md](CLI.md) | CLI Users & AI Agents | CLI flags, `--prefer`/`--override`, cache usage, NeDO cloth setup, environment variables |
+| [AGENTS.md](../AGENTS.md) | AI Agents | First-task router (photoreal setup order, goal-to-op table, dry-run/recommendation rules, pointers to `CLI.md`/`GUIDE.md`; `CLAUDE.md` delegates via `@AGENTS.md`) |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
 | [측정 사전](measurements.md) | AI operators (한국어) | 결과 경로, 측정 조건과 단위, 누락 사유, 보존된 결과 조회 및 대조 사례 |
-| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate & clean-room code purity rules, verification workflow, CLA requirement |
-| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | AGPL-3.0-or-later / Commercial dual-license core & user-installed external tools (FFmpeg, optional Instant Meshes) |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero external `crates.io` crates & clean-room code purity rules, verification workflow, CLA requirement |
+| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | `AGPL-3.0-or-later` / Commercial dual-license core, zero external `crates.io` deps, in-tree `mjcore` MIT & CC0/CC-BY-4.0 asset credits, and subprocess isolation (FFmpeg, optional Instant Meshes, NeDO, `pathtrace`) |
 | [LICENSE](../LICENSE) | All Users | GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) full text |
 | [LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md) | Commercial / Studio / SaaS | Commercial dual-license terms, SaaS/OEM exemption, generated-output freedom & GPL-free packaging (no bundled third-party binaries) |
 | [CLA.md](../CLA.md) | External Contributors | Contributor License Agreement (`AGPL-3.0-or-later` + Commercial dual-licensing rights) |
@@ -33,6 +37,7 @@
 
 ### A. Entry, Validation & Orchestration
 - `src/main.rs` — Public binary entrypoint calling `run_cli_with_extensions(None)`.
+- `src/bin/ff-path.rs` — Optional `pathtrace` exporter binary (`ff-path job.json scene.fft`, `--inspect`, `--sky`) feeding the isolated photoreal runtime.
 - `src/lib.rs` — Crate root: module list, public re-exports and the shared `R` / `fail` / `read_json` helpers.
 - `src/cli.rs` — CLI argument parsing and subcommands, `run_cli_with_extensions` / `run_cli_with_registry`.
 - `src/output.rs` — Atomic output writer `Output` (temporary file, then rename).
@@ -50,7 +55,8 @@
 - `src/batch.rs` + `src/batch/sha256.rs` — DAG-parallel batch execution, `@step_id` substitution, `only_if_pass`, atomic receipts, and zero-dep pure-Rust NIST SHA-256 content hashing.
 
 ### B. Procedural Modeling, Mesh Processing & Assembly
-- `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, automatic UV atlas packing and 4-view preview PNG (`formframe make-model spec`).
+- `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, built-in generators (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`), automatic UV atlas packing, embedded surface/foliage credits (`src/modeler/surfaces/SOURCES.md`), and 4-view preview PNG (`formframe make-model spec`).
+- `mjcore/` — In-tree zero-dependency path crate (`mjcore v0.1.0`, `publish = false`, `AGPL-3.0-or-later`, MIT MarkovJunior attribution in `mjcore/LICENSE-MarkovJunior`) powering native `layout: "rules"` spatial rules.
 - `src/model.rs`, `src/buffers.rs`, `src/surface.rs`, `src/assemble.rs` — glTF 2.0 / GLB loader & packer, BVH/surface helpers, rigid bone attachment, and weight-transfer apparel skinning.
 - `src/inspect.rs` — `inspect` reporting on a `Model` (full, lightweight, compact and header-only fast path), including the rig map and mesh health summaries.
 - `src/img_decode.rs` — Image decoding for glTF textures, including JPEG.
@@ -123,10 +129,10 @@ The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GP
 |---|---|---|---|---|
 | **Core operations** | CPU and optional OpenGL via WGL | CPU | CPU and optional OpenGL via EGL | Backend availability also depends on drivers and the requested features. Inspect `formframe tool describe --op shot --fields renderer --json`. |
 | **Procedural Modeling (`op: "make-model"`)** | Full | Full | Full | Built-in pure Rust (`src/modeler/`), no external tool |
-| **Daemon IPC Transport** | Named pipe (\\.\pipe\formframe-v1.shared) | Unix socket (/tmp/ff-UID/shared.sock) | Same as Linux | Requests include an 8-byte compatibility tag before the length-prefixed JSON frame |
+| **Daemon IPC Transport** | Named pipe (`\\.\pipe\formframe-v1.shared-<id>`) | Unix socket (`/tmp/ff-<UID>/shared-<id>.sock`) | Same as Linux | Requests include an 8-byte compatibility tag before the 4-byte length-prefixed JSON frame |
 | **H.264 automatic selection** | Hardware probe then software fallback | Same | Same | [Media policy](../src/media.rs) selects software when hardware is disabled or width is below 160 or height below 64. Explicit codec requests follow their own availability checks. |
 | **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Minimal ASCII bitmap fallback | Zero external font crates |
-| **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | Soft thread count + idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` runs on all platforms |
+| **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | Soft thread count + idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` defaults to `0` (idle expiry off; positive seconds enable idle eviction on all platforms); `FORMFRAME_CACHE_MB` defaults to 25% of physical RAM (`0` disables RAM cache) |
 | **Replay Spool Compression** | Win32 `cabinet.dll` MSZIP/LZMS | Raw unlinked temp file | Raw unlinked temp file | Transparent to callers |
 
 ---
@@ -143,7 +149,7 @@ The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GP
 
 ### Dependencies and test boundaries
 
-The Rust package has no external Cargo dependencies. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. [Instant Meshes](../src/retopo.rs) is optional for the corresponding retopology mode. The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
+The Rust package has zero external `crates.io` dependencies; its only Cargo dependency is the in-tree zero-dependency path crate `mjcore = { path = "mjcore" }` (`mjcore v0.1.0`, `publish = false`, `layout: "rules"`), keeping builds 100% `--offline`. Built-in procedural modeling (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`) lives in `src/modeler/`; `src/bin/ff-path.rs` exports scenes for the optional isolated `pathtrace` runtime. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. External runtime tools run strictly as isolated user-installed OS subprocesses: FFmpeg/FFprobe (`PATH` or `FORMFRAME_FFMPEG`), optional [Instant Meshes](../src/retopo.rs) (`retopo` `mode: "instant_meshes"`, `tool_path` or `<root>/tools/instant_meshes/Instant Meshes[.exe]`), optional NeDO CUDA cloth worker (`FORMFRAME_NEDO_HOME` / `~/.formframe/nedo-home.txt`), and optional `pathtrace` OptiX/Metal worker (`FORMFRAME_PATH_DIR`). The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
 
 The schema defines the accepted job fields. Operation metadata describes what runs. The effective operation list supplies the index, domain cards, search, domain schemas and template list. Preserve the existing domain IDs and payload limits. When adding a domain, compare names and coverage against the schema. A count alone misses a duplicate paired with an omission.
 

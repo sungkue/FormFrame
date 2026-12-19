@@ -43,7 +43,6 @@ fn named(words: &[String]) -> Option<Family> {
 /// `choose`, with the handle's place deciding before object words and shape.
 /// World vectors, up Y: `handle_axis` runs along the grip and `offset_from_com` goes from the
 /// prop's centre of mass to the handle. A zero vector means unknown and leaves it to `choose`.
-
 pub(super) fn classify(
     hint: &str,
     ext: V,

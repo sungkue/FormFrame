@@ -577,16 +577,17 @@ pub fn index() -> R<J> {
         ("domains", arr(domains)),
         ("routes", J::Obj(routes)),
     ]);
-    let addins: Vec<String> = crate::ext::missing_addins()
+    // Pro registers the ops before checking a key, so list paid modules in both builds.
+    let jobs = crate::ext::ADDINS
+        .iter()
         .map(|a| format!("{}={}", a.id, a.title))
-        .collect();
-    if !addins.is_empty() {
-        // the full offer (enables, core alternative) would exceed the 2 KB index; describe prints it
-        out["addins"] = st(&format!(
-            "license required: {}; formframe tool describe --op <id>",
-            addins.join("; ")
-        ));
-    }
+        .collect::<Vec<_>>()
+        .join("; ");
+    let cli = &crate::ext::SHORTFORM;
+    out["addins"] = st(&format!(
+        "license required: {jobs} (formframe tool describe --op <id>). {}={} (Pro CLI: formframe playbook list)",
+        cli.id, cli.title
+    ));
     Ok(out)
 }
 
@@ -1368,9 +1369,7 @@ fn request_schema<'a>(
     op: &str,
     all_defs: &'a BTreeMap<String, J>,
 ) -> R<(&'a J, Option<&'static DomainSpec>)> {
-    if let Some(addin) = crate::ext::missing_addin(op) {
-        return crate::ext::pro_required_error(addin, op);
-    }
+    crate::ext::check_addin(op, None)?;
     let found = crate::ops::lookup(op);
     let Some(raw_op) = found.as_ref().and(all_defs.get(&format!("op_{op}"))) else {
         if MEASUREMENTS.iter().any(|m| m.name == op) {
@@ -1855,9 +1854,7 @@ fn resolve_fields<'a>(schema: &'a J, defs: &'a J, op: &str, paths: &[String]) ->
 /// Why the first segment `seg` of a `--fields` path is not a field of `op`, and where it is instead:
 /// a paid add-in field, an op of its own, a field one level down, a field of other ops, or a typo.
 fn not_a_field<T>(op: &str, seg: &str, node: &J, defs: &J) -> R<T> {
-    if let Some(a) = crate::ext::missing_addin(seg) {
-        return crate::ext::pro_required_error(a, seg);
-    }
+    crate::ext::check_addin(seg, Some(op))?;
     let mut msg = format!("{op}: unknown field '{seg}' in --fields");
     // nested, synonym and near names first: the same hints as a rejected submit
     let hint = field_hint_text(seg, node, defs, "");
@@ -2153,9 +2150,29 @@ pub(crate) fn compact_route(term: &str, only_op: Option<&str>) -> Option<J> {
 pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
     let norm = |t: &str| t.to_lowercase().replace(['_', '-', '.'], " ");
     let input = words.join(" ").to_lowercase();
+    if only_op.is_none()
+        && matches!(
+            input.trim(),
+            "shortform" | "playbook" | "playbook_shortform" | "숏폼" | "플레이북"
+        )
+    {
+        return Ok(obj([
+            ("query", arr(input.split_whitespace().map(st))),
+            ("ops", arr([])),
+            ("fields", arr([])),
+            ("cli", st("formframe playbook list")),
+            ("module", st(crate::ext::SHORTFORM.id)),
+            ("more", st(&crate::ext::SHORTFORM.offer())),
+            ("total", num(1)),
+        ]));
+    }
     if only_op.is_none_or(|op| op == "shot")
         && matches!(
-            norm(&input).trim(),
+            norm(&input)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str(),
             "실사화"
                 | "실사"
                 | "사진처럼"
@@ -2175,7 +2192,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             (
                 "description",
                 st(&format!(
-                    "{usage} requires a Path runtime. AI agents: follow formframe guide to detect hardware, prepare the runtime and verify output. Static GLB only, with camera animation only. Use --photoreal off for normal rendering."
+                    "{usage} (Free Core) requires a Path runtime. AI agents: follow formframe guide to detect hardware, prepare the runtime and verify output. Static GLB only, with camera animation only. Use --photoreal off for normal rendering."
                 )),
             ),
         ]);
@@ -2250,7 +2267,6 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         ops.retain(|o| *o == op);
     }
     // Multi-word add-in names are identifiers (terra_fsi must not match terrain).
-    // Single words such as world are also valid enum values in the core.
     let addin = crate::ext::addin_for(&input);
     let exact_addin = addin.filter(|_| query.len() > 1);
     // (words held, row)
@@ -2422,6 +2438,11 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
                 "material_overrides.custom_shader: ff_lit(albedo,rough,metal,normal), ff_env(dir,rough)",
             );
         }
+    }
+    if only_op.is_none_or(|op| op == "shot")
+        && let Some(note) = crate::recommend::pro::search(&input)
+    {
+        out["quality_gap"] = note;
     }
     Ok(out)
 }
@@ -2946,9 +2967,7 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
     {
         return op_template(target, minimal);
     }
-    if let Some(addin) = crate::ext::missing_addin(target) {
-        return crate::ext::pro_required_error(addin, target);
-    }
+    crate::ext::check_addin(target, None)?;
     let close = suggest(
         target,
         workflow_names().chain(crate::ops::OPS.iter().map(|d| d.name)),
@@ -3196,5 +3215,76 @@ mod tests {
         }
         let e = describe_op_brief("edit", Some(&["event_sfx".to_owned()]), false).unwrap_err();
         assert!(e.to_string().contains("did you mean 'event_audio'?"), "{e}");
+    }
+}
+
+#[test]
+fn photoreal_search_normalizes_whitespace() {
+    let usage = "formframe shot shot.json --photoreal on";
+    let photoreal: [&[&str]; 7] = [
+        &["Path", "Tracing"],
+        &["PATH-TRACING"],
+        &["Path_Tracing"],
+        &["  Cycles  "],
+        &["사진처럼"],
+        &["PhotoRealistic"],
+        &["  path ", " tracing "],
+    ];
+    for words in photoreal {
+        let owned: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let joined = owned.join(" ").to_lowercase();
+        for limit in [0usize, 1, 3] {
+            let result = search(&owned, Some("shot"), limit).unwrap();
+            let ops = result["ops"].items().unwrap();
+            assert_eq!(
+                ops.len(),
+                limit.min(1),
+                "{words:?} limit={limit}: photoreal shortcut missed or ignored limit: {}",
+                result.dump()
+            );
+            assert_eq!(result["total"], num(1), "{words:?}: {}", result.dump());
+            assert_eq!(result["fields"], arr([]), "{words:?}");
+            assert_eq!(
+                result["query"],
+                arr(joined.split_whitespace().map(st)),
+                "{words:?}: query must be whitespace-normalized words"
+            );
+            if limit > 0 {
+                assert_eq!(ops[0]["op"], st("shot"), "{words:?}");
+                assert_eq!(ops[0]["command"], st(usage), "{words:?}");
+                assert!(
+                    ops[0]["description"].s().unwrap().starts_with(usage),
+                    "{words:?}: {}",
+                    ops[0].dump()
+                );
+            }
+        }
+    }
+    let fog: [&[&str]; 5] = [
+        &["Ground Fog"],
+        &["GROUND FOG"],
+        &["ground", "fog"],
+        &["2.5d FLUID"],
+        &["바닥 안개"],
+    ];
+    for words in fog {
+        let owned: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let result = search(&owned, Some("shot"), 1).unwrap();
+        assert_eq!(
+            result["matched_path"],
+            st("vfx_fluid_2d"),
+            "{words:?}: {}",
+            result.dump()
+        );
+        assert!(
+            result["more"].s().unwrap().contains("ground_mist"),
+            "{words:?}: {}",
+            result.dump()
+        );
+        assert_eq!(
+            compact_route(&owned.join(" "), None).unwrap(),
+            arr([st("shot.vfx_fluid_2d")]),
+            "{words:?}"
+        );
     }
 }

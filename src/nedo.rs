@@ -182,6 +182,7 @@ impl Cloth {
             |key, b| key.capacity() + b.capacity(),
         )?;
         let floats = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap()) as f64;
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         for (v, b) in self
             .positions
             .iter_mut()
@@ -297,6 +298,7 @@ impl Worker {
                         }
                         let mut out = vec![0; job.expected];
                         rx.read_exact(&mut out)?;
+                        #[allow(clippy::chunks_exact_to_as_chunks)]
                         if out
                             .chunks_exact(4)
                             .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite())

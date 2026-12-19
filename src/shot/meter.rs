@@ -8,6 +8,94 @@ const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
 /// The gain is searched in 2^-4 ..= 2^4.
 const MAX_STOPS: f64 = 4.0;
 
+/// One shot-level display probe. Never sample a second framebuffer for these statistics.
+/// Near-neutral midtones vote for gray-world correction. Restrict gains to a tenth of a
+/// stop, and attenuate them when few neutral pixels exist, preserving intentional casts.
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    pub balance: [f32; 3],
+    /// Fractions of near-black and near-white pixels, respectively.
+    pub tails: [f64; 2],
+    pub median: f64,
+}
+
+impl Probe {
+    pub fn read(rgb: &Image) -> Option<Self> {
+        let mut hist = [0u64; 256];
+        let mut sum = [0.; 3];
+        let mut neutrals = 0u64;
+        for px in rgb.rgb.as_chunks::<3>().0 {
+            let y: f64 = px.iter().zip(LUMA).map(|(&c, k)| f64::from(c) * k).sum();
+            hist[y.round() as usize] += 1;
+            let hi = *px.iter().max().unwrap();
+            let lo = *px.iter().min().unwrap();
+            if hi as usize >= HIGHLIGHT || lo as usize <= BLACK || (hi - lo) > hi / 6 {
+                continue;
+            }
+            neutrals += 1;
+            for k in 0..3 {
+                sum[k] += f64::from(px[k]);
+            }
+        }
+        let total: u64 = hist.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let mut below = 0;
+        let median = hist.iter().position(|&n| {
+            below += n;
+            2 * below >= total
+        })? as f64
+            / 255.;
+        let tails = [
+            hist[..BLACK].iter().sum::<u64>(),
+            hist[HIGHLIGHT..].iter().sum::<u64>(),
+        ]
+        .map(|n| n as f64 / total as f64);
+        let mut balance = [1.; 3];
+        if neutrals > 0 {
+            let grey: f64 = sum.iter().zip(LUMA).map(|(&c, k)| c * k).sum();
+            let confidence = (neutrals as f64 / total as f64).sqrt();
+            balance = sum.map(|c| {
+                let stops = (0.5 * confidence * (grey / c).log2()).clamp(-0.1, 0.1);
+                if stops.abs() < 1. / 255. {
+                    1.
+                } else {
+                    stops.exp2() as f32
+                }
+            });
+        }
+        Some(Self {
+            balance,
+            tails,
+            median,
+        })
+    }
+
+    /// Bias towards recovering the larger tail, without crossing a requested median
+    /// band edge. Skip flat black/white frames where inversion has no useful signal.
+    pub fn protect(&self, y: f64, band: [f64; 2], film: &Film) -> f64 {
+        let [dark, bright] = self.tails;
+        let stops = dark - bright;
+        if stops.abs() < 1. / 255. || dark + bright >= 1. || y < band[0] || y > band[1] {
+            return 1.;
+        }
+        let edge = if stops > 0. { band[1] } else { band[0] };
+        let limit = (grey(film, edge) / grey(film, y)).log2().abs();
+        stops.clamp(-limit, limit).exp2()
+    }
+
+    pub fn apply_cpu(balance: [f32; 3], image: &mut Image) {
+        let table = balance
+            .map(|gain| std::array::from_fn::<_, 256, _>(|v| (v as f32 * gain).round() as u8));
+        for px in image.rgb.as_chunks_mut::<3>().0 {
+            for k in 0..3 {
+                px[k] = table[k][px[k] as usize];
+            }
+        }
+    }
+}
+
 /// The exposure gain that brings the weighted median display luma Y (0..1) of `rgb` into `band`. `weight` holds one
 /// weight per pixel (0 = not pooled) from the readback `hero_mask`. The gain puts Y on the
 /// nearer band edge: on the PBR path (exposure scales scene light before the display curve) Y and the edge are
@@ -33,7 +121,10 @@ pub(super) fn meter(
         below += n;
         total > 0 && 2 * below >= total
     })?;
-    let y = median as f64 / 255.;
+    adjust(median as f64 / 255., band, film)
+}
+
+pub(super) fn adjust(y: f64, band: [f64; 2], film: &Film) -> Option<(f64, [f64; 2])> {
     let edge = if y < band[0] {
         band[0]
     } else if y > band[1] {
@@ -75,6 +166,7 @@ fn grey(film: &Film, target: f64) -> f64 {
 
 /// Estimate linear light from the already rendered frame. Clipped highlights have
 /// no recoverable HDR value, so cap the inverse at four stops above white.
+#[allow(clippy::type_complexity)]
 pub(super) struct Temporal {
     linear: [f64; 256],
     blend: f64,
@@ -221,6 +313,39 @@ mod tests {
             h: 1,
             rgb: vec![v; 3 * n],
         }
+    }
+
+    #[test]
+    fn photo_neutrals_are_bounded_and_chromatic_pixels_abstain() {
+        let sample = |rgb: [u8; 3]| {
+            Probe::read(&Image {
+                w: 1,
+                h: 1,
+                rgb: rgb.to_vec(),
+            })
+            .unwrap()
+            .balance
+        };
+        assert_eq!(sample([228, 40, 15]), [1.; 3]);
+        assert_eq!(sample([0; 3]), [1.; 3]);
+        assert_eq!(sample([127; 3]), [1.; 3]);
+        let gain = sample([150, 142, 126]);
+        assert!(gain[0] < 1. && gain[2] > 1.);
+        assert!(gain.iter().all(|x| x.log2().abs() <= 0.10001));
+    }
+
+    #[test]
+    fn photo_tail_feedback_respects_subject_band() {
+        let film = Film::new(&parse(br#"{"pbr":true,"tonemap":true}"#).unwrap(), 8, 1).unwrap();
+        let gain = |codes: &[u8], y| {
+            Probe::read(&strip(codes))
+                .unwrap()
+                .protect(y, [0.33, 0.65], &film)
+        };
+        assert!(gain(&[0, 128, 128], 0.5) > 1.);
+        assert!(gain(&[255, 128, 128], 0.5) < 1.);
+        assert_eq!(gain(&[255, 128, 128], 0.33), 1.);
+        assert_eq!(gain(&[0, 128, 255], 0.5), 1.);
     }
 
     #[test]

@@ -1,0 +1,96 @@
+{
+  "op": "shot",
+  "width": 960,
+  "height": 540,
+  "fps": 30,
+  "model": "frost.glb",
+  "camera": {
+    "pos": [
+      8.0,
+      4.22,
+      0.0
+    ],
+    "target": [
+      0.0,
+      1.115,
+      0.0
+    ],
+    "fov_deg": 32.9
+  },
+  "renderer": "gpu",
+  "quality": "fast",
+  "appearance": "material",
+  "pbr": true,
+  "tonemap": true,
+  "tonemap_mode": "aces",
+  "shadows": false,
+  "bloom": {
+    "radius": 10,
+    "intensity": 0.37,
+    "threshold": 0.74
+  },
+  "ssaa": 2,
+  "ssao": false,
+  "background": [
+    7,
+    14,
+    29
+  ],
+  "passes": [
+    "rgb"
+  ],
+  "clip": "Birth",
+  "material_overrides": [
+    {
+      "match": "Lake",
+      "custom_shader": {
+        "glsl": "lake.glsl",
+        "blend": "opaque",
+        "double_sided": true,
+        "depth_test": true,
+        "uniforms": {
+          "activeFx": 1.0,
+          "sun": 0.0
+        }
+      }
+    },
+    {
+      "match": "Spire*",
+      "custom_shader": {
+        "glsl": "ice.glsl",
+        "blend": "opaque",
+        "double_sided": true,
+        "depth_test": true
+      }
+    },
+    {
+      "match": "Wind*",
+      "custom_shader": {
+        "glsl": "wind.glsl",
+        "blend": "add",
+        "double_sided": true,
+        "depth_test": true
+      }
+    },
+    {
+      "match": "Fleck*",
+      "custom_shader": {
+        "glsl": "dust.glsl",
+        "blend": "add",
+        "double_sided": true,
+        "depth_test": true
+      }
+    },
+    {
+      "match": "Mist*",
+      "custom_shader": {
+        "glsl": "mist.glsl",
+        "blend": "add",
+        "double_sided": true,
+        "depth_test": true
+      }
+    }
+  ],
+  "frame": 30,
+  "output": "peak-side.png"
+}

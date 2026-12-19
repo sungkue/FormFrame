@@ -565,7 +565,7 @@ impl<'j> Scene<'j> {
         let instance_groups = if !zero {
             crate::environment::parse_instance_groups(
                 j,
-                terrain_cfg.as_ref(),
+                terrain_cfg.as_ref().zip(terrain_built.as_ref()),
                 [center.0, center.2],
                 &mut |p| load(p),
                 mem_limit,

@@ -1,0 +1,11 @@
+camera = dict(pos=[0, 0, 6], target=[0, 0, 0], projection="ortho", ortho_scale=4)
+sky = dict(top=[4, 7, 20], horizon=[17, 24, 45], bottom=[4, 6, 16], horizon_y=.42)
+spray = [dict(kind="sparks", pos=[1.74, .80, 0], t0=.30, t1=.35, count=33, seed=81,
+              spawn=dict(shape="sphere", radius=.28), spread_deg=57, dir=[.3, .86, 0], speed=3.1, gravity=-6, drag=3, life_s=.49,
+              size=[.009, 0], streak_length=.014, tail_fade=.93, blend="add",
+              color=[[1, .57, .16], [.8, .16, .04]], opacity=.85)]
+shot(output="jade", format="png_seq", width=1280, height=720, fps=60, start_frame=0, end_frame=59,
+     renderer="gpu", camera=camera, background=sky, floor=False, vfx_particles=spray,
+     screen_shaders=[dict(glsl="jade.glsl", t0=0, t1=1, hold=False,
+                          uniforms=dict(origin=[.5, .52], scale=.94, hue=[.06, .94, .81]))],
+     frames_report=dict(rows=1, frames=[0, 9, 15, 20, 24, 30, 41, 50, 59], sheet=dict(cols=3, width=1440)))

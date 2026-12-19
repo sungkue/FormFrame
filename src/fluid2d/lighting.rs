@@ -12,6 +12,7 @@ const SHADOW_TINT: [f64; 3] = [0.0123, 0.0308, 0.0469];
 /// `uv` is unused: the light depends on the fog only, never on a screen pattern.
 // shortcut: one linear shadow tap, misses detached plumes; sample the gas upstream if those matter.
 #[inline]
+#[allow(clippy::manual_clamp)]
 pub(super) fn mist_light(
     density: f64,
     height: f64,

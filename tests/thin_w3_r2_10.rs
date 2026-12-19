@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //! R2-10 edit and text: a legacy-encoded edit or an unchanged chapter writes the baseline build's
 //! bytes (same ffmpeg for both builds); colour, image and marks-table clips, transition aliases,
 //! `audio_sources` / `audio_meter`, and sound events from a marks table, checked against the
@@ -16,9 +17,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = "D:/utill/fixwork/target_thin_base/release/formframe.exe";
-
 /// The first ffmpeg on PATH, given to both builds so their encodes can match byte for byte.
 fn ffmpeg() -> Option<PathBuf> {
     let found = std::env::split_paths(&std::env::var_os("PATH")?)
@@ -31,13 +29,13 @@ fn ffmpeg() -> Option<PathBuf> {
 }
 
 fn baseline() -> Option<PathBuf> {
-    let p = std::env::var_os("FORMFRAME_BASELINE_EXE")
-        .map_or_else(|| PathBuf::from(BASELINE), PathBuf::from);
-    if p.exists() {
-        Some(p)
-    } else {
-        eprintln!("skipped: {} is not on this machine", p.display());
-        None
+    let p = std::env::var_os("FORMFRAME_BASELINE_EXE").map(PathBuf::from);
+    match p {
+        Some(p) if p.is_file() => Some(p),
+        _ => {
+            eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
+            None
+        }
     }
 }
 
@@ -167,7 +165,7 @@ fn edit_job(out: &str, extra: &str) -> String {
 /// the track and the two event sounds where the request puts them, and no replaced clip audio.
 #[test]
 fn an_edit_without_new_fields_writes_the_baseline_bytes() {
-    let (Some(f), Some(exe)) = (ffmpeg(), baseline()) else {
+    let Some(f) = ffmpeg() else {
         return;
     };
     let tmp = TempDir::new("thin_w3_r2_10_old");
@@ -179,11 +177,13 @@ fn an_edit_without_new_fields_writes_the_baseline_bytes() {
         d,
         &edit_job("new.mp4", r#","encoding_profile":"legacy""#),
     );
-    run_with(&exe, &f, d, &edit_job("old.mp4", ""));
-    assert!(
-        fs::read(d.join("new.mp4")).unwrap() == fs::read(d.join("old.mp4")).unwrap(),
-        "the legacy edit changed its bytes"
-    );
+    if let Some(exe) = baseline() {
+        run_with(&exe, &f, d, &edit_job("old.mp4", ""));
+        assert!(
+            fs::read(d.join("new.mp4")).unwrap() == fs::read(d.join("old.mp4")).unwrap(),
+            "the legacy edit changed its bytes"
+        );
+    }
     let r = new.get("result");
     assert_eq!(r.get("marks"), &Val::Null);
     // 1.3 s + (1.5 - 0.4) s + (1.5 - 0.3) s; frame 12 / 30 fps = 0.4 s, 1.2 s, minus trim 0.1 s, plus delay 0.05 s

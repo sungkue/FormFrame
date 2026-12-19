@@ -1046,37 +1046,42 @@ impl Finish {
                     (seam / 0.004).clamp(0., 1.)
                 };
                 let joint = joint_at(q);
-                let (grain, g_grain) = fbm_grad(V(up * 2.2, v * 45. + row * 13., q.1 * 2.));
-                // Per-plank tone/sheen and grain-aligned open pores (mirrored in GLSL eval_proc).
+                // Board figure bends the fibres; grain and pores follow them. Bright grain is soft
+                // earlywood: more open pores, rougher and lower than the dense dark latewood.
                 let plank = noise(V(up.floor() * 1.618 + 0.37, row * 2.414 + 0.61, 0.5));
-                let pore_arg = V(up * 9., v * 60., q.1 * 9.);
-                let (pore, pore_raw_g) = if need_bump {
-                    noise_grad(pore_arg)
-                } else {
-                    (noise(pore_arg), V::default())
-                };
-                let pore_k = smoothstep(0.58, 0.86, pore);
+                let board = row * 13. + plank * 29.;
+                let (figure, figure_g) = noise_grad(V(up * 1.1, v * 5. + board, q.1 * 1.5));
+                let fiber = v + (figure - 0.5) * 0.03;
+                let (grain, grain_g) = fbm_grad(V(up * 2.2, fiber * 45. + board, q.1 * 2.));
+                // shortcut: 180/m matches the finest grain octave (no pixel footprint here); go finer with ray differentials.
+                let (pore, pore_g) = noise_grad(V(up * 24., fiber * 180. + board, q.1 * 24.));
+                let open = pore + 0.3 * (grain - 0.5);
+                let pore_k = smoothstep(0.58, 0.86, open);
                 let tone = (0.78 + grain * 0.42)
                     * (0.58 + 0.42 * joint)
                     * (0.90 + 0.20 * plank)
                     * (1. - 0.12 * pore_k);
                 let dh_dq = if need_bump {
-                    let dh_grain = axes.0 * (g_grain.0 * 2.2 / 1.3)
-                        + axes.1 * (g_grain.1 * 45.)
-                        + V::Y * (g_grain.2 * 2.);
-                    let pore_g = (axes.0 * (pore_raw_g.0 * 9. / 1.3)
-                        + axes.1 * (pore_raw_g.1 * 60.)
-                        + V::Y * (pore_raw_g.2 * 9.))
-                        * smoothstep_deriv(0.58, 0.86, pore);
+                    let chain = |g: V, along: f64, across: V, rise: f64| {
+                        axes.0 * (g.0 * along / 1.3) + across * g.1 + V::Y * (g.2 * rise)
+                    };
+                    let fiber_q = axes.1 + chain(figure_g, 1.1, axes.1 * 5., 1.5) * 0.03;
+                    let grain_q = chain(grain_g, 2.2, fiber_q * 45., 2.);
+                    let pore_q = (chain(pore_g, 24., fiber_q * 180., 24.) + grain_q * 0.3)
+                        * smoothstep_deriv(0.58, 0.86, open);
                     let j_dt = (joint_at(q + t * eps) - joint) / eps;
                     let j_db = (joint_at(q + b * eps) - joint) / eps;
-                    dh_grain * 0.0025 - pore_g * 0.0005 + (t * j_dt + b * j_db) * 0.003
+                    (t * j_dt + b * j_db) * 0.003 - grain_q * 0.0025 - pore_q * 0.0002
                 } else {
                     V::default()
                 };
                 Eval {
                     rgb: base_color.map(|c| c * tone),
-                    rough: (base_rough + (1. - tone) * 0.28 + (plank - 0.5) * 0.10 + 0.10 * pore_k)
+                    rough: (base_rough
+                        + (1. - joint) * 0.12
+                        + (plank - 0.5) * 0.10
+                        + (grain - 0.5) * 0.12
+                        + 0.10 * pore_k)
                         .clamp(0.02, 1.),
                     dh_dq,
                     metal: None,
@@ -2260,6 +2265,36 @@ mod tests {
         let mirror = sample(["mirror", "", ""], V::default()).0;
         assert!(mirror.metal == 1. && mirror.rough < glass.rough);
         assert!(Finish::matched(&rules, ["wood", "", ""]).unwrap().is_none());
+    }
+
+    #[test]
+    fn wood_imperfections_respect_explicit_roughness_and_bump() {
+        let wood = |bump: f64| {
+            let j = parse(
+                format!(r#"{{"material_overrides":[{{"match":"x","shader":"wood_plank","roughness":0.3,"bump_strength":{bump}}}]}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            let rules = Rule::parse(&j).unwrap();
+            Finish::matched(&rules, ["x", "", ""]).unwrap().unwrap()
+        };
+        let (flat, bumped) = (wood(0.), wood(0.18));
+        let (mut mean, mut tilted) = (0., false);
+        for i in 0..400 {
+            let p = V(f64::from(i) * 0.137, 0., f64::from(i) * 0.0931);
+            let run = |f: &Finish| {
+                let (mut s, mut n) = (Surface::clay(), V::Y);
+                f.apply(&mut s, p, &mut n);
+                (s, n)
+            };
+            let ((a, an), (b, bn)) = (run(&flat), run(&bumped));
+            // bump only moves the normal; zero leaves it alone
+            assert_eq!((a.base, a.rough), (b.base, b.rough));
+            assert!(an.dot(V::Y) > 1. - 1e-12);
+            tilted |= bn.dot(V::Y) < 0.9999;
+            mean += a.rough / 400.;
+        }
+        assert!(tilted && (mean - 0.3).abs() < 0.05, "{mean}");
     }
 
     #[test]

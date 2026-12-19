@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// Where a FormFrame Pro license is bought. One constant: swap in a store URL later.
+/// Contact for availability and module licensing.
 pub const PRO_PURCHASE: &str = "skue1004@gmail.com (FormFrame commercial license inquiry)";
 /// How a bought key is installed; the command exists only in the FormFrame Pro build.
 pub const PRO_INSTALL: &str = "formframe auth <KEY>";
@@ -50,42 +50,44 @@ pub struct Addin {
 pub const ADDINS: &[Addin] = &[
     Addin {
         id: "cosmos",
-        title: "Space & astrophysics",
+        title: "Cosmos",
         domain: "lookdev",
-        enables: "space scenes in shot.cosmos and the cosmos op: f64 N-body orbits and swing-bys, planets and rings, nebulae, black-hole and magnetar optics, with a cosmic QA gate",
+        enables: "mutual gravity for orbital flybys, ringed planets, nebulae and black-hole lensing via shot.cosmos or the cosmos op",
         fields: &["cosmos"],
         ops: &["cosmos"],
         aliases: &[],
-        free_alternative: "actors[].flight_6dof or motion_6dof for orbits and launches, background, point_lights and bloom for stars, vfx_particles for exhaust (no N-body or lensing)",
+        free_alternative: "actors[].flight_6dof or motion_6dof for orbits and launches, background, point_lights and bloom for stars, vfx_particles for exhaust (no Cosmos optical layers)",
     },
     Addin {
         id: "terra_fsi",
-        title: "Fluid-structure & weather",
+        title: "Terra FSI",
         domain: "motion",
-        enables: "two-way fluid-structure physics in shot.terra_fsi and the terra-fsi op: blast waves, wind and weather, Gerstner and shallow-water oceans, XPBD cloth and cables, fracture, smoke and fire, with an FSI QA gate",
+        enables: "two-way water and body interaction, wind, smoke, fire, deformable cables and fracture via shot.terra_fsi or the terra-fsi op",
         fields: &["terra_fsi"],
         ops: &["terra-fsi"],
         aliases: &["fsi_2way", "fsi-2way"],
         free_alternative: "vfx_fluid_2d, vfx_particles, wind, cloth_sway and spring_chains in shot (one-way: the scene does not push back)",
     },
-    Addin {
-        id: "world",
-        title: "Biomes & crowds",
-        domain: "lookdev",
-        enables: "outdoor worlds from one shot.world block or the world op: eroded terrain with 4-layer splatting, procedural PBR weathering, instanced ecosystems with LODs, NavGrid/ORCA crowds and a biome sky",
-        fields: &["world"],
-        ops: &["world"],
-        aliases: &[],
-        free_alternative: "terrain (with preset), instances and actors[] in shot, atmosphere for the sky (hand-placed, no ecosystem or crowd solver)",
-    },
 ];
+
+/// CLI-only content stays out of the job schema, shot controls and batch guards.
+pub const SHORTFORM: Addin = Addin {
+    id: "shortform",
+    title: "Shortform",
+    domain: "motion",
+    enables: "four production guides for interior blocking, motion setup, lighting cues and multi-cut continuity. Requires a Pro build with the guides bundled and shortform entitlement",
+    fields: &[],
+    ops: &[],
+    aliases: &[],
+    free_alternative: "direct the same shots manually with Core camera, motion, lighting and cut controls",
+};
 
 impl Addin {
     /// The paragraph a user sees: what the add-in adds, where to buy it, how to install, the free path.
     /// Pro license errors (`PRO_MODULE_NOT_ENTITLED`, `PRO_LICENSE_EXPIRED`, ...) append the same text.
     pub fn offer(&self) -> String {
         format!(
-            "The paid {} add-in ({}, FormFrame Pro) adds {}. Get a license: {PRO_PURCHASE}; install the key with `{PRO_INSTALL}` in the FormFrame Pro build. Free alternative: {}.",
+            "The paid {} add-in ({}, FormFrame Pro) adds {}. Availability and licensing: {PRO_PURCHASE}. Install a key with `{PRO_INSTALL}` in the FormFrame Pro build. Free alternative: {}.",
             self.title, self.id, self.enables, self.free_alternative
         )
     }
@@ -99,7 +101,7 @@ impl Addin {
     }
 }
 
-/// The add-in that owns a job op or field name (`cosmos`, `terra-fsi`, `fsi_2way`, `world`, ...).
+/// The add-in that owns a job op or field name (`cosmos`, `terra-fsi`, `fsi_2way`, ...).
 pub fn addin_for(name: &str) -> Option<&'static Addin> {
     ADDINS.iter().find(|a| a.owns(name))
 }
@@ -111,12 +113,16 @@ pub(crate) fn missing_addin(name: &str) -> Option<&'static Addin> {
     (!reg.is_some_and(|r| a.installed(&r))).then_some(a)
 }
 
-/// Every add-in this build does not register, in catalog order.
-pub(crate) fn missing_addins() -> impl Iterator<Item = &'static Addin> {
-    let reg = current();
-    ADDINS
-        .iter()
-        .filter(move |a| !reg.as_ref().is_some_and(|r| a.installed(r)))
+#[test]
+fn shortform_is_paid_cli_content_only() {
+    assert!(addin_for(SHORTFORM.id).is_none());
+    assert!(addin_for("playbook").is_none());
+    let index = crate::discovery::index().unwrap();
+    assert!(index["addins"].s().unwrap().contains("shortform=Shortform"));
+    let result = crate::discovery::search(&["숏폼".into()], None, 1).unwrap();
+    assert_eq!(result["cli"], st("formframe playbook list"));
+    assert!(result["ops"].items().unwrap().is_empty());
+    assert!(result["fields"].items().unwrap().is_empty());
 }
 
 /// `PRO_LICENSE_REQUIRED[<id>]: ...` for a paid op or field `name` this build cannot run.
@@ -133,7 +139,7 @@ pub fn pro_required_error<T>(addin: &Addin, name: &str) -> R<T> {
 pub struct PresetFamilySpec {
     /// `tool preset <id>`; must differ from the built-in family ids (those win).
     pub id: &'static str,
-    /// Job field the names go into, e.g. `world.preset`.
+    /// Job field the names go into.
     pub field: &'static str,
     pub summary: &'static str,
     pub presets: Vec<PresetSpec>,
@@ -886,20 +892,27 @@ pub(crate) fn synthesize_scene(j: &J) -> R<Option<J>> {
     Ok(out)
 }
 
-/// Rejects a paid op or field this build does not register, before schema validation can call it
-/// an unknown name.
-pub(crate) fn check_community_pro_request(j: &J) -> R<()> {
-    if let Ok(op) = j["op"].s()
-        && let Some(a) = missing_addin(op)
-    {
-        return pro_required_error(a, op);
+/// Only operation names and top-level shot/score controls can refer to the retired product.
+/// Other appearances of "world" (coordinate spaces, nested data) are independent.
+pub(crate) fn check_addin(name: &str, field_of: Option<&str>) -> R<()> {
+    if name == "world" && matches!(field_of, None | Some("shot" | "score")) {
+        return fail(
+            "WORLD_RETIRED: World was retired. Remove the world op or field. Use shot.terrain, shot.instances and shot.actors, or load an existing GLB with shot.model.",
+        );
     }
+    if let Some(addin) = missing_addin(name) {
+        return pro_required_error(addin, name);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_community_pro_request(j: &J) -> R<()> {
+    let op = j["op"].s().unwrap_or_default();
+    check_addin(op, None)?;
     if let Ok(fields) = j.obj() {
         for (k, v) in fields {
-            if *v != J::Null
-                && let Some(a) = missing_addin(k)
-            {
-                return pro_required_error(a, k);
+            if *v != J::Null {
+                check_addin(k, Some(op))?;
             }
         }
     }

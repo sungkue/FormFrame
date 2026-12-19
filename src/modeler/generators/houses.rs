@@ -36,6 +36,20 @@ enum Shutter {
     Grille,
 }
 
+/// Modeled wall construction layered over the plain wall boxes.
+#[derive(Clone, Copy)]
+enum Facing {
+    Plain,
+    /// Exposed posts and a tie rail over plaster.
+    Posts,
+    /// Waist-high lapped boards with battens and a cap.
+    Boards,
+    /// Raised plaster base course and corner pilasters.
+    Bands,
+    /// Broad raised plaster courses separated by grooves.
+    Courses,
+}
+
 #[derive(Clone, Copy)]
 enum Edge {
     X0,
@@ -103,7 +117,7 @@ fn n(v: f64) -> String {
 
 /// A wall plane: `dir` 0 faces +Z, 2 faces -Z, 1 faces +X, -1 faces -X; `at` is the plane coordinate.
 /// Facade-local `u` runs along the wall, `nn` outward from it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Face {
     dir: i8,
     at: f64,
@@ -131,6 +145,8 @@ impl Face {
 
 struct B {
     parts: Vec<Vec<String>>,
+    /// Every window's wall and occupied [u0, u1, y0, y1], so wall relief can stop around it.
+    openings: Vec<(Face, [f64; 4])>,
 }
 
 impl B {
@@ -344,6 +360,22 @@ impl Slope {
         b.cy(gm, 0.055, self.len_v, axis, x, yg, z);
         (ug, yg)
     }
+    /// Exposed rafters under the slab; walls hide all but the eaves.
+    fn rafters(&self, b: &mut B, t: f64) {
+        let k = (self.len_v / 0.5) as usize;
+        for i in 0..k {
+            self.tilt(
+                b,
+                WOOD,
+                self.len() - 0.04,
+                0.07,
+                0.05,
+                (self.h0 + self.l) / 2.0,
+                -t - 0.035,
+                self.len_v * ((i as f64 + 0.5) / k as f64 - 0.5),
+            );
+        }
+    }
     fn barges(&self, b: &mut B, t: f64) {
         for e in [-1.0, 1.0] {
             let v = e * (self.len_v / 2.0 + 0.02);
@@ -555,7 +587,9 @@ fn window(
             }
         }
     }
-    [u0, u1, y0 - 0.1, y1]
+    let open = [u0, u1, y0 - 0.1, y1];
+    b.openings.push((f, open));
+    open
 }
 
 fn choose_shutter(
@@ -604,17 +638,40 @@ fn cladding(
     let k = ((u1 - u0) / sp).round().max(1.0) as usize;
     for i in 0..k {
         let u = u0 + (u1 - u0) * (i as f64 + 0.5) / k as f64;
-        let mut segs = vec![(ya, yb)];
-        for hl in holes.iter().filter(|hl| u > hl[0] && u < hl[1]) {
-            segs = segs
-                .into_iter()
-                .flat_map(|(a, c)| [(a, c.min(hl[2])), (a.max(hl[3]), c)])
-                .filter(|(a, c)| c - a > 0.08)
-                .collect();
-        }
-        for (a, c) in segs {
+        let cuts = holes.iter().filter(|hl| u > hl[0] && u < hl[1]);
+        for (a, c) in clear_spans(ya, yb, cuts.map(|hl| (hl[2], hl[3]))) {
             b.fb(m, f, u, (a + c) / 2.0, dn / 2.0, wu, c - a, dn);
         }
+    }
+}
+
+/// The parts of `a..c` left outside every cut, dropping slivers next to a cut.
+fn clear_spans(a: f64, c: f64, cuts: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64)> {
+    cuts.fold(vec![(a, c)], |segs, (lo, hi)| {
+        segs.into_iter()
+            .flat_map(|(a, c)| [(a, c.min(lo)), (a.max(hi), c)])
+            .filter(|(a, c)| c - a > 0.08)
+            .collect()
+    })
+}
+
+/// Horizontal relief strip centred on `y`, interrupted by openings.
+fn rail(
+    b: &mut B,
+    m: usize,
+    f: Face,
+    u0: f64,
+    u1: f64,
+    y: f64,
+    h: f64,
+    dn: f64,
+    holes: &[[f64; 4]],
+) {
+    let cuts = holes
+        .iter()
+        .filter(|hl| y + h / 2.0 > hl[2] && y - h / 2.0 < hl[3]);
+    for (a, c) in clear_spans(u0, u1, cuts.map(|hl| (hl[0], hl[1]))) {
+        b.fb(m, f, (a + c) / 2.0, y, dn / 2.0, c - a, h, dn);
     }
 }
 
@@ -654,6 +711,7 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
     );
     let mut b = B {
         parts: vec![Vec::new(); NMAT],
+        openings: Vec::new(),
     };
 
     // Massing: main two-storey block plus a side wing recessed from the street for the entry.
@@ -1417,6 +1475,117 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
         b.fb(APPL, fwo, fwo.u_of(zw - 0.9), 1.55, 0.06, 0.28, 0.4, 0.12);
     }
 
+    // Wall construction and opening heads. A separate stream keeps each seed's massing and colors.
+    let mut dr = Rng::new(seed ^ 0x5bd1_e995, style);
+    let facing = match st {
+        Style::Timber if accent == 1 => dr.pick(&[Facing::Posts, Facing::Posts, Facing::Plain]),
+        Style::Timber => dr.pick(&[Facing::Posts, Facing::Boards, Facing::Plain]),
+        Style::Stucco => dr.pick(&[Facing::Bands, Facing::Courses, Facing::Plain]),
+        Style::Modern => dr.pick(&[Facing::Courses, Facing::Boards, Facing::Plain]),
+    };
+    let head = match st {
+        Style::Timber => Some((WOOD, dr.range(0.14, 0.26))),
+        Style::Stucco => Some((WALL2, dr.range(0.06, 0.09))),
+        Style::Modern => None,
+    };
+    let openings = std::mem::take(&mut b.openings);
+    if let Some((m, dn)) = head {
+        for &(f, [u0, u1, _, y1]) in &openings {
+            let u = (u0 + u1) / 2.0;
+            b.fb(m, f, u, y1 + 0.02, 0.02, u1 - u0, 0.04, 0.04);
+            b.fb(m, f, u, y1 + 0.055, dn / 2.0, u1 - u0 + 0.08, 0.03, dn);
+        }
+    }
+    let relief = 0.03;
+    let (front0, front1) = (mx0 - relief, mx1 + relief);
+    let (ua, ub) = (fwo.u_of(-3.0), fwo.u_of(zw));
+    let (side0, side1) = (ua.min(ub), ua.max(ub));
+    let main_m = if accent == 1 { WALL2 } else { WALL };
+    // Accent walls outside stucco already carry cladding. Fields: face, wall, u0, u1, upper storey.
+    let mut panels = vec![
+        (fm, WALL, front0, front1, true),
+        (fo, WALL, -3.0, 3.0, true),
+    ];
+    if accent != 1 || st == Style::Stucco {
+        panels.push((fm, main_m, front0, front1, false));
+        panels.push((fo, main_m, -3.0, 3.0, false));
+    }
+    if accent != 2 || st == Style::Stucco {
+        panels.push((fwo, wing_m, side0, side1, false));
+        if wing_two {
+            panels.push((fwo, wing_m, side0, side1, true));
+            panels.push((fwf, wing_m, wx0 - relief, wx1 + relief, true));
+        }
+    }
+    for (f, m, u0, u1, upper) in panels {
+        let (ya, yb) = if upper {
+            (f2 + 0.045, h_top - 0.05)
+        } else {
+            (hp + 0.04, f2 - 0.05)
+        };
+        let holes: Vec<[f64; 4]> = openings
+            .iter()
+            .filter(|(of, _)| *of == f)
+            .map(|(_, hl)| *hl)
+            .collect();
+        match facing {
+            Facing::Plain => {}
+            Facing::Boards if upper => {}
+            Facing::Courses if upper && st != Style::Modern => {}
+            Facing::Posts => {
+                cladding(&mut b, TRIM, f, u0, u1, ya, yb, 1.1, 0.09, relief, &holes);
+                rail(&mut b, TRIM, f, u0, u1, ya + 0.6, 0.07, relief, &holes);
+            }
+            Facing::Boards => {
+                for j in 0..4 {
+                    let y = ya + 0.075 + 0.15 * j as f64;
+                    rail(&mut b, WOOD, f, u0, u1, y, 0.14, 0.02, &holes);
+                }
+                cladding(
+                    &mut b,
+                    TRIM,
+                    f,
+                    u0,
+                    u1,
+                    ya,
+                    ya + 0.6,
+                    0.9,
+                    0.04,
+                    relief,
+                    &holes,
+                );
+                rail(&mut b, TRIM, f, u0, u1, ya + 0.62, 0.04, 0.04, &holes);
+            }
+            Facing::Bands => {
+                rail(&mut b, WALL2, f, u0, u1, ya + 0.08, 0.16, relief, &holes);
+                for u in [u0, u1 - 0.18] {
+                    cladding(
+                        &mut b,
+                        WALL2,
+                        f,
+                        u,
+                        u + 0.18,
+                        ya,
+                        yb,
+                        0.18,
+                        0.18,
+                        relief,
+                        &holes,
+                    );
+                }
+            }
+            Facing::Courses => {
+                let pitch = if st == Style::Modern { 0.9 } else { 0.45 };
+                let k = ((yb - ya) / pitch).round();
+                let p = (yb - ya) / k;
+                for j in 0..k as usize {
+                    let y = ya + p * (j as f64 + 0.5);
+                    rail(&mut b, m, f, u0, u1, y, p - 0.02, 0.015, &holes);
+                }
+            }
+        }
+    }
+
     // Roofs.
     let (rcx, rw) = if wing_two { (0.0, w_all) } else { (mcx, mw) };
     let (rx0, rx1) = (rcx - rw / 2.0, rcx + rw / 2.0);
@@ -1462,6 +1631,9 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
                 };
                 gut[i] = sp.side(&mut b, fin, t, gm);
                 sp.barges(&mut b, t);
+                if st == Style::Timber {
+                    sp.rafters(&mut b, t);
+                }
             }
             let lv = len_v + 2.0 * og + 0.04;
             let (rax, ridge) = if ax {
@@ -1723,6 +1895,9 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
         };
         let (_, yg) = sp.side(&mut b, fin, tw, gm);
         sp.barges(&mut b, tw);
+        if st == Style::Timber {
+            sp.rafters(&mut b, tw);
+        }
         b.bx(TRIM, 0.06, 0.08, len_v, xi + s * 0.03, top + 0.02, sp.vc);
         wedge(
             &mut b,
@@ -1792,7 +1967,17 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::generate;
+    use super::{clear_spans, generate};
+
+    #[test]
+    fn wall_relief_stops_at_openings() {
+        let cut = |cuts: &[(f64, f64)]| clear_spans(0.0, 4.0, cuts.iter().copied());
+        assert_eq!(cut(&[]), [(0.0, 4.0)]);
+        assert_eq!(cut(&[(1.0, 2.0)]), [(0.0, 1.0), (2.0, 4.0)]);
+        assert_eq!(cut(&[(1.0, 2.0), (1.5, 3.0)]), [(0.0, 1.0), (3.0, 4.0)]);
+        assert_eq!(cut(&[(5.0, 6.0)]), [(0.0, 4.0)]);
+        assert!(cut(&[(0.05, 5.0)]).is_empty());
+    }
 
     #[test]
     fn houses_are_deterministic_well_formed_and_light() {

@@ -1671,6 +1671,7 @@ impl Film {
             if !cache.iter().any(|(a, n, _)| *a == atmo && *n == i) {
                 let t = if rate > 0. { i as f32 / rate } else { 0. };
                 let sky = Environment::sky(&atmo, t);
+                #[allow(clippy::collapsible_if)]
                 if cache.len() >= 4 {
                     if let Some(j) = cache
                         .iter()
@@ -1950,7 +1951,15 @@ impl Film {
             {
                 let started = std::time::Instant::now();
                 atmosphere::apply_atmosphere_cpu(
-                    hdr, z, emission, w, h, &atmo, &cur_cam, view.time,
+                    hdr,
+                    z,
+                    emission,
+                    w,
+                    h,
+                    &atmo,
+                    &cur_cam,
+                    view.time,
+                    aerial_fog.as_ref(),
                 );
                 let us = started.elapsed().as_micros() as u64;
                 self.atmosphere_us

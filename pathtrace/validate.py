@@ -5,6 +5,7 @@ import sys
 import numpy as np
 
 MAGIC = 0x31544646  # "FFT1"
+INSTANCED = 0x32544646  # "FFT2"
 MAX_TEXTURE_DIM = 32768  # CUDA 2D array limit
 U4 = np.dtype("<u4")
 # Packed on-disk layouts; sizes must match the static_assert in common.h.
@@ -54,8 +55,8 @@ def validate(data):
 
     try:
         magic, nv, nt, nm, ntex = take(U4, 5, "header").tolist()
-        if magic != MAGIC:
-            raise ValueError(f"bad magic 0x{magic:08x}, expected 0x{MAGIC:08x}")
+        if magic not in (MAGIC, INSTANCED):
+            raise ValueError(f"bad magic 0x{magic:08x}, expected FFT1 or FFT2")
         stats.append(f"vertices {nv}, triangles {nt}, materials {nm}, textures {ntex}")
         vertices = take(VERTEX, nv, "vertices")
         triangles = take(U4, nt * 4, "triangles").reshape(-1, 4)
@@ -106,6 +107,27 @@ def validate(data):
             pixels = take(np.dtype("u1"), w * h * 4, f"texture {i} pixels").reshape(-1, 4)
             if len(pixels):
                 stats.append(f"texture {i}: {w}x{h} mean rgba {pixels.mean(axis=0).round(1)}")
+        if magic == INSTANCED:
+            groups = int(take(U4, 1, "group count")[0])
+            if not 0 < groups <= nt:
+                raise ValueError("invalid instance group count")
+            end = None
+            for i in range(groups):
+                first, count, copies = take(U4, 3, f"group {i}").tolist()
+                if not count or first + count > nt or (end is not None and first != end):
+                    raise ValueError(f"group {i}: invalid triangle range")
+                end = first + count
+                if not copies:
+                    raise ValueError(f"group {i}: no instances")
+                matrices = take(np.dtype("<f4"), 16 * copies, f"group {i} transforms").reshape(-1, 4, 4)
+                # Column-major transforms. Reflections are valid but singular matrices are not.
+                if not np.isfinite(matrices).all() or not (matrices[:, :, 3] == (0, 0, 0, 1)).all():
+                    raise ValueError(f"group {i}: invalid affine transform")
+                if (np.linalg.det(matrices[:, :3, :3].astype(float)) == 0).any():
+                    raise ValueError(f"group {i}: singular transform")
+                stats.append(f"group {i}: {count} triangles x {copies} instances")
+            if end != nt:
+                raise ValueError("ungrouped triangles after instances")
         if offset != len(data):
             errors.append(f"{len(data) - offset} trailing bytes after offset {offset}")
     except ValueError as e:
@@ -132,6 +154,19 @@ def self_test():
     bad_magic[0] = 0
     for bad in (scene(index=3), scene(material=1), scene(base_map=1), scene(base_map=-2),
                 scene(x=np.nan), scene(tail=b"\0"), good[:-1], good[:100], good[:3], bad_magic):
+        assert len(validate(bad)[0]) == 1, validate(bad)
+    def instanced(first=0, count=1, copies=1, matrix=np.eye(4)):
+        tail = np.array([1, first, count, copies], U4).tobytes() + matrix.astype("<f4").tobytes()
+        data = scene(tail=tail).copy()
+        data[:4].view(U4)[0] = INSTANCED
+        return data
+
+    reflected = np.diag([-1., 2., 3., 1.])
+    reflected[3, :3] = [5, 0, 7]
+    assert validate(instanced(matrix=reflected))[:2] == ([], [])
+    for bad in (instanced(first=1), instanced(count=0), instanced(copies=0), instanced(copies=2),
+                instanced(matrix=reflected.T), instanced(matrix=np.diag([0., 1., 1., 1.])),
+                instanced(matrix=np.diag([1., np.nan, 1., 1.])), instanced()[:-1]):
         assert len(validate(bad)[0]) == 1, validate(bad)
     print("self-test passed")
 

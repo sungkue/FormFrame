@@ -1,18 +1,27 @@
 //! Static, opaque, double-sided metallic/roughness interchange for the Path workers.
 //! Source values are glTF linear factors and unconverted RGBA8 maps, not preview lighting.
+//! FFT2 is FFT1 plus a tail of instance groups: a u32 group count, then per group u32 first face,
+//! face count and transform count, and the transforms as column-major f32 4x4 matrices. Each group's
+//! model is stored once, in its own space, after every static face.
 use crate::{
-    R, fail,
+    R,
+    environment::{TerrainBuilt, TerrainConfig, build_terrain_mesh, parse_instance_groups},
+    fail,
     json::{J, arr, num, obj, parse, st},
-    material::Materials,
+    material::{GpuPaintDesc, Materials, Texture},
     math::V,
     model::Model,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fs::File,
     io::{BufWriter, Write},
     path::Path,
+    sync::Arc,
 };
+
+mod foliage;
+mod terrain;
 
 pub fn export(job: &Path, out: &Path) -> Result<(), String> {
     write_scene(job, Some(out))
@@ -146,6 +155,7 @@ fn material_key(name: &str) -> String {
     let mut key = String::new();
     let mut lower = false;
     for c in name.chars() {
+        #[allow(clippy::collapsible_if)]
         if !c.is_alphabetic() || (lower && c.is_uppercase()) {
             if !key.is_empty() && !key.ends_with('_') {
                 key.push('_');
@@ -298,6 +308,7 @@ fn photo_defaults(
             }
         }
     }
+    #[allow(clippy::collapsible_if)]
     if night && mat["emissiveFactor"] == J::Null && p.emission == [0.; 3] {
         if let Some(rgb) = lamp(&key, [p.factor[0], p.factor[1], p.factor[2]]) {
             p.emission = rgb;
@@ -321,7 +332,12 @@ fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R
             && !(root
                 && matches!(
                     k.as_str(),
-                    "op" | "actors" | "camera" | "camera_keys" | "path_materials"
+                    "op" | "actors"
+                        | "camera"
+                        | "camera_keys"
+                        | "path_materials"
+                        | "terrain"
+                        | "instances"
                 ))
         {
             unsupported.push(format!("{prefix}{k}"));
@@ -334,6 +350,267 @@ fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R
         return fail("path: only @rest is supported");
     }
     Ok(())
+}
+
+/// The scene sections in file order. `keep` is false for `--inspect`, which only counts.
+#[derive(Default)]
+struct Scene<'a> {
+    keep: bool,
+    photo: bool,
+    night: bool,
+    rules: BTreeMap<&'a str, &'a J>,
+    names: BTreeMap<String, Vec<usize>>,
+    vertices: usize,
+    triangles: usize,
+    textures: i32,
+    verts: Vec<u8>,
+    faces: Vec<u8>,
+    mats: Vec<u8>,
+    image_ids: HashMap<Arc<Texture>, i32>,
+    images: Vec<Arc<Texture>>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl Scene<'_> {
+    // Match dimensions and pixels, never a GLB-local texture index. The worker
+    // still selects linear or sRGB sampling independently for each material slot.
+    fn image(&mut self, tex: &Arc<Texture>) -> R<i32> {
+        let vacant = match self.image_ids.entry(tex.clone()) {
+            Entry::Occupied(found) => return Ok(*found.get()),
+            Entry::Vacant(vacant) => vacant,
+        };
+        let id = self.textures;
+        self.textures = id.checked_add(1).ok_or("too many textures")?;
+        vacant.insert(id);
+        if self.keep {
+            self.images.push(tex.clone());
+        }
+        Ok(id)
+    }
+
+    /// `maps`: base color, metallic-roughness and normal image, -1 for none.
+    fn material(
+        &mut self,
+        name: &str,
+        mut p: GpuPaintDesc,
+        mut thin: Option<f64>,
+        [base, mr, normal]: [i32; 3],
+    ) -> R<u32> {
+        let id = self.mats.len() / 48;
+        self.names.entry(name.into()).or_default().push(id);
+        if let Some(rule) = self.rules.get(name) {
+            if rule["diffuse_transmission"] != J::Null {
+                thin = Some(rule["diffuse_transmission"].f()?);
+            }
+            if rule["base"] != J::Null {
+                p.factor[..3].copy_from_slice(&rule["base"].numbers::<3>()?);
+            }
+            if rule["emission"] != J::Null {
+                p.emission = rule["emission"].numbers()?;
+            }
+            p.metallic = rule["metallic"].opt_f(p.metallic)?;
+            p.rough = rule["roughness"].opt_f(p.rough)?;
+        }
+        for f in [
+            p.factor[0],
+            p.factor[1],
+            p.factor[2],
+            p.metallic,
+            p.rough,
+            p.scale,
+        ] {
+            self.mats.extend((f as f32).to_le_bytes());
+        }
+        for index in [base, mr, normal_slot(normal, name, self.photo, thin)?] {
+            self.mats.extend(index.to_le_bytes());
+        }
+        for f in p.emission {
+            self.mats.extend((f as f32).to_le_bytes());
+        }
+        Ok(u32::try_from(id)?)
+    }
+
+    fn vertex(&mut self, pos: V, normal: V, uv: [f64; 2], color: [f32; 3]) -> R<()> {
+        for v in pos
+            .a()
+            .into_iter()
+            .chain(normal.unit().a())
+            .chain(uv)
+            .map(|v| v as f32)
+            .chain(color)
+        {
+            if !v.is_finite() {
+                return fail("path: invalid vertex");
+            }
+            self.verts.extend(v.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn triangle(&mut self, base: u32, corners: [usize; 3], material: u32) -> R<()> {
+        for idx in corners {
+            self.faces.extend(
+                base.checked_add(u32::try_from(idx)?)
+                    .ok_or("path index overflow")?
+                    .to_le_bytes(),
+            );
+        }
+        self.faces.extend(material.to_le_bytes());
+        Ok(())
+    }
+
+    /// Rest geometry of one model. `tint` marks an instance prototype, which also takes the
+    /// finish of its group's material overrides.
+    fn model(
+        &mut self,
+        path: &Path,
+        model: &Model,
+        paints: &Materials,
+        offset: V,
+        tint: Option<[f32; 3]>,
+        pixels_per_unit: Option<f64>,
+    ) -> R<()> {
+        let world = model.world(&model.rest);
+        let mut ids = BTreeMap::new();
+        for (id, tex) in paints.image_entries() {
+            ids.insert(id, self.image(tex)?);
+        }
+        for (mid, m) in model.meshes.iter().enumerate() {
+            let mut p = paints.paint_desc(mid);
+            let mut name = "";
+            let mut thin = None;
+            if let Some(id) = m.material {
+                let mat = &model.doc["materials"].items()?[id];
+                name = mat["name"].s().unwrap_or("");
+                if self.photo {
+                    thin = photo_defaults(mat, name, self.night, !m.colors.is_empty(), &mut p)?;
+                }
+                if mat["alphaMode"] != J::Null && mat["alphaMode"].s()? != "OPAQUE"
+                    || p.maps[4].is_some()
+                    || p.unlit
+                {
+                    return fail(&format!(
+                        "path: unsupported alpha, emission map or unlit material {id} on {}",
+                        path.display()
+                    ));
+                }
+            }
+            if tint.is_some() {
+                if p.unlit
+                    || p.erosion_image.is_some()
+                    || p.alpha_bands.is_some()
+                    || p.back_image.is_some()
+                    || p.custom_shader_idx.is_some()
+                    || paints.optics(mid).is_some()
+                {
+                    return fail(&format!(
+                        "path: unsupported unlit, erosion, alpha, texture, shader or optics override on {}",
+                        path.display()
+                    ));
+                }
+                // shortcut: patterned finishes keep their constants only, bake them like the
+                // terrain when close-up instances need the pattern
+                if let Some(finish) = p.finish {
+                    if let Some(color) = finish.color {
+                        p.factor[..3].copy_from_slice(&color);
+                        p.maps[0] = None;
+                    }
+                    // One map holds both channels. A lone constant can only scale its channel.
+                    if finish.rough.is_some() && finish.metal.is_some() {
+                        p.maps[2] = None;
+                    }
+                    p.rough = finish.rough.unwrap_or(p.rough);
+                    p.metallic = finish.metal.unwrap_or(p.metallic);
+                    p.emission = finish.emission.unwrap_or(p.emission);
+                    if finish.shader_id == 14 {
+                        // Foliage transmits light, with the fraction photo mode gives named leaves.
+                        thin = thin.or(Some(0.35));
+                    }
+                }
+            }
+            let mut maps = [-1; 3];
+            let mut uv_set = None;
+            for (index, slot) in maps.iter_mut().zip([0, 2, 1]) {
+                if let Some(map) = p.maps[slot] {
+                    if map.wrap != [10497; 2] || uv_set.is_some_and(|set| set != map.uv) {
+                        return fail(&format!(
+                            "path: unsupported sampler or multiple UV sets on mesh {mid}"
+                        ));
+                    }
+                    uv_set = Some(map.uv);
+                    *index = *ids.get(&map.image).ok_or("missing path texture")?;
+                }
+            }
+            let uv = uv_set.and_then(|set| paints.uv_set(mid, set));
+            if uv_set.is_some() && uv.is_none_or(|v| v.len() != m.verts.len()) {
+                return fail("path: invalid UVs");
+            }
+            let material = self.material(name, p, thin, maps)?;
+            let base = u32::try_from(self.vertices)?;
+            self.vertices += m.verts.len();
+            let points = m.skin(&world);
+            let reduced =
+                pixels_per_unit.and_then(|px| foliage::reduce(name, &m.triangles, &points, px));
+            let triangles = reduced.as_deref().unwrap_or(&m.triangles);
+            self.triangles += triangles.len();
+            for point in &points {
+                for (i, v) in (*point + offset).a().into_iter().enumerate() {
+                    self.lo[i] = self.lo[i].min(v);
+                    self.hi[i] = self.hi[i].max(v);
+                }
+            }
+            if !self.keep {
+                continue;
+            }
+            let tint = tint.unwrap_or([1.; 3]);
+            for (idx, (pos, n)) in points.into_iter().zip(m.skin_normals(&world)).enumerate() {
+                let color = m.colors.get(idx).copied().unwrap_or([1.; 4]);
+                self.vertex(
+                    pos + offset,
+                    n,
+                    uv.map_or([0.; 2], |u| u[idx]),
+                    std::array::from_fn(|k| color[k] * tint[k]),
+                )?;
+            }
+            for &corners in triangles {
+                self.triangle(base, corners, material)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Core's polygons and normals. The finish varies per pixel, and the workers only read maps.
+    fn terrain(&mut self, cfg: &TerrainConfig, built: &TerrainBuilt) -> R<()> {
+        let grid = terrain::Grid::new(cfg, built);
+        let mut maps = [-1; 3];
+        for (index, (side, pixel)) in maps.iter_mut().zip(terrain::MAPS) {
+            *index = self.textures;
+            self.textures = self.textures.checked_add(1).ok_or("too many textures")?;
+            if self.keep {
+                let tex = Texture::from_rgba(side, side, grid.bake(side, pixel));
+                self.images.push(Arc::new(tex));
+            }
+        }
+        let mut p = built.paint.paint_desc(0);
+        p.factor = [1.; 4];
+        p.rough = 1.;
+        let material = self.material("terrain", p, None, maps)?;
+        let (verts, faces) = grid.mesh();
+        let base = u32::try_from(self.vertices)?;
+        self.vertices += verts.len();
+        self.triangles += faces.len();
+        if self.keep {
+            let mesh = &built.model.meshes[0];
+            for (i, uv) in verts {
+                self.vertex(mesh.verts[i], mesh.normals[i], uv, [1.; 3])?;
+            }
+            for corners in faces {
+                self.triangle(base, corners, material)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
@@ -350,184 +627,155 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
             unsupported.join(", ")
         ));
     }
-    let rules = overrides(&j)?;
-    let photo = std::env::var("FORMFRAME_PT_PHOTO").as_deref() == Ok("1");
-    let night = std::env::var("FORMFRAME_PT_NIGHT").as_deref() == Ok("1");
-    let mut names: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut nv = 0usize;
-    let mut nf = 0usize;
-    let mut verts = Vec::new();
-    let mut faces = Vec::new();
-    let mut mats = Vec::new();
-    let mut images = Vec::new();
-    let mut nt = 0i32;
+    // Only terrain and instances come from the job, so Core's own request check names bad ones.
+    let mut surroundings = obj([
+        ("op", st("shot")),
+        ("model", st("scene.glb")),
+        ("frame", num(0)),
+        ("output", st("scene.png")),
+        ("quality", st("high")),
+    ]);
+    let fields = ["terrain", "instances"].map(|key| (key, &j[key]));
+    if fields.iter().any(|(_, v)| **v != J::Null) {
+        for (key, v) in fields {
+            if *v != J::Null {
+                surroundings[key] = v.clone();
+            }
+        }
+        crate::validate::request(&surroundings)?;
+    }
+    let mut scene = Scene {
+        keep: out.is_some(),
+        photo: std::env::var("FORMFRAME_PT_PHOTO").as_deref() == Ok("1"),
+        night: std::env::var("FORMFRAME_PT_NIGHT").as_deref() == Ok("1"),
+        rules: overrides(&j)?,
+        lo: [f64::INFINITY; 3],
+        hi: [f64::NEG_INFINITY; 3],
+        ..Default::default()
+    };
     let options = obj([("quality", st("high"))]);
-    for a in std::iter::once(&j).chain(j["actors"].list()?) {
-        let path = job.parent().unwrap_or(Path::new(".")).join(a["model"].s()?);
-        let [x, y, z] = if a["offset"] == J::Null {
-            [0.; 3]
-        } else {
-            a["offset"].numbers()?
-        };
-        let offset = V(x, y, z);
-        let model = Model::load(&path)?;
+    let folder = job.parent().unwrap_or(Path::new("."));
+    let load = |path: &Path| -> R<Model> {
+        let model = Model::load(&folder.join(path))?;
         if !model.doc["extensionsUsed"].list()?.is_empty() {
             return fail(&format!(
                 "path: unsupported glTF extensions on {}",
                 path.display()
             ));
         }
-        let world = model.world(&model.rest);
+        Ok(model)
+    };
+    for a in std::iter::once(&j)
+        .filter(|j| j["model"] != J::Null)
+        .chain(j["actors"].list()?)
+    {
+        let path = Path::new(a["model"].s()?);
+        let offset = if a["offset"] == J::Null {
+            [0.; 3]
+        } else {
+            a["offset"].numbers()?
+        };
+        let model = load(path)?;
         let paints = Materials::load_budget(&model, &options, budget)?;
-        let mut ids = BTreeMap::new();
-        for (id, tex) in paints.image_entries() {
-            let (w, h, rgba) = tex.dims_rgba();
-            if out.is_some() {
-                images.extend(u32::try_from(w)?.to_le_bytes());
-                images.extend(u32::try_from(h)?.to_le_bytes());
-                images.extend_from_slice(rgba);
+        scene.model(path, &model, &paints, offset.into(), None, None)?;
+    }
+    // Core centers terrain and scatter on the actors' rest bounds, or on the origin without any.
+    let center = if scene.lo[0].is_finite() {
+        V::from(scene.lo).lerp(scene.hi.into(), 0.5)
+    } else {
+        V::default()
+    };
+    let center = [center.0, center.2];
+    let mut ground = None;
+    if let Some(mut cfg) = TerrainConfig::parse(&j["terrain"])? {
+        cfg.bake_shadows = false; // the workers trace them
+        let built = build_terrain_mesh(&cfg, center, [0., 1., 0.]);
+        scene.terrain(&cfg, &built)?;
+        ground = Some((cfg, built));
+    }
+    // ff-path never runs system::init. Give all groups together what a default Core job gets.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut prototypes = HashMap::new();
+    let groups = parse_instance_groups(
+        &surroundings,
+        ground.as_ref().map(|(cfg, built)| (cfg, built)),
+        center,
+        &mut |path| {
+            if let Some(model) = prototypes.get(path) {
+                return Ok(Arc::clone(model));
             }
-            ids.insert(id, nt);
-            nt = nt.checked_add(1).ok_or("too many textures")?;
+            let model = Arc::new(load(path)?);
+            prototypes.insert(path.to_owned(), Arc::clone(&model));
+            Ok(model)
+        },
+        crate::system::compute_mem_budget(threads, None).max(budget),
+        &mut 0,
+    )?;
+    let view = foliage::View::for_shot(&j, scene.photo);
+    let mut tail = Vec::new();
+    if !groups.is_empty() {
+        tail.extend(u32::try_from(groups.len())?.to_le_bytes());
+    }
+    for (group, spec) in groups.iter().zip(j["instances"].list()?) {
+        let path = Path::new(spec["model"].s()?);
+        let paints = group
+            .paint
+            .as_ref()
+            .ok_or("path: instances need materials")?;
+        // shortcut: the format has no per-instance color, so a group shares its mean tint
+        let tint = std::array::from_fn(|k| {
+            let sum: f64 = group.items.iter().map(|i| f64::from(i.tint_seed[k])).sum();
+            (sum / group.items.len() as f64) as f32
+        });
+        let first = scene.triangles;
+        let px = view.as_ref().and_then(|v| v.group(group));
+        scene.model(path, &group.model, paints, V::default(), Some(tint), px)?;
+        if scene.triangles == first {
+            return fail(&format!("path: no triangles in {}", path.display()));
         }
-        for (mid, m) in model.meshes.iter().enumerate() {
-            let mut p = paints.paint_desc(mid);
-            let mut name = "";
-            let mut thin = None;
-            if let Some(id) = m.material {
-                let mat = &model.doc["materials"].items()?[id];
-                name = mat["name"].s().unwrap_or("");
-                if photo {
-                    thin = photo_defaults(mat, name, night, !m.colors.is_empty(), &mut p)?;
-                }
-                if mat["alphaMode"] != J::Null && mat["alphaMode"].s()? != "OPAQUE"
-                    || p.maps[4].is_some()
-                    || p.unlit
-                {
-                    return fail(&format!(
-                        "path: unsupported alpha, emission map or unlit material {id} on {}",
-                        path.display()
-                    ));
-                }
+        for n in [first, scene.triangles - first, group.items.len()] {
+            tail.extend(u32::try_from(n)?.to_le_bytes());
+        }
+        for v in group.items.iter().flat_map(|i| i.mat) {
+            if !v.is_finite() {
+                return fail("path: invalid instance transform");
             }
-            let material = u32::try_from(mats.len() / 48)?;
-            names
-                .entry(name.into())
-                .or_default()
-                .push(material as usize);
-            if let Some(rule) = rules.get(name) {
-                if rule["diffuse_transmission"] != J::Null {
-                    thin = Some(rule["diffuse_transmission"].f()?);
-                }
-                if rule["base"] != J::Null {
-                    p.factor[..3].copy_from_slice(&rule["base"].numbers::<3>()?);
-                }
-                if rule["emission"] != J::Null {
-                    p.emission = rule["emission"].numbers()?;
-                }
-                p.metallic = rule["metallic"].opt_f(p.metallic)?;
-                p.rough = rule["roughness"].opt_f(p.rough)?;
-            }
-            let base = u32::try_from(nv)?;
-            nv += m.verts.len();
-            nf += m.triangles.len();
-            for f in [
-                p.factor[0],
-                p.factor[1],
-                p.factor[2],
-                p.metallic,
-                p.rough,
-                p.scale,
-            ] {
-                mats.extend((f as f32).to_le_bytes());
-            }
-            let mut uv_set = None;
-            for slot in [0, 2, 1] {
-                let index = if let Some(map) = p.maps[slot] {
-                    if map.wrap != [10497; 2] || uv_set.is_some_and(|set| set != map.uv) {
-                        return fail(&format!(
-                            "path: unsupported sampler or multiple UV sets on mesh {mid}"
-                        ));
-                    }
-                    uv_set = Some(map.uv);
-                    *ids.get(&map.image).ok_or("missing path texture")?
-                } else {
-                    -1i32
-                };
-                let index = if slot == 1 {
-                    normal_slot(index, name, photo, thin)?
-                } else {
-                    index
-                };
-                mats.extend(index.to_le_bytes());
-            }
-            for f in p.emission {
-                mats.extend((f as f32).to_le_bytes());
-            }
-            let uv = uv_set.and_then(|set| paints.uv_set(mid, set));
-            if uv_set.is_some() && uv.is_none_or(|v| v.len() != m.verts.len()) {
-                return fail("path: invalid UVs");
-            }
-            if out.is_none() {
-                continue;
-            }
-            for (idx, (pos, n)) in m
-                .skin(&world)
-                .into_iter()
-                .zip(m.skin_normals(&world))
-                .enumerate()
-            {
-                let color = m.colors.get(idx).copied().unwrap_or([1.; 4]);
-                for v in (pos + offset)
-                    .a()
-                    .into_iter()
-                    .chain(n.unit().a())
-                    .chain(uv.map_or([0.; 2], |u| u[idx]))
-                    .map(|v| v as f32)
-                    .chain(color[..3].iter().copied())
-                {
-                    if !v.is_finite() {
-                        return fail("path: invalid vertex");
-                    }
-                    verts.extend(v.to_le_bytes());
-                }
-            }
-            for tri in &m.triangles {
-                for &idx in tri {
-                    faces.extend(
-                        base.checked_add(u32::try_from(idx)?)
-                            .ok_or("path index overflow")?
-                            .to_le_bytes(),
-                    );
-                }
-                faces.extend(material.to_le_bytes());
-            }
+            tail.extend(v.to_le_bytes());
         }
     }
-    if let Some(name) = rules.keys().find(|name| !names.contains_key(**name)) {
+    if let Some(name) = scene
+        .rules
+        .keys()
+        .find(|name| !scene.names.contains_key(**name))
+    {
         return fail(&format!("path_materials: unknown material {name}"));
     }
-    if nf == 0 {
+    if scene.triangles == 0 {
         return fail("path: no triangles");
     }
+    let materials = scene.mats.len() / 48;
     let counts = [
-        0x31544646,
-        u32::try_from(nv)?,
-        u32::try_from(nf)?,
-        u32::try_from(mats.len() / 48)?,
-        nt as u32,
+        if groups.is_empty() {
+            0x31544646 // "FFT1"
+        } else {
+            0x32544646 // "FFT2"
+        },
+        u32::try_from(scene.vertices)?,
+        u32::try_from(scene.triangles)?,
+        u32::try_from(materials)?,
+        scene.textures as u32,
     ];
     let Some(out) = out else {
         return Ok(obj([
             ("supported", J::Bool(unsupported.is_empty())),
             ("unsupported_fields", arr(unsupported.iter().map(|s| st(s)))),
-            ("vertices", num(nv)),
-            ("triangles", num(nf)),
-            ("material_count", num(mats.len() / 48)),
-            ("textures", num(nt as usize)),
+            ("vertices", num(scene.vertices)),
+            ("triangles", num(scene.triangles)),
+            ("material_count", num(materials)),
+            ("textures", num(scene.textures as usize)),
             (
                 "materials",
-                arr(names.into_iter().map(|(name, indices)| {
+                arr(scene.names.into_iter().map(|(name, indices)| {
                     obj([
                         ("name", st(&name)),
                         ("indices", arr(indices.into_iter().map(num))),
@@ -540,11 +788,134 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     for n in counts {
         w.write_all(&n.to_le_bytes())?;
     }
-    for bytes in [verts, faces, mats, images] {
+    for bytes in [scene.verts, scene.faces, scene.mats] {
         w.write_all(&bytes)?;
     }
+    for image in scene.images {
+        let (width, height, pixels) = image.dims_rgba();
+        w.write_all(&u32::try_from(width)?.to_le_bytes())?;
+        w.write_all(&u32::try_from(height)?.to_le_bytes())?;
+        w.write_all(pixels)?;
+    }
+    w.write_all(&tail)?;
     w.flush()?;
     Ok(J::Null)
+}
+
+#[test]
+fn shared_maps_match_pixels_and_shape_across_models() {
+    for keep in [false, true] {
+        let mut scene = Scene {
+            keep,
+            ..Default::default()
+        };
+        let image = |w, h, v| Arc::new(Texture::from_rgba(w, h, vec![v; 8]));
+        assert_eq!(scene.image(&image(2, 1, 4)).unwrap(), 0);
+        assert_eq!(scene.image(&image(2, 1, 4)).unwrap(), 0);
+        assert_eq!(scene.image(&image(1, 2, 4)).unwrap(), 1);
+        assert_eq!(scene.image(&image(2, 1, 5)).unwrap(), 2);
+        assert_eq!(scene.textures, 3);
+        assert_eq!(scene.images.len(), if keep { 3 } else { 0 });
+    }
+}
+
+#[test]
+fn instances_and_terrain_follow_the_static_scene() {
+    let dir = std::env::temp_dir().join(format!("ff-path-groups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+        .into_iter()
+        .chain([0., 0., 1.].repeat(3))
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(dir.join("blade.bin"), bin).unwrap();
+    std::fs::write(
+        dir.join("blade.gltf"),
+        r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0,"translation":[0,0,1]}],"materials":[{"name":"blade"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":0}]}],
+            "buffers":[{"uri":"blade.bin","byteLength":72}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                         {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}]}"#,
+    )
+    .unwrap();
+    let write = |name: &str, extra: &str| {
+        let job = dir.join(format!("{name}.json"));
+        let body = format!(r#"{{"model":"blade.gltf","offset":[100,0,0]{extra}}}"#);
+        std::fs::write(&job, body).unwrap();
+        job
+    };
+    let scene = |name: &str, extra: &str| {
+        let out = dir.join(format!("{name}.fft"));
+        export(&write(name, extra), &out).unwrap();
+        std::fs::read(out).unwrap()
+    };
+    let word = |data: &[u8], at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let float = |data: &[u8], at: usize| f32::from_bits(word(data, at));
+
+    let fixed = scene("static", r#","instances":[]"#);
+    assert_eq!(&fixed[..4], b"FFT1");
+    assert_eq!(fixed.len(), 20 + 3 * 44 + 16 + 48);
+
+    let data = scene(
+        "groups",
+        r#","instances":[
+            {"model":"blade.gltf","material_overrides":[{"match":"blade","color":[0.1,0.2,0.3]}],
+             "transforms":[{"pos":[1,2,3],"scale":[1,2,1]},{"pos":[4,5,6],"tint":[0.5,0.5,0.5]}]},
+            {"model":"blade.gltf","scatter":{"count":3,"radius":0.5}}]"#,
+    );
+    assert_eq!(&data[..4], b"FFT2");
+    assert_eq!([4, 8, 12, 16].map(|at| word(&data, at)), [9, 3, 3, 0]);
+    // The prototype keeps its node transform, not the actor offset, and takes the mean tint.
+    let prototype = 20 + 3 * 44;
+    assert_eq!(
+        [0, 4, 8].map(|at| float(&data, prototype + at)),
+        [0., 0., 1.]
+    );
+    assert_eq!(float(&data, prototype + 32), 0.75);
+    let faces = 20 + 9 * 44;
+    assert_eq!(
+        [0, 4, 8, 12].map(|at| word(&data, faces + 16 + at)),
+        [3, 4, 5, 1]
+    );
+    let mats = faces + 3 * 16;
+    assert_eq!(
+        [0, 4, 8].map(|at| float(&data, mats + 48 + at)),
+        [0.1, 0.2, 0.3]
+    );
+    let tail = mats + 3 * 48;
+    assert_eq!([0, 4, 8, 12].map(|at| word(&data, tail + at)), [2, 1, 1, 2]);
+    let matrix: [f32; 16] = std::array::from_fn(|i| float(&data, tail + 16 + 4 * i));
+    assert_eq!(
+        matrix,
+        [
+            1., 0., 0., 0., 0., 2., 0., 0., 0., 0., 1., 0., 1., 2., 3., 1.
+        ]
+    );
+    let second = tail + 16 + 2 * 64;
+    assert_eq!([0, 4, 8].map(|at| word(&data, second + at)), [2, 1, 3]);
+    assert_eq!(data.len(), second + 12 + 3 * 64);
+    // Scatter surrounds the actor: its bounds center is x 100.5, z 1.
+    for i in 0..3 {
+        let at = second + 12 + i * 64;
+        let (x, z) = (float(&data, at + 48), float(&data, at + 56));
+        assert!((x - 100.5).hypot(z - 1.) < 0.501, "{x} {z}");
+    }
+
+    let terrain = r#","terrain":{"preset":"alpine","rings":12,"sectors":24}"#;
+    let report = inspect(&write("terrain", terrain)).unwrap();
+    assert_eq!(report["triangles"], num(1 + 24 + 2 * 11 * 24));
+    assert_eq!(report["textures"], num(2));
+    for bad in [
+        r#","terrain":{"preset":"alpine","rings":0}"#,
+        r#","terrain":{"snowline":3}"#,
+        r#","instances":[{"model":"blade.gltf","wind":1,"transforms":[{"pos":[0,0,0]}]}]"#,
+    ] {
+        assert!(inspect(&write("bad", bad)).is_err(), "{bad}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

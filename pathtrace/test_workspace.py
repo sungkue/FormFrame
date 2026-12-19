@@ -15,8 +15,9 @@ def check(root):
         chunk += b' ' * (-len(chunk)%4)
         glb.write_bytes(struct.pack('<4sIII4s', b'glTF',2,20+len(chunk),len(chunk),b'JSON')+chunk)
     model({'buffers':[{'byteLength':0}]})
-    def render(night='0',budget='1',near='0',**kwargs):
+    def render(night='0',budget='1',near='0',height='720',**kwargs):
         env = dict(FORMFRAME_PT_NIGHT=night, FORMFRAME_PT_CACHE_MB=budget, FORMFRAME_PT_NEAR=near)
+        env.update(FORMFRAME_PT_PHOTO='1', FORMFRAME_PT_HEIGHT=height)
         job = dict(model=str(glb),**kwargs)
         with tempfile.TemporaryDirectory(dir=root) as folder:
             scene = Path(folder)/'scene'
@@ -43,6 +44,22 @@ def check(root):
         assert render(path_materials=[dict(name='wood',metallic=1)]) == 'miss'
         assert render(night='1') == 'miss'
         assert render(offset=[0,1,0]) == 'miss'
+        tree = root/'pine.glb'
+        tree.write_bytes(glb.read_bytes())
+        groups = [dict(model=str(tree))]
+        assert render(instances=groups) == 'miss'
+        assert render(instances=groups) == 'hit'
+        travel = dict(instances=groups,camera_keys=[dict(frame=0,pos=[0,0,60])])
+        assert render(**travel) == 'hit'
+        model({'materials':[{'name':'leaf_broadleaf_sun_0'}],'buffers':[{'byteLength':210}]})
+        tree.write_bytes(glb.read_bytes())
+        assert render(**travel) == 'miss'
+        assert render(**travel) == 'hit'
+        assert render(**travel,height='1080') == 'miss'
+        travel['camera_keys'][0]['pos'][2] = 5
+        assert render(**travel) == 'miss'
+        tree.write_bytes(glb.read_bytes().replace(b'Length',b'length'))
+        assert render(instances=groups) == 'miss'
         assert render(budget='0') == 'disabled'
         model({'buffers':[{'byteLength':1}]})
         assert render() == 'miss'

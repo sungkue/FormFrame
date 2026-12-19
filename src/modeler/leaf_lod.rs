@@ -1,5 +1,7 @@
 //! Index-only LOD for merged leaf blades: drops every second row of modeler `patch` grids.
 
+use std::ops::Range;
+
 const COLS: u32 = 3;
 
 /// One index layout `patch` can emit for a blade, relative to the blade's first vertex.
@@ -77,10 +79,44 @@ impl Layout {
     }
 }
 
+/// Blades that switch level together: small enough to follow distance inside one merged crown,
+/// large enough to keep the draw count low.
+const CLUSTER_BLADES: usize = 64;
+
+/// Matching ranges of the probes, the full index buffer and the coarse one.
+struct Cluster {
+    probes: Range<usize>,
+    full: Range<usize>,
+    coarse: Range<usize>,
+}
+
+pub(crate) struct LeafLod {
+    /// `[before, dropped, after]` vertices of every column of every dropped row.
+    pub(crate) probes: Vec<[u32; 3]>,
+    clusters: Vec<Cluster>,
+}
+
+impl LeafLod {
+    /// Index ranges that draw the mesh once, `true` = in the coarse buffer. A cluster is coarse when
+    /// `fits` accepts its probes; neighbours of one level share a range.
+    pub(crate) fn runs(&self, fits: impl Fn(&[[u32; 3]]) -> bool) -> Vec<(bool, Range<usize>)> {
+        let mut out: Vec<(bool, Range<usize>)> = Vec::new();
+        for c in &self.clusters {
+            let coarse = fits(&self.probes[c.probes.clone()]);
+            let range = if coarse { &c.coarse } else { &c.full };
+            match out.last_mut() {
+                Some((level, run)) if *level == coarse => run.end = range.end,
+                _ => out.push((coarse, range.clone())),
+            }
+        }
+        out
+    }
+}
+
 /// Halves the rows of every 7- or 9-row leaf blade, keeping all blades, both ends and the original
 /// vertex buffer. Anything that is not exactly such an isolated patch keeps its triangles.
 /// `None` when the input is malformed or holds no blade.
-pub(crate) fn build(uv: &[[f32; 2]], indices: &[u32]) -> Option<(Vec<u32>, Vec<[u32; 3]>)> {
+pub(crate) fn build(uv: &[[f32; 2]], indices: &[u32]) -> Option<(Vec<u32>, LeafLod)> {
     if !indices.len().is_multiple_of(3) {
         return None;
     }
@@ -98,28 +134,43 @@ pub(crate) fn build(uv: &[[f32; 2]], indices: &[u32]) -> Option<(Vec<u32>, Vec<[
     }
     let mut out = Vec::with_capacity(indices.len());
     let mut probes = Vec::new();
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut blades = 0;
     let mut at = 0;
     while at < indices.len() {
         let rest = &indices[at..];
         if let Some(l) = layouts.iter().find(|l| l.matches(uv, &refs, rest)) {
             let id = |r: u32, c: u32| rest[0] + r * COLS + c - l.start;
             for r in (1..l.rows - 1).step_by(2) {
-                for c in [0, 2] {
+                for c in 0..COLS {
+                    // A collapsed end row is one point; only its middle column is sure to exist.
                     probes.push([
-                        id(r - 1, if r == 1 { 1 } else { c }),
+                        id(r - 1, if r == 1 && l.start == 1 { 1 } else { c }),
                         id(r, c),
-                        id(r + 1, if r == l.rows - 2 { 1 } else { c }),
+                        id(r + 1, if r == l.rows - 2 && l.end == 1 { 1 } else { c }),
                     ]);
                 }
             }
             out.extend(l.coarse.iter().map(|rel| rest[0] + rel));
             at += l.full.len();
+            blades += 1;
         } else {
             out.extend_from_slice(&rest[..3]);
             at += 3;
         }
+        if blades == CLUSTER_BLADES || at == indices.len() {
+            let (p, f, c) = clusters
+                .last()
+                .map_or((0, 0, 0), |k| (k.probes.end, k.full.end, k.coarse.end));
+            clusters.push(Cluster {
+                probes: p..probes.len(),
+                full: f..at,
+                coarse: c..out.len(),
+            });
+            blades = 0;
+        }
     }
-    (out.len() < indices.len()).then_some((out, probes))
+    (out.len() < indices.len()).then_some((out, LeafLod { probes, clusters }))
 }
 
 #[cfg(test)]
@@ -128,10 +179,50 @@ fn simplify(uv: &[[f32; 2]], indices: &[u32]) -> Option<Vec<u32>> {
 }
 #[cfg(test)]
 mod tests {
-    use super::simplify;
+    use super::{CLUSTER_BLADES, build, simplify};
     use crate::V;
     use crate::modeler::build::{merge_raw_meshes, mesh::patch};
     use crate::modeler::types::RawMesh;
+
+    #[test]
+    fn one_near_blade_keeps_only_its_cluster_full() {
+        let blade = grid(7, 3, true);
+        let (verts, full) = (blade.pos.len(), blade.tris.len() * 3);
+        let m = merge_raw_meshes(&vec![blade; 2 * CLUSTER_BLADES + 1]);
+        let tris = m.tris.concat();
+        let (coarse, lod) = build(&m.uv, &tris).unwrap();
+        assert_eq!(lod.runs(|_| true), vec![(true, 0..coarse.len())]);
+        assert_eq!(lod.runs(|_| false), vec![(false, 0..tris.len())]);
+        let far = |probes: &[[u32; 3]]| {
+            probes
+                .iter()
+                .flatten()
+                .all(|&i| i as usize / verts != CLUSTER_BLADES)
+        };
+        let (n, half) = (CLUSTER_BLADES, 3 * 8);
+        assert_eq!(
+            lod.runs(far),
+            vec![
+                (true, 0..n * half),
+                (false, n * full..2 * n * full),
+                (true, 2 * n * half..coarse.len()),
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_blade_has_no_error_in_any_column() {
+        for rows in [7, 9] {
+            let m = grid(rows, 3, false);
+            let (_, lod) = build(&m.uv, &m.tris.concat()).unwrap();
+            assert_eq!(lod.probes.len(), 3 * (rows - 1) / 2);
+            for p in &lod.probes {
+                let [a, b, c] = p.map(|i| m.pos[i as usize]);
+                let err = b - (a + c) * 0.5;
+                assert!(err.dot(err) < 1e-12);
+            }
+        }
+    }
 
     /// Real modeler output: a blade whose ends taper to a point when `tip` is set.
     fn grid(rows: usize, cols: usize, tip: bool) -> RawMesh {

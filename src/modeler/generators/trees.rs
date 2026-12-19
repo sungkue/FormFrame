@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 type P = [f64; 3];
 
-const TREE_TRIS: usize = 68_000;
+const TREE_TRIS: usize = 112_000;
 const SHRUB_TRIS: usize = 4_500;
 /// Wood triangles up to which thick tubes are refined; trunks and lower limbs are emitted first.
 const FINE_WOOD_TRIS: usize = 8_500;
@@ -75,6 +75,21 @@ fn length(path: &[P]) -> f64 {
 fn dist(a: P, b: P) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
 }
+/// Walk down the actual trunk, including any turn immediately below the bud.
+fn branch_root(bole: &[P], t: f64, host: f64, radius: f64) -> P {
+    let mut left = 0.8 * host + radius;
+    let mut at = along(bole, t);
+    let before = (t * (bole.len() - 1) as f64).ceil() as usize;
+    for &next in bole[..before].iter().rev() {
+        let len = dist(at, next);
+        if len >= left {
+            return lerp(at, next, left / len);
+        }
+        left -= len;
+        at = next;
+    }
+    at
+}
 /// Moves a limb's root back inside its host, so it leaves at a shallow angle and bends outward.
 fn rooted(back: P, limb: &[P]) -> Vec<P> {
     let crook = add(mul(limb[0], 0.5), mul(add(back, limb[1]), 0.25));
@@ -113,6 +128,97 @@ fn curve(pts: &[P], sub: usize) -> Vec<P> {
     out
 }
 
+/// A trunk grows along straight runs. A change of heading can take one
+/// growth ring, several rings, or most of the tree's height.
+fn grow_bole(height: f64, az: f64, amount: f64) -> [P; 25] {
+    let mut rng = Rng::new(az.to_bits() as u32 ^ 0x76b8_511e);
+    let mut path = [[0.; 3]; 25];
+    path[0][1] = -0.06;
+    let dy = (height + 0.06) / 24.;
+    let (sin, cos) = az.sin_cos();
+    let softness = rng.unit();
+    let mut rounds = [0; 25];
+    let mut x: f64 = 0.;
+    let mut z: f64 = 0.;
+    let mut slope = rng.r(0.08, 0.54);
+    let mut side = rng.r(-0.19, 0.19);
+    // Keep the root cross section level on the ground.
+    path[1][1] = dy - 0.06;
+    path[2][1] = 2. * dy - 0.06;
+    let mut i = 2;
+    // Keep some of the previous heading as the stem grows back toward
+    // vertical. Short runs make smaller corrections than long ones.
+    while i < 24 {
+        let run = rng.r(2., 8.) as usize;
+        let end = (i + run).min(24);
+        if i > 2 {
+            let gain = (run as f64 / 6.).min(1.);
+            slope += gain * (rng.r(-0.32, 0.32) - 0.85 * slope - x * 0.085);
+            side += gain * (rng.r(-0.22, 0.22) - 0.85 * side - z * 0.085);
+        }
+        let smooth = if softness < 0.36 {
+            0
+        } else if softness > 0.75 {
+            11
+        } else {
+            rng.r(0., 7.) as usize
+        };
+        for j in i + 1..=end {
+            x += slope;
+            z += side;
+            path[j] = [
+                dy * amount * (x * cos - z * sin),
+                dy * j as f64 - 0.06,
+                dy * amount * (x * sin + z * cos),
+            ];
+            rounds[j] = smooth;
+        }
+        i = end;
+    }
+    for pass in 0..11 {
+        let prev = path;
+        for i in 2..24 {
+            if pass == 0 || pass < rounds[i] || (i == 2 && pass < 3) {
+                // Ease even a sharp elbow slightly where two short runs meet.
+                let w = if rounds[i] == 0 && i != 2 { 0.22 } else { 0.5 };
+                path[i] = lerp(prev[i], lerp(prev[i - 1], prev[i + 1], 0.5), w);
+            }
+        }
+    }
+    path
+}
+
+/// Some limbs run nearly straight between forks, others change direction
+/// abruptly around a bud. Keep the attachment and the growing tip fixed.
+fn branch_path(limb: &mut [P], az: f64, strength: f64) {
+    let mut rng = Rng::new(az.to_bits() as u32 ^ 0x94d0_49bb);
+    let kind = rng.unit();
+    if kind > 0.60 {
+        return;
+    }
+    let end = limb.len() - 1;
+    let (a, b) = (limb[0], limb[end]);
+    let joint = rng.r(1., end as f64) as usize;
+    let k = joint as f64 / end as f64;
+    let side = rng.r(-0.22, 0.22);
+    let lift = rng.r(-0.18, 0.13);
+    let scale = if kind < 0.22 { 0.04 } else { 1. };
+    let offset = mul(
+        [-az.sin() * side, lift, az.cos() * side],
+        dist(a, b) * strength * scale,
+    );
+    for (i, p) in limb.iter_mut().enumerate().take(end).skip(1) {
+        let t = i as f64 / end as f64;
+        let w = (t / k).min((1. - t) / (1. - k));
+        let bent = add(lerp(a, b, t), mul(offset, w));
+        *p = if kind > 0.39 {
+            lerp(*p, bent, 0.4)
+        } else {
+            bent
+        };
+    }
+}
+
 /// Crown ellipsoid used to aim limbs and split sun/shade foliage.
 struct Env {
     c: P,
@@ -139,6 +245,8 @@ struct Sprig {
 }
 
 struct Plant {
+    trunk_bend: f64,
+    branch_bend: f64,
     rng: Rng,
     /// Separate stream for flares, collars and stubs so the main layout stream is unchanged.
     detail: Rng,
@@ -194,12 +302,21 @@ impl Plant {
         ));
     }
     /// Trunk limb that peels upward out of its host, plus a collar on the same curve swelling it into the bark.
-    fn limb(&mut self, limb: &[P], host_r: f64, r: f64, r_tip: f64, segs: usize, smooth: usize) {
-        let back = add(limb[0], [0.0, -(0.8 * host_r + r), 0.0]);
+    #[allow(clippy::too_many_arguments)]
+    fn limb(
+        &mut self,
+        limb: &[P],
+        back: P,
+        host_r: f64,
+        r: f64,
+        r_tip: f64,
+        segs: usize,
+        smooth: usize,
+    ) -> Vec<P> {
         let control = rooted(back, limb);
         // Limb and collar share one resolution, so they keep sharing samples.
         let (segs, smooth) = self.fine(&control, r, segs, smooth);
-        let path = curve(&control, smooth);
+        let mut path = curve(&control, smooth);
         self.raw_tube(&path, r, r_tip, segs, 1);
         // `back` is always nearer than `reach`, so `end` is at least 1.
         let reach = host_r + r * self.detail.r(2.0, 3.5);
@@ -217,6 +334,9 @@ impl Plant {
         // Ends just under the limb surface, so no open rim shows.
         let r_end = r + (r_tip - r) * length(&collar) / length(&path);
         self.raw_tube(&collar, host_r * 0.95, r_end * 0.97, segs, 1);
+        // Buds attach to the sampled wood, not the unsmoothed control polygon.
+        path.drain(..smooth);
+        path
     }
     /// Queues a sprig; ~10% are dropped so the crown keeps small sky gaps.
     fn sprig(&mut self, at: P, dir: P, env: &Env) {
@@ -244,6 +364,8 @@ fn only_thick_tubes_are_refined_and_only_within_the_wood_cap() {
         let mut p = Plant {
             rng: Rng::new(1),
             detail: Rng::new(2),
+            trunk_bend: 0.5,
+            branch_bend: 0.5,
             wood: Vec::new(),
             wood_tris: used,
             sprigs: Vec::new(),
@@ -305,140 +427,120 @@ fn leaf_patch(
     format!("patch([{}])", rows.join(","))
 }
 
-/// Returns (leaf template, sprig template builder output, sprig triangle count).
+/// A shoot is a single lobed surface with a second fold rising out of it.
+/// Both share their root, but present different silhouettes edge-on.
+fn clump(rng: &mut Rng, len: f64) -> String {
+    let mut rows = vec!["[(0,0,0),(0,0,0),(0,0,0)]".to_owned()];
+    for (i, (t, left, right)) in [
+        (0.18, 0.39, 0.16),
+        (0.36, 0.09, 0.34),
+        (0.51, 0.32, 0.08),
+        (0.68, 0.10, 0.29),
+        (0.79, 0.20, 0.06),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = -t * t * 0.19;
+        let mut edge = |x: f64| {
+            pt([
+                x * len * rng.r(0.85, 1.12),
+                (y + rng.r(-0.12, 0.12)) * len,
+                (t + x.abs() * rng.r(0.13, 0.49)) * len,
+            ])
+        };
+        let mid = pt([0., (y + 0.025 * (i % 2) as f64) * len, t * len]);
+        rows.push(format!("[{},{mid},{}]", edge(-left), edge(right)));
+    }
+    let tip = pt([0.04 * len, -0.22 * len, len]);
+    rows.push(format!("[{tip},{tip},{tip}]"));
+    let fold = leaf_patch(
+        &[(0., 0.), (0.34, 0.85), (0.66, 1.), (1., 0.)],
+        len * 0.82,
+        len * 0.16,
+        0.32,
+        0.16,
+        -0.17,
+        0.24,
+    );
+    format!(
+        "merge([patch([{}]),{fold} | rot_z({}) | rot_x(-19)])",
+        rows.join(","),
+        n(rng.r(45., 78.))
+    )
+}
+
+/// Three pointed tips join along one creased fan, with no separate needle meshes.
+fn pine_fan(rng: &mut Rng) -> String {
+    let len = rng.r(0.205, 0.248);
+    let rim = [
+        (-0.34, 0.9),
+        (-0.08, 0.28),
+        (0., 1.),
+        (0.07, 0.23),
+        (0.32, 0.92),
+    ]
+    .map(|(x, z)| pt([x * len, rng.r(-0.052, 0.052) * len, z * len]));
+    format!(
+        "patch([[{}],[{}]])",
+        ["(0,0,0)"; 5].join(","),
+        rim.join(",")
+    )
+}
+
 fn templates(sp: Species, rng: &mut Rng) -> (String, [String; 2], usize) {
-    let (leaf, leaf_tris, twig_len) = match sp {
-        Species::Broadleaf => {
-            let len = rng.r(0.14, 0.182);
-            (
-                super::scan_leaf::blade(
-                    &super::profiles::OAK,
-                    len,
-                    len * rng.r(0.305, 0.36),
-                    0.30,
-                    0.20,
-                    rng.r(-0.08, 0.08),
-                ),
-                28,
-                0.3,
-            )
-        }
-        Species::Pine => {
-            let len = rng.r(0.12, 0.155);
-            (
-                // Two-triangle pointed sliver, half the old width, so twice as many needles fit the same budget.
-                leaf_patch(&[(0.0, 1.0), (1.0, 0.0)], len, 0.007, 0.7, 0.0, 0.0, 0.0),
-                2,
-                0.31,
-            )
-        }
-        Species::Shrub => {
-            let len = rng.r(0.076, 0.117);
-            (
-                super::scan_leaf::blade(
-                    &super::profiles::HACKBERRY,
-                    len,
-                    len * rng.r(0.21, 0.245),
-                    0.26,
-                    0.18,
-                    0.045,
-                ),
-                20,
-                0.2,
-            )
-        }
+    let (cluster, faces, count, span) = match sp {
+        Species::Broadleaf => (clump(rng, 0.46), 28, 6, 0.30),
+        Species::Pine => (pine_fan(rng), 4, 16, 0.31),
+        Species::Shrub => (clump(rng, 0.155), 28, 3, 0.20),
     };
-    // Extra per-leaf detail draws from its own stream so the tree RNG sequence is unchanged.
-    let mut det = Rng::new(rng.0 ^ 0xA5C3_1E4F);
-    let build = |rng: &mut Rng, det: &mut Rng| {
+    let mut build = || {
         let mut parts = vec![format!(
             "tube([(0,0,0),(0,0.0100,{})],r=0.0040,r_end=0.0015,segs=4,smooth=1,cap=False)",
-            n(twig_len)
+            n(span)
         )];
-        match sp {
-            // Alternate leaves in a loose spray, rolled round the twig at uneven nodes, smaller toward the base.
-            Species::Broadleaf => {
-                for i in 0..7u32 {
-                    let side = if i % 2 == 0 { 1.0 } else { -1.0 };
-                    let yaw = if i == 6 {
-                        rng.r(-10.0, 10.0)
-                    } else {
-                        side * rng.r(35.0, 65.0)
-                    };
-                    let s = rng.r(0.8, 1.15) * (0.75 + 0.25 * f64::from(i) / 6.0);
-                    // Older basal leaves hang lower; width/length vary so the spray is not one stamped blade.
-                    parts.push(format!(
-                        "_leaf | scale({},{},{}) | rot_z({}) | rot_x({}) | rot_y({}) | rot_z({}) | move(0,{},{})",
-                        n(s * det.r(0.8, 1.2)),
-                        n(s),
-                        n(s * det.r(0.9, 1.1)),
-                        n(side * rng.r(5.0, 25.0)),
-                        n(rng.r(-15.0, 12.0) + f64::from(6 - i) * det.r(0.0, 3.0)),
-                        n(yaw),
-                        n(det.r(-25.0, 25.0)),
-                        n(rng.r(0.0, 0.01)),
-                        n(0.02 + 0.045 * f64::from(i) + det.r(-0.008, 0.008))
-                    ));
+        for i in 0..count {
+            let t = i as f64 / (count - 1) as f64;
+            let (pitch, yaw, roll, size) = match sp {
+                Species::Broadleaf => {
+                    let sign = if i % 2 == 0 { 1. } else { -1. };
+                    (
+                        rng.r(-14., 18.),
+                        sign * rng.r(30., 73.),
+                        sign * rng.r(8., 49.),
+                        rng.r(0.72, 1.08),
+                    )
                 }
-            }
-            // Bottlebrush: forward-swept needle bundles spiralling round the shoot.
-            Species::Pine => {
-                for k in 0..7u32 {
-                    for j in 0..3u32 {
-                        let s = rng.r(0.8, 1.1) * (1.0 - 0.35 * f64::from(k) / 6.0);
-                        // Basal bundles splay wider, tip bundles sweep forward; a small side tilt breaks the regular spiral.
-                        let tilt = rng.r(40.0, 60.0) + 14.0 * (0.5 - f64::from(k) / 6.0);
-                        let roll = f64::from(k) * 47.0 + f64::from(j) * 120.0 + rng.r(-15.0, 15.0);
-                        // Each bundle is a pair of needles parted round and along the shoot.
-                        for side in [-1.0, 1.0] {
-                            parts.push(format!(
-                                "_leaf | scale({},{},{}) | rot_y({}) | rot_x({}) | rot_z({}) | move(0,0,{})",
-                                n(s),
-                                n(s),
-                                n(s * det.r(0.85, 1.15)),
-                                n(det.r(-12.0, 12.0)),
-                                n(tilt + det.r(-9.0, 9.0)),
-                                n(roll + side * det.r(8.0, 35.0)),
-                                n(0.02 + 0.045 * f64::from(k) + (side - 1.0) * det.r(0.003, 0.0075))
-                            ));
-                        }
-                    }
-                }
-            }
-            // Decussate pairs, each leaf slightly off true opposite.
-            Species::Shrub => {
-                for k in 0..3u32 {
-                    let phi = f64::from(k) * 90.0 + rng.r(-10.0, 10.0);
-                    for j in 0..2u32 {
-                        let s = rng.r(0.85, 1.1) * (1.0 - 0.15 * f64::from(k));
-                        parts.push(format!(
-                            "_leaf | scale({},{},{}) | rot_x({}) | rot_z({}) | move(0,0,{})",
-                            n(s * det.r(0.85, 1.15)),
-                            n(s),
-                            n(s),
-                            n(rng.r(45.0, 65.0)),
-                            n(phi + f64::from(j) * 180.0 + det.r(-14.0, 14.0)),
-                            n(0.05 + 0.06 * f64::from(k) + det.r(-0.007, 0.007))
-                        ));
-                    }
-                }
-            }
+                Species::Pine => (
+                    rng.r(39., 65.) - 15. * t,
+                    rng.r(-11., 11.),
+                    i as f64 * 137.508 + rng.r(-12., 12.),
+                    rng.r(0.92, 1.17) * (1. - 0.32 * t),
+                ),
+                Species::Shrub => (rng.r(40., 64.), 0., i as f64 * 137.508, rng.r(0.86, 1.08)),
+            };
+            parts.push(format!(
+                "_leaf | scale({},{},{}) | rot_x({}) | rot_y({}) | rot_z({}) | move(0,{},{})",
+                n(size * rng.r(0.84, 1.18)),
+                n(size),
+                n(size),
+                n(pitch),
+                n(yaw),
+                n(roll),
+                n(t * 0.01),
+                n(0.012 + t * (span - 0.012))
+            ));
         }
-        let leaves = parts.len() - 1;
-        (
-            format!("merge([{}])", parts.join(",")),
-            leaves * leaf_tris + 8,
-        )
+        format!("merge([{}])", parts.join(","))
     };
-    let (a, tris) = build(rng, &mut det);
-    let (b, _) = build(rng, &mut det);
-    (leaf, [a, b], tris)
+    (cluster, [build(), build()], 8 + count * faces)
 }
 
 /// Buttress flare plus surface roots; `r_tip` is the trunk tube's end radius.
 fn roots(p: &mut Plant, trunk: &[P], r_tip: f64, count: usize, base_r: f64, az0: f64) {
     // A cone over the trunk foot so roots blend into the bole instead of meeting a straight cylinder.
-    let t = (p.detail.r(0.55, 0.85) + 0.06) / (trunk[trunk.len() - 1][1] + 0.06);
+    let t = (p.detail.r(0.55, 0.85) + 0.06).min(trunk[2][1] + 0.06)
+        / (trunk[trunk.len() - 1][1] + 0.06);
     let (r0, host) = (
         base_r * p.detail.r(1.3, 1.45),
         base_r + (r_tip - base_r) * t,
@@ -477,7 +579,8 @@ fn roots(p: &mut Plant, trunk: &[P], r_tip: f64, count: usize, base_r: f64, az0:
 
 /// Scaffold limb arching out to the crown shell, with alternating side branches carrying sprig clumps.
 /// `host_r` is the trunk radius at `start`; a collar is added when the limb is thinner than its host.
-fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, host_r: f64) {
+#[allow(clippy::too_many_arguments)]
+fn broad_limb(p: &mut Plant, env: &Env, start: P, back: P, az: f64, el: f64, r0: f64, host_r: f64) {
     let dir = [az.cos() * el.cos(), el.sin(), az.sin() * el.cos()];
     let mut len = 0.3;
     while len < 4.5 && env.inside(add(start, mul(dir, len)), 0.66) {
@@ -485,13 +588,20 @@ fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, hos
     }
     // Side scaffolds stop short of the shell by differing amounts; the leader keeps the full height.
     if r0 < host_r {
-        len *= p.r(0.64, 1.0);
+        len *= p.r(0.90, 1.08);
     }
     let side = [-az.sin(), 0.0, az.cos()];
-    let bend = p.r(-0.22, 0.22);
+    let amount = p.branch_bend * (1. + 0.88 * (az * 3.17).sin());
+    let bend = p.r(-0.24, 0.24) * amount;
     // Flat limbs sag mid-span and turn back up to the light; sag and weave vanish at the tip, so the crown shell holds.
-    let sag = p.detail.r(0.06, 0.14) * el.cos();
-    let weave = p.detail.r(-0.06, 0.06);
+    let sag = p.detail.r(0.12, 0.24)
+        * el.cos()
+        * if r0 < host_r {
+            amount.min(1.2)
+        } else {
+            p.branch_bend
+        };
+    let weave = p.detail.r(-0.075, 0.075) * p.branch_bend;
     let tip_r = 0.008;
     let mut limb = vec![start];
     for k in 1..=4u32 {
@@ -502,7 +612,8 @@ fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, hos
         };
         let (horiz, vert) = (
             len * el.cos() * t,
-            len * (el.sin() * (1.35 * t - 0.35 * t * t) - sag * 4.0 * t * (1.0 - t)),
+            len * (el.sin() * t
+                + t * (1. - t) * (0.42 * p.branch_bend * el.sin() + sag * (2.4 - 8. * t))),
         );
         let jitter = if k < 4 {
             [p.r(-0.05, 0.05), p.r(-0.04, 0.04), p.r(-0.05, 0.05)]
@@ -513,12 +624,13 @@ fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, hos
             add(start, [az.cos() * horiz, vert, az.sin() * horiz]),
             add(
                 mul(side, len * (bend * t * t + weave * (TAU * t).sin())),
-                jitter,
+                mul(jitter, p.branch_bend * len.min(1.)),
             ),
         ));
     }
     if r0 < host_r {
-        p.limb(&limb, host_r, r0, tip_r, 8, 3);
+        branch_path(&mut limb, az, p.branch_bend);
+        limb = p.limb(&limb, back, host_r, r0, tip_r, 8, 3);
     } else {
         p.tube(&limb, r0, tip_r, 8, 3);
     }
@@ -549,9 +661,9 @@ fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, hos
             a2.sin() * 0.8 + tangent[2] * 0.5,
         ]);
         let perp = [-a2.sin(), 0.0, a2.cos()];
-        let bow = mul(perp, sl * p.detail.r(-0.14, 0.14));
+        let bow = mul(perp, p.branch_bend * sl * p.detail.r(-0.21, 0.21));
         let knee = sl * p.detail.r(0.4, 0.6);
-        let droop = 0.2 * sl * (1.0 - light);
+        let droop = 0.32 * sl * (1.0 - light) * p.branch_bend;
         let sec = [
             s0,
             add(add(s0, mul(d2, knee)), add(bow, [0.0, p.r(0.0, 0.06), 0.0])),
@@ -584,54 +696,58 @@ fn broad_limb(p: &mut Plant, env: &Env, start: P, az: f64, el: f64, r0: f64, hos
 
 fn broadleaf(p: &mut Plant) {
     let h = p.r(6.2, 6.9);
-    let crown_r = p.r(1.9, 2.3);
-    let clear = h * p.r(0.28, 0.36);
+    let crown_r = p.r(1.85, 2.54);
+    let clear = h * p.r(0.29, 0.48);
     let base_r = p.r(0.15, 0.2);
     let lean_az = p.r(0.0, TAU);
     let ld = [lean_az.cos(), 0.0, lean_az.sin()];
-    let lean = p.r(0.06, 0.2);
     let top_y = h * p.r(0.8, 0.86);
-    let freq = p.r(5.0, 8.0);
-    let mut trunk = Vec::new();
-    for i in 0..9u32 {
-        let u = f64::from(i) / 8.0;
-        let sway = 0.05 * (u * freq).sin();
-        let off = lean * u.powf(1.6);
-        trunk.push([
-            ld[0] * off + sway * ld[2] + p.r(-0.03, 0.03) * u,
-            -0.06 + (top_y + 0.06) * u,
-            ld[2] * off - sway * ld[0] + p.r(-0.03, 0.03) * u,
-        ]);
-    }
-    p.tube(&trunk, base_r, 0.04, 12, 3);
-    roots(p, &trunk, 0.04, 4, base_r, lean_az);
+    let bole = grow_bole(top_y, lean_az, p.trunk_bend);
+    p.tube(&bole, base_r, 0.04, 12, 1);
+    roots(p, &bole, 0.04, 4, base_r, lean_az);
     // Crown displaced toward the lean so the silhouette is lopsided.
     let env = Env {
         c: [
-            trunk[8][0] + ld[0] * crown_r * 0.1,
+            bole[24][0] + ld[0] * crown_r * 0.1,
             clear + (h - clear) * 0.5,
-            trunk[8][2] + ld[2] * crown_r * 0.1,
+            bole[24][2] + ld[2] * crown_r * 0.1,
         ],
         a: crown_r,
         b: (h - clear) * 0.5,
     };
-    let nl = 7 + p.r(0.0, 2.99) as usize;
+    let nl = 21 + p.r(0.0, 2.99) as usize;
     let az0 = p.r(0.0, TAU);
     for i in 0..nl {
         let u = (i as f64 + p.r(0.2, 0.8)) / nl as f64;
         let y = clear + (top_y - clear) * u * 0.92;
         let t = (y + 0.06) / (top_y + 0.06);
-        let start = along(&trunk, t);
+        let start = along(&bole, t);
         let az = az0 + i as f64 * 2.39996 + p.r(-0.5, 0.5);
-        let el = (28.0 + 42.0 * u + p.r(-12.0, 12.0)).to_radians();
+        let upward = unit(add(
+            along(&bole, t + 0.02),
+            mul(along(&bole, t - 0.02), -1.),
+        ));
+        let lean = upward[0] * az.cos() + upward[2] * az.sin();
+        let el = (29. + 33. * u + p.r(-11., 11.) - 23. * lean)
+            .clamp(11., 77.)
+            .to_radians();
         // Scaffolds stay thinner than the trunk where they attach, so upper limbs do not out-girth the bole.
         let host = base_r + (0.04 - base_r) * t;
         let r0 = (base_r * (0.5 - 0.2 * u)).min(0.8 * host);
-        broad_limb(p, &env, start, az, el, r0, host);
+        broad_limb(
+            p,
+            &env,
+            start,
+            branch_root(&bole, t, host, r0),
+            az,
+            el,
+            r0,
+            host,
+        );
     }
     let el = p.r(72.0, 82.0).to_radians();
     // The leader continues the trunk and must cover its open 0.04 end, so it gets no cap or collar.
-    broad_limb(p, &env, trunk[8], lean_az, el, base_r * 0.3, 0.04);
+    broad_limb(p, &env, bole[24], bole[23], lean_az, el, base_r * 0.3, 0.04);
 }
 
 /// Trunk fraction where the pine bole turns from slow taper to fast; a ring of the 24-segment trunk curve.
@@ -703,9 +819,9 @@ fn pine_pad(p: &mut Plant, env: &Env, limb: &[P], r: f64, from: f64, rad: f64) {
 fn pine_shoot(p: &mut Plant, env: &Env, at: P, d: P) {
     let side = p.r(-0.5, 0.5);
     let dir = [
-        0.6 * d[0] - side * d[2],
-        p.r(0.45, 0.95),
-        0.6 * d[2] + side * d[0],
+        0.94 * d[0] - side * d[2],
+        p.r(-0.10, 0.79),
+        0.94 * d[2] + side * d[0],
     ];
     p.sprig(at, dir, env);
 }
@@ -713,38 +829,13 @@ fn pine_shoot(p: &mut Plant, env: &Env, at: P, d: P) {
 /// Furthest a pine foliage anchor sits from the axis; shoots overhang it by up to about 0.6 m.
 const PINE_REACH: f64 = 2.1;
 
-/// Garden pine: an S-bent bole with a few bare limbs, each ending in a flat cloud, under a small domed crown.
+/// Garden pine: exposed limbs ending in flat clouds under a small domed crown.
 fn pine(p: &mut Plant) {
     let top = p.r(5.9, 6.4);
-    let crown_r = p.r(1.4, 1.7);
+    let crown_r = p.r(1.44, 2.0);
     let base_r = p.r(0.17, 0.22);
     let lean_az = p.r(0.0, TAU);
-    let bend = p.r(0.6, 0.9);
-    // Bole offset along and across the lean, as fractions of `bend`: upright foot, one big sweep, then back over the root.
-    const SWEEP: [(f64, f64); 9] = [
-        (0.0, 0.0),
-        (0.03, 0.02),
-        (0.30, -0.10),
-        (0.72, -0.22),
-        (1.0, -0.10),
-        (0.92, 0.18),
-        (0.55, 0.34),
-        (0.22, 0.26),
-        (0.20, 0.08),
-    ];
-    let mut trunk = Vec::new();
-    for (i, (off, cross)) in SWEEP.into_iter().enumerate() {
-        let u = i as f64 / 8.0;
-        let off = bend * off + p.detail.r(-0.04, 0.04) * u;
-        let cross = bend * cross + p.detail.r(-0.04, 0.04) * u;
-        trunk.push([
-            off * lean_az.cos() - cross * lean_az.sin(),
-            -0.06 + (top + 0.06) * u,
-            off * lean_az.sin() + cross * lean_az.cos(),
-        ]);
-    }
-    // Script tubes taper linearly, so the bole is two tubes on one curve meeting at `PINE_SPLIT`.
-    let bole = curve(&trunk, 3);
+    let bole = grow_bole(top, lean_az, p.trunk_bend);
     let cut = (PINE_SPLIT * (bole.len() - 1) as f64).round() as usize;
     let mid = pine_girth(base_r, PINE_SPLIT);
     p.tube(&bole[..=cut], base_r, mid, 12, 1);
@@ -764,10 +855,11 @@ fn pine(p: &mut Plant) {
         b: 0.42 * top,
     };
     // The lowest limb reaches out under the sweep; golden-angle steps keep the next ones from stacking.
-    let sides = 6 + p.r(0.0, 1.99) as usize;
+    let clear = Rng::new(lean_az.to_bits() as u32).r(0.30, 0.46);
+    let sides = ((0.89 - clear) * 30. + p.r(0.0, 1.99)) as usize;
     for i in 0..sides {
         let u = (i as f64 + p.r(0.0, 0.55)) / sides as f64;
-        let t = 0.26 + 0.6 * u;
+        let t = clear + (0.89 - clear) * u;
         let a = lean_az + i as f64 * 2.39996 + p.r(-0.35, 0.35);
         let (c, s) = (a.cos(), a.sin());
         let start = along(&bole, t);
@@ -778,19 +870,16 @@ fn pine(p: &mut Plant) {
             len -= 0.05;
         }
         // Limbs bend down under their weight, the lower ones most, and level out at the tip.
-        let (rise, sag) = (0.12 + 0.2 * u, p.r(0.35, 0.55) * (1.0 - 0.4 * u));
-        let zig = p.r(0.04, 0.08) * if p.rng.unit() < 0.5 { 1.0 } else { -1.0 };
-        let bow = p.r(-0.2, 0.2);
+        let rise = 0.04 + 0.39 * u;
+        let load =
+            p.branch_bend * (1. + 0.73 * (a * 3.17).sin()) * p.r(0.38, 0.64) * (1. - 0.65 * u);
+        let twist = p.r(0.025, 0.075) * if p.rng.unit() < 0.5 { 1. } else { -1. };
+        let bow = p.r(-0.28, 0.28);
         let mut limb = vec![start];
-        for (t, kink) in [
-            (0.2, 0.6),
-            (0.42, -1.0),
-            (0.66, 1.0),
-            (0.85, -0.5),
-            (1.0, 0.0),
-        ] {
-            let side = len * (bow * t * t + zig * kink);
-            let dy = len * (rise * t - sag * t * t + 0.25 * t * t * t + 0.4 * zig * kink);
+        for t in [0.18_f64, 0.40, 0.63, 0.84, 1.0] {
+            // Older wood hangs under the foliage; only the young tip turns back up.
+            let side = len * p.branch_bend * (bow * t * t + twist * (t * TAU + a).sin() * t);
+            let dy = len * t * (rise + load * (0.60 - 2.45 * t + 1.61 * t * t));
             limb.push(add(
                 start,
                 [c * len * t - s * side, dy, s * len * t + c * side],
@@ -798,9 +887,10 @@ fn pine(p: &mut Plant) {
         }
         let host = pine_girth(base_r, t);
         let r = (0.05 * (1.0 - 0.45 * u) * base_r / 0.18).min(0.7 * host);
-        p.limb(&limb, host, r, 0.006, 7, 2);
-        let rad = 0.6 * (1.0 - 0.3 * u) * p.r(0.85, 1.15);
-        pine_pad(p, &env, &limb, r, 0.5, rad);
+        branch_path(&mut limb, a, p.branch_bend);
+        let limb = p.limb(&limb, branch_root(&bole, t, host, r), host, r, 0.006, 7, 2);
+        let rad = 0.85 * (1.0 - 0.4 * u) * p.r(0.85, 1.15);
+        pine_pad(p, &env, &limb, r, 0.31, rad);
     }
     // The bole ends inside a dome of short rising limbs and shoots, so neither a spike nor its open end shows.
     let az = p.r(0.0, TAU);
@@ -813,7 +903,7 @@ fn pine(p: &mut Plant) {
             .map(|(x, y)| add(start, mul([a.cos() * x, y, a.sin() * x], len)));
         let host = pine_girth(base_r, t);
         let r = 0.7 * host;
-        p.limb(&limb, host, r, 0.006, 5, 2);
+        let limb = p.limb(&limb, branch_root(&bole, t, host, r), host, r, 0.006, 5, 2);
         pine_pad(p, &env, &limb, r, 0.35, 0.38);
     }
     for i in 0..6u32 {
@@ -895,6 +985,13 @@ fn shrub(p: &mut Plant) {
 
 /// Emits FormFrame source for one tree ("broadleaf", "pine") or "shrub"; unknown styles fall back to broadleaf.
 pub(super) fn generate(seed: u32, style: &str) -> String {
+    shaped(seed, style, None, None)
+}
+
+pub(super) fn shaped(seed: u32, style: &str, trunk: Option<f64>, branches: Option<f64>) -> String {
+    let mut form = Rng::new(seed ^ 0x89ad_f021);
+    let sweep = form.unit();
+    let hang = form.unit();
     let sp = match style {
         "pine" => Species::Pine,
         "shrub" => Species::Shrub,
@@ -903,11 +1000,23 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
     let mut p = Plant {
         rng: Rng::new(seed),
         detail: Rng::new(seed ^ 0xB5AD_4ECE),
+        trunk_bend: trunk.unwrap_or(sweep * sweep * (3. - 2. * sweep)),
+        branch_bend: branches.unwrap_or(hang),
         wood: Vec::new(),
         wood_tris: 0,
         sprigs: Vec::new(),
     };
-    let (leaf, sprig_src, sprig_tris) = templates(sp, &mut p.rng);
+    // Isolate foliage edits from the seeded trunk and branch layout. Advance
+    // the original number of draws to keep previously issued seeds stable.
+    let (leaf, sprig_src, sprig_tris) = templates(sp, &mut Rng(p.rng.0));
+    let (draws, density_cost) = match sp {
+        Species::Broadleaf => (45 + 2 * 7 * 5, 324),
+        Species::Pine => (1 + 2 * 42 * 3, 92),
+        Species::Shrub => (2 + 2 * 15, 128),
+    };
+    for _ in 0..draws {
+        p.rng.unit();
+    }
     let budget = match sp {
         Species::Broadleaf => {
             broadleaf(&mut p);
@@ -923,7 +1032,7 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
         }
     };
     // Thin sprigs evenly (not from the top) if the requested crown would exceed the triangle budget.
-    let allowed = budget.saturating_sub(p.wood_tris) / sprig_tris;
+    let allowed = budget.saturating_sub(p.wood_tris) / sprig_tris.max(density_cost);
     // Fill sparse crowns with fans of shoots rooted at the same branch tip. Pine shoots instead fork
     // partway up the 0.31 m parent twig and sweep forward, so they do not read as radial starbursts.
     let (slide, splay) = match sp {
@@ -958,10 +1067,10 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
             continue;
         }
         p.wood.extend(s.twig);
-        let tpl = if p.rng.unit() < 0.5 { "_sa" } else { "_sb" };
+        let tpl = if p.rng.unit() < 0.5 { 0 } else { 1 };
         let roll = p.r(-30.0, 30.0);
         let line = format!(
-            "{tpl} | scale({}) | rot_z({}) | aim((0,0,1),{}) | move{}",
+            "({tpl},{},{},{},{})",
             n(s.scale),
             n(roll),
             pt(s.dir),
@@ -974,8 +1083,8 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
         }
     }
     let (name, bark, sun_c, shade_c, leaf_rough) = match sp {
-        Species::Broadleaf => ("broadleaf", "#4a4038", "#56722e", "#2f4419", 0.6),
-        Species::Pine => ("pine", "#5a3d2b", "#3b5531", "#1f3420", 0.55),
+        Species::Broadleaf => ("broadleaf", "#4a4038", "#759438", "#456225", 0.6),
+        Species::Pine => ("pine", "#5a3d2b", "#587944", "#304c2e", 0.55),
         Species::Shrub => ("shrub", "#3e3428", "#4c6c2d", "#263b17", 0.62),
     };
     let mut out = format!(
@@ -1002,7 +1111,7 @@ pub(super) fn generate(seed: u32, style: &str) -> String {
     ] {
         if !items.is_empty() {
             out += &format!(
-                "{ident} = merge([{}]) | mat(\"leaf_{name}_{tone}\",color=\"{color}\",metallic=0,roughness={leaf_rough},double_sided=True,role=\"foliage\")\n",
+                "{ident} = _sprigs(_sa,_sb,[{}]) | mat(\"leaf_{name}_{tone}\",color=\"{color}\",metallic=0,roughness={leaf_rough},double_sided=True,role=\"foliage\")\n",
                 items.join(",")
             );
         }
@@ -1027,9 +1136,9 @@ mod tests {
     #[test]
     fn sprig_triangle_counts_match_the_evaluated_templates() {
         for (sp, budget) in [
-            (super::Species::Broadleaf, 204),
-            (super::Species::Pine, 92),
-            (super::Species::Shrub, 128),
+            (super::Species::Broadleaf, 176),
+            (super::Species::Pine, 72),
+            (super::Species::Shrub, 92),
         ] {
             let (leaf, sprigs, tris) = super::templates(sp, &mut super::Rng::new(7));
             assert_eq!(tris, budget);
@@ -1044,10 +1153,40 @@ mod tests {
     }
 
     #[test]
+    fn shared_sprigs_match_expanded_geometry() {
+        for sp in [
+            super::Species::Pine,
+            super::Species::Broadleaf,
+            super::Species::Shrub,
+        ] {
+            let (leaf, [a, b], _) = super::templates(sp, &mut super::Rng::new(7));
+            let src = format!("_leaf = {leaf}\n_sa = {a}\n_sb = {b}\n");
+            let old = "merge([_sa | scale(0.7) | rot_z(-12) | aim((0,0,1),(1,2,3)) | move(1,2,3), _sb | scale(1.1) | rot_z(14) | aim((0,0,1),(1,0,0)) | move(0,2,-3)])";
+            let new = "_sprigs(_sa,_sb,[(0,0.7,-12,(1,2,3),(1,2,3)),(1,1.1,14,(1,0,0),(0,2,-3))])";
+            let build = |expr: &str| {
+                crate::modeler::script::eval_script(&format!(
+                    "{src}sprigs = {expr} | mat(\"leaves\",role=\"foliage\")"
+                ))
+                .unwrap()
+                .parts
+                .remove(0)
+                .mesh
+            };
+            let (a, b) = (build(old), build(new));
+            assert_eq!(a.tris, b.tris);
+            assert_eq!(a.uv, b.uv);
+            assert!(a.pos.iter().map(|v| v.a()).eq(b.pos.iter().map(|v| v.a())));
+            assert!(a.nrm.iter().map(|v| v.a()).eq(b.nrm.iter().map(|v| v.a())));
+        }
+    }
+
+    #[test]
     fn trunk_limb_and_collar_share_one_curve_rooted_below_the_fork() {
         let mut p = super::Plant {
             rng: super::Rng::new(1),
             detail: super::Rng::new(2),
+            trunk_bend: 0.5,
+            branch_bend: 0.5,
             wood: Vec::new(),
             wood_tris: 0,
             sprigs: Vec::new(),
@@ -1058,7 +1197,15 @@ mod tests {
             [1.0, 1.1, 0.0],
             [1.5, 1.0, 0.0],
         ];
-        p.limb(&limb, 0.15, 0.045, 0.008, 7, 2);
+        p.limb(
+            &limb,
+            super::branch_root(&[[0.; 3], limb[0]], 1., 0.15, 0.045),
+            0.15,
+            0.045,
+            0.008,
+            7,
+            2,
+        );
         assert_eq!(p.wood.len(), 2);
         let pts = |i: usize| {
             p.wood[i]
@@ -1085,6 +1232,8 @@ mod tests {
             let mut p = super::Plant {
                 rng: super::Rng::new(seed),
                 detail: super::Rng::new(seed + 100),
+                trunk_bend: 0.5,
+                branch_bend: 0.5,
                 wood: Vec::new(),
                 wood_tris: 0,
                 sprigs: Vec::new(),
@@ -1094,13 +1243,72 @@ mod tests {
                 a: 50.0,
                 b: 50.0,
             };
-            super::broad_limb(&mut p, &env, [0.0; 3], 0.0, 0.2, 0.05, 0.04);
+            super::broad_limb(&mut p, &env, [0.0; 3], [0.; 3], 0.0, 0.2, 0.05, 0.04);
             let y: Vec<f64> = p.wood[0]
                 .split("),(")
                 .map(|q| q.split(',').nth(1).unwrap().parse().unwrap())
                 .collect();
             assert_eq!(y.len(), 5, "control points set the triangle cost");
             assert!(y[2] < 0.5 * (y[0] + y[4]), "seed {seed}: {y:?}");
+        }
+    }
+
+    #[test]
+    fn planted_profiles_include_straight_runs_sharp_turns_and_long_arcs() {
+        let mut straight_run = false;
+        let mut curved = false;
+        for seed in 0..128 {
+            let az = super::Rng::new(seed).r(0., super::TAU);
+            let path = super::grow_bole(6., az, 1.);
+            assert_eq!(path[0], [0., -0.06, 0.]);
+            assert!(path.windows(2).all(|w| w[1][1] > w[0][1]));
+            let turns = path
+                .windows(3)
+                .filter(|w| super::dist(w[1], super::lerp(w[0], w[2], 0.5)) > 1e-6)
+                .count();
+            straight_run |= turns < 15;
+            // Reject abrupt backtracking within the exposed lower trunk.
+            for w in path[..=9].windows(3) {
+                let a = super::add(w[1], super::mul(w[0], -1.));
+                let b = super::add(w[2], super::mul(w[1], -1.));
+                let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                assert!(
+                    dot > 0.8 * super::dist(w[0], w[1]) * super::dist(w[1], w[2]),
+                    "seed {seed}"
+                );
+            }
+            curved |= turns >= 18;
+            assert!(
+                super::grow_bole(6., az, 0.)
+                    .iter()
+                    .all(|p| p[0] == 0. && p[2] == 0.)
+            );
+        }
+        assert!(straight_run && curved);
+        let root = super::branch_root(&[[0.; 3], [1., 1., 0.], [1., 2., 0.]], 0.51, 0.15, 0.045);
+        assert!(root[0] < 1. && (root[0] - root[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bends_are_independent_and_seeded() {
+        for style in ["pine", "broadleaf"] {
+            let make = |trunk, branches| super::shaped(18, style, Some(trunk), Some(branches));
+            let straight = make(0., 0.);
+            let trunk = make(1., 0.);
+            let limbs = make(0., 1.);
+            let base = |s: &str| {
+                s.split("bark = merge([")
+                    .nth(1)
+                    .unwrap()
+                    .split(" | bark_uv")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            };
+            assert_ne!(base(&straight), base(&trunk));
+            assert_eq!(base(&straight), base(&limbs));
+            assert_ne!(straight, limbs);
+            assert!(trunk == make(1., 0.));
         }
     }
 
@@ -1118,6 +1326,8 @@ mod tests {
             let mut p = super::Plant {
                 rng: super::Rng::new(seed),
                 detail: super::Rng::new(seed + 100),
+                trunk_bend: 0.5,
+                branch_bend: 0.5,
                 wood: Vec::new(),
                 wood_tris: 0,
                 sprigs: Vec::new(),
@@ -1158,7 +1368,9 @@ mod tests {
             assert!(!twigs.is_empty(), "seed {seed}");
             for tip in twigs {
                 assert!(
-                    src.contains(&format!("| move{tip}")),
+                    src.lines()
+                        .filter(|l| l.contains(" = _sprigs("))
+                        .any(|l| l.contains(&format!(",{tip})"))),
                     "seed {seed}: bare twig at {tip}"
                 );
             }
@@ -1168,8 +1380,8 @@ mod tests {
     #[test]
     fn styles_evaluate_within_budget_and_stand_on_the_ground() {
         for (style, max_tris, h_lo, h_hi, max_r) in [
-            ("broadleaf", 68_000, 5.8, 7.6, 3.2),
-            ("pine", 68_000, 5.8, 7.6, 2.8),
+            ("broadleaf", 112_000, 5.8, 7.6, 3.2),
+            ("pine", 112_000, 5.8, 7.6, 2.8),
             ("shrub", 4_500, 1.6, 2.1, 0.75),
         ] {
             for seed in [0, 1, 7, 12345, u32::MAX] {

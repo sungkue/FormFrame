@@ -755,9 +755,14 @@ impl Views {
             // The sun replaces the key light under the keys, so keys that leave the key light alone keep it.
             if let Some(atmo) = film.atmosphere {
                 let v = |c: [f32; 3]| V(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
+                let alt = atmo.observer_altitude(view.eye.1);
                 base.dir[0] = v(atmo.sun_dir).unit();
-                base.color[0] = v(atmo.sun_color_at(atmo.observer_altitude(view.eye.1)));
-                base.intensity[0] = atmo.sun_intensity;
+                base.color[0] = v(atmo.sun_color_at(alt));
+                base.intensity[0] = atmo.sun_intensity_at(alt);
+                // PBR ambient scales the sky probe; stylized rigs and other backdrops keep their own fill.
+                if film.pbr && film.sky_atmosphere().is_some() {
+                    base.ambient = base.ambient * atmo.fill_scale_at(alt);
+                }
             }
             let rig = base.evaluate(keys, light_f)?;
             // Without keys or sun the default rig is rebuilt from the view at render time.

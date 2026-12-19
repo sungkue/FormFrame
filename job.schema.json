@@ -9045,7 +9045,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 128,
-          "description": "Native seeded assets in meters, ground origin, +Y up, +Z front. tree: broadleaf/pine/shrub, car: sedan/hatch/wagon, house: timber/stucco/modern, rock: fractured/river/layered. Seed defaults to index. Style defaults to seed modulo 3.",
+          "description": "Native seeded assets in meters, ground origin, +Y up, +Z front. tree: broadleaf/pine/shrub with layered foliage clusters and pine needle fans, grass: meadow/wild (one rooted tuft), car: sedan/hatch/wagon, house: timber/stucco/modern, rock: fractured/river/layered, street: residential. Seed defaults to index. Style defaults to seed modulo the style count except street, which runs along local Z with its origin at the road center.",
           "items": {
             "type": "object",
             "required": [
@@ -9057,9 +9057,12 @@
                 "title": "Asset category",
                 "enum": [
                   "tree",
+                  "grass",
                   "house",
+                  "korean_house",
                   "car",
-                  "rock"
+                  "rock",
+                  "street"
                 ]
               },
               "style": {
@@ -9068,6 +9071,8 @@
                   "broadleaf",
                   "pine",
                   "shrub",
+                  "meadow",
+                  "wild",
                   "sedan",
                   "hatch",
                   "wagon",
@@ -9076,9 +9081,21 @@
                   "modern",
                   "fractured",
                   "river",
-                  "layered"
+                  "layered",
+                  "choga", "neowa", "gulpi", "granary", "farm_shelter", "jumak",
+                  "ink_workshop", "charcoal_kiln", "watermill", "water_pestle",
+                  "jeongja", "pond_pavilion", "lookout", "cloister", "hermitage",
+                  "sansingak", "seonangdang", "iljumun", "temple", "bell_tower",
+                  "temple_ruins", "footbridge", "covered_bridge", "stair_bridge",
+                  "residential"
                 ]
               },
+              "trunk_bend": {"type":"number","minimum":0,"maximum":1,"description":"Pine or broadleaf trunk bend strength. 0 upright, 1 strongest. Omit for automatic variation. The seed varies lean, straight runs and gradual or angular changes of direction as the trunk grows upward."},
+              "branch_bend": {"type":"number","minimum":0,"maximum":1,"description":"Pine or broadleaf branch sag and lateral curvature. 0 straight scaffold, 1 strongest. Omit for seeded variation."},
+              "variant": {"type": "string", "enum": ["a","b"], "description": "Compact single-storey Korean plan. Defaults to seed parity. All seeds use the procedural village generator."},
+              "layout": {"type": "string", "enum": ["rules"], "description": "Street only. Seeded frontage."},
+              "houses_per_side": {"type": "integer", "minimum": 1, "maximum": 6, "default": 3, "description": "Street only. Number of houses along each side of the road."},
+              "car": {"type": "boolean", "default": true, "description": "Street only. Include a parked car."},
               "seed": {
                 "title": "Random seed, defaults to the asset index",
                 "type": "integer",
@@ -12618,7 +12635,7 @@
           }
         },
         "terrain": {
-          "description": "Procedural ground disk around the subject. Presets alpine, canyon, valley, dunes; true = valley.",
+          "description": "Ground disk: alpine, canyon, valley (true), dunes.",
           "$ref": "#/$defs/shot_terrain"
         },
         "screen_shaders": {
@@ -13644,6 +13661,44 @@
           "type": "integer",
           "minimum": 0
         },
+        "weathering": {
+          "title": "Procedural wear, dirt, deposits and wetness",
+          "type": "object",
+          "description": "Bake wear, dirt, deposits and wetness into base_color and metallic_roughness without extra rays. Omit to disable, use {} for defaults. All zeros disable. Explicit edge_wear at the job root takes precedence over weathering.edge_wear and cavity_dirt.",
+          "additionalProperties": false,
+          "properties": {
+            "layout": {"type": "string", "enum": ["rules"], "description": "Spatial deposits and moisture."},
+            "seed": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 42, "description": "Rules layout only."},
+            "edge_wear": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.35,
+              "description": "Wear on convex edges."
+            },
+            "cavity_dirt": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.4,
+              "description": "Dirt on concave edges within one mesh."
+            },
+            "top_accumulation": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.25,
+              "description": "Deposits on upward-facing surfaces."
+            },
+            "wetness": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.15,
+              "description": "Darkening and reduced roughness from moisture."
+            }
+          }
+        },
         "edge_wear": {
           "title": "Worn-edge colour, roughness, metal from curvature",
           "description": "Per covered texel, from the curvature map value c (0..1, 0.5 flat) and the cavity map value v (0..1): convex = clamp((c - composite.convex_start) / composite.convex_span, 0, 1), crevice = 1 - v, wear = convex x strength. Linear base color b: d = b x (1 - cavity_occlusion x crevice), out = d + (highlight_tint - d) x wear x composite.highlight_mix. Roughness = base + roughness_delta x wear + composite.crevice_roughness x cavity_occlusion x crevice, metallic = base + metallic_delta x wear. Stored texel values are clamped to the texture range: color and metallic 0..1, roughness 0.04..1.",
@@ -13769,6 +13824,7 @@
           "minItems": 1,
           "uniqueItems": true
         },
+        "weathering_applied": {"type": "boolean", "description": "Whether the requested weathering was applied."},
         "edge_wear_applied": {
           "type": "boolean"
         },
@@ -15428,6 +15484,11 @@
           "minimum": 0,
           "default": 1,
           "description": "Multiplier of the direction pan sin(atan2(right, forward)); the layer's pan is added."
+        },
+        "sonic_boom": {
+          "title": "Add Mach-cone N-wave on supersonic pass",
+          "type": "boolean",
+          "description": "For continuous follow layers, add an N-wave when the moving source Mach cone reaches the camera. Defaults on for turbulent_jet and off for other sources. Uses speed_of_sound_mps."
         },
         "cut_xfade_s": {
           "type": "number",
@@ -28744,6 +28805,7 @@
             {
               "type": "object",
               "properties": {
+                "layout": {"type": "string", "enum": ["rules"], "description": "Low cloud groups."},
                 "coverage": {
                   "description": "Share of sky the low cumulus layer covers; 0 = no cumulus or cloud shadows.",
                   "type": "number",
@@ -28807,8 +28869,36 @@
         {
           "type": "object",
           "properties": {
+            "layout": {"type": "string", "enum": ["rules"], "description": "Alpine only. Branching valleys."},
+            "erosion": {
+              "type": "object",
+              "description": "Seeded erosion. Omit or zero both counts to disable.",
+              "additionalProperties": false,
+              "properties": {
+                "droplets": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 200000,
+                  "default": 4096,
+                  "description": "Number of simulated water droplets."
+                },
+                "thermal_iters": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 24,
+                  "description": "Passes (canyon 0, else 2)."
+                },
+                "talus_deg": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 89,
+                  "default": 36,
+                  "description": "Angle of repose in degrees for thermal erosion."
+                }
+              }
+            },
             "preset": {
-              "description": "Base parameter set and relief shape; valley if omitted. alpine: warped ridged peaks; canyon: a winding river channel between terraced cliffs and two mesas; valley: a winding valley floor between ridged walls; dunes: parallel wavy dune ridges (long windward rise, steep lee face).",
+              "description": "Alpine ridges, canyon terraces and mesas, valley (default) or asymmetric dunes.",
               "enum": [
                 "alpine",
                 "canyon",
@@ -28818,33 +28908,33 @@
             },
             "radius": {
               "title": "Terrain disk outer radius, m",
-              "description": "Outer radius in metres (world XZ) of the terrain disk around the subject centre, default 2000.",
+              "description": "Disk radius from subject centre in world XZ metres, default 2000.",
               "type": "number",
               "minimum": 10,
               "maximum": 30000
             },
             "rings": {
-              "description": "Radial vertex rows of the terrain disk; more = finer relief.",
+              "description": "Radial rows. More gives finer relief.",
               "type": "integer",
               "minimum": 12,
               "maximum": 220
             },
             "sectors": {
-              "description": "Angular divisions of the terrain disk mesh.",
+              "description": "Angular divisions.",
               "type": "integer",
               "minimum": 24,
               "maximum": 256
             },
             "height": {
               "title": "Relief amplitude above base_y, m",
-              "description": "Relief amplitude in metres above base_y (peaks reach about 1.06 x height), default 180.",
+              "description": "Peaks near 1.06 x height above base_y. Default 180 m.",
               "type": "number",
               "minimum": 0,
               "maximum": 4000
             },
             "flat_radius": {
               "title": "Flat pad radius around the centre, m",
-              "description": "Radius in metres (world XZ) of the flat pad at base_y around the centre, default 10.",
+              "description": "Flat XZ pad at base_y, default 10 m.",
               "type": "number",
               "minimum": 0,
               "maximum": 2000
@@ -28854,7 +28944,7 @@
               "type": "number"
             },
             "seed": {
-              "description": "Offsets the noise domain; another value = another landscape.",
+              "description": "Landscape noise offset.",
               "type": "number"
             },
             "ridge_power": {
@@ -28986,29 +29076,33 @@
           }
         },
         "scatter": {
-          "description": "Random placement on a world XZ disk around center. Adds to transforms; samples failing height/slope filters are dropped.",
+          "description": "Random placement on a world XZ disk around center. Adds to transforms; height, slope, wetness, spacing and exclusion filters can reduce the final count.",
           "type": "object",
           "properties": {
+            "layout": {"type": "string", "enum": ["rules"], "description": "Seeded clusters."},
             "count": {
-              "description": "Target instance count; rejected samples can leave fewer. At most count x 6 tries.",
+              "description": "Target. Up to 6 attempts per center, 12 with rules.",
               "type": "integer",
               "minimum": 1
             },
             "radius": {
               "title": "Scatter disk outer radius, world XZ m",
-              "description": "Outer radius in metres (world XZ) of the scatter disk around scatter.center (default the subject centre), default 40.",
+              "description": "World XZ disk radius about center, default 40 m.",
               "type": "number",
               "minimum": 0.5,
               "maximum": 20000
             },
+            "min_spacing_m": {"type": "number", "minimum": 0, "maximum": 40000, "default": 0, "description": "XZ gap among new centers in group."},
+            "exclude_xz": {"type": "array", "maxItems": 64, "description": "Closed world [xmin,zmin,xmax,zmax] keepouts.", "items": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}}},
+            "wetness": {"type": "array", "description": "Concavity [min,max], aligned terrain only.", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
             "min_radius": {
-              "description": "Inner exclusion radius in metres (world XZ), 0 <= min_radius < radius, default 0.",
+              "description": "XZ exclusion radius in m, default 0, below radius.",
               "type": "number",
               "minimum": 0,
               "maximum": 20000
             },
             "center": {
-              "description": "World XZ centre of the scatter disk, m. Default the subject centre.",
+              "description": "World XZ metres, default subject centre.",
               "type": "array",
               "items": {
                 "type": "number"
@@ -29017,7 +29111,7 @@
               "maxItems": 2
             },
             "seed": {
-              "description": "Random seed for positions, scale, yaw, tilt and tint. Default 1.",
+              "description": "Position, scale, yaw, tilt and tint seed. Default 1.",
               "type": "number"
             },
             "scale_range": {
@@ -29030,6 +29124,10 @@
               "minItems": 2,
               "maxItems": 2
             },
+            "shape_variation": {
+              "type": "number", "minimum": 0, "maximum": 1,
+              "description": "Seeded width, depth and lean variation on scattered copies of a shared model. Defaults to 1 for generated pine and broadleaf trees and 0 otherwise. Set 0 for exact proportions. Explicit transforms are unchanged."
+            },
             "yaw_random": {
               "description": "Random yaw 0..360 deg per instance; false = yaw 0. Default true.",
               "type": "boolean"
@@ -29039,31 +29137,31 @@
               "type": "number",
               "minimum": 0,
               "maximum": 45,
-              "description": "Random tilt up to this many degrees about X and Z, combined with the random yaw in the rot_deg order."
+              "description": "Combine with yaw in rot_deg order."
             },
             "align_to_terrain": {
-              "description": "Set Y to terrain height and slope from its normal. Default true when a terrain exists; off: Y 0, flat.",
+              "description": "Use terrain Y and slope by default if present, else flat Y=0.",
               "type": "boolean"
             },
             "min_slope_deg": {
-              "description": "Drop samples whose ground slope (deg) is below this.",
+              "description": "Reject gentler slopes (degrees).",
               "type": "number",
               "minimum": 0,
               "maximum": 90
             },
             "max_slope_deg": {
-              "description": "Drop samples whose ground slope (deg) is above this. Default 90.",
+              "description": "Reject steeper slopes (degrees). Default 90.",
               "type": "number",
               "minimum": 0,
               "maximum": 90
             },
             "min_height": {
               "title": "Ground Y (m) below which instances drop",
-              "description": "World Y in metres of the ground sample (terrain height with align_to_terrain, else 0) below which instances are dropped.",
+              "description": "Minimum ground Y in m (0 when unaligned).",
               "type": "number"
             },
             "max_height": {
-              "description": "World Y in metres of the ground sample above which instances are dropped.",
+              "description": "Maximum ground Y in m.",
               "type": "number"
             },
             "tint_lo": {

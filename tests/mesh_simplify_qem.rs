@@ -1,3 +1,4 @@
+#![allow(clippy::manual_range_contains)]
 mod common;
 use common::{
     TempDir, esc_path as path,

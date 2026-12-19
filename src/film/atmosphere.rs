@@ -1,8 +1,10 @@
+pub mod pt_sky;
 use super::CameraBasis;
 use crate::{R, fail, json::*};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloudConfig {
+    pub rule_rows: Option<[i32; 8]>,
     pub coverage: f32,
     pub erosion: f32,
     pub alto: f32,
@@ -16,6 +18,7 @@ pub struct CloudConfig {
 impl Default for CloudConfig {
     fn default() -> Self {
         Self {
+            rule_rows: None,
             coverage: 0.50,
             erosion: 0.40,
             alto: 0.30,
@@ -35,8 +38,9 @@ pub struct AtmosphereConfig {
     pub sun_azimuth_deg: f32,
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
-    /// Key-light intensity of the sun in a shot (`atmosphere.sun_intensity`, default 2.4).
+    /// Key-light intensity of the sun in a shot (`atmosphere.sun_intensity`, default `default_sun_intensity`).
     pub sun_intensity: f64,
+    pub(crate) auto_sun_intensity: bool,
     pub haze_density: f32,
     pub height_fog_density: f32,
     pub height_fog_falloff: f32,
@@ -45,13 +49,43 @@ pub struct AtmosphereConfig {
     pub clouds: Option<CloudConfig>,
 }
 
+const DEFAULT_SUN_ELEVATION_DEG: f64 = 15.0;
+const DEFAULT_HAZE_DENSITY: f64 = 0.00036;
+
+/// Relative optical path length through the atmosphere; a sun below the horizon reads as 0°.
+fn airmass(elev_deg: f32) -> f32 {
+    let clamped = elev_deg.clamp(0.0, 90.0);
+    let s = clamped.to_radians().sin().max(0.02);
+    1.0 / (s + 0.15 * (clamped + 3.885).powf(-1.253))
+}
+
+/// Direct-sun transmittance of the haze column above `altitude_m`, relative to the default haze.
+fn haze_transmittance(elev_deg: f64, haze_density: f64, altitude_m: f64) -> f64 {
+    // Vertical column of the 1200 m Mie layer (0.65 of the density). 1 - 0.72² leaves the light scattered
+    // into the sun's narrow glow (the sky's Mie g) in the direct beam.
+    let column = 0.65 * 1200.0 * (-altitude_m.max(0.0) / 1200.0).exp() * (1.0 - 0.72 * 0.72);
+    (-(haze_density - DEFAULT_HAZE_DENSITY) * column * f64::from(airmass(elev_deg as f32)))
+        .exp()
+        .min(1.35)
+}
+
+/// Sun key intensity when the job leaves `sun_intensity` out: 2.4 dimmed by haze, and gone once the refracted
+/// disc has set. `sun_color` already carries the clear-air dimming with elevation.
+fn default_sun_intensity(elev_deg: f64, haze_density: f64, altitude_m: f64) -> f64 {
+    let risen = (1.0 + elev_deg / 0.833).clamp(0.0, 1.0);
+    2.4 * risen * haze_transmittance(elev_deg, haze_density, altitude_m)
+}
+
+/// Diffuse sky illuminance (klx): IES clear sky, plus the half of the haze-scattered sunlight that goes down.
+fn sky_illuminance(elev_deg: f64, haze_transmittance: f64) -> f64 {
+    let s = elev_deg.to_radians().sin().max(0.0);
+    let direct = 127.5 * (-0.21 / s.max(0.02)).exp() * s;
+    let twilight = (0.9 * elev_deg.min(0.0)).exp();
+    (0.8 + 15.5 * s.sqrt()) * twilight + 0.5 * direct * (1.0 - haze_transmittance)
+}
+
 /// Physical Rayleigh + Mie + ozone slant-path solar transmittance normalized to 45° reference elevation.
 pub fn sun_transmittance(elev_deg: f32) -> [f32; 3] {
-    let airmass = |deg: f32| -> f32 {
-        let clamped = deg.clamp(0.0, 90.0);
-        let s = clamped.to_radians().sin().max(0.02);
-        1.0 / (s + 0.15 * (clamped + 3.885).powf(-1.253))
-    };
     let m = airmass(elev_deg);
     let m_ref = airmass(45.0);
     let ext = [0.105f32, 0.215, 0.440];
@@ -88,11 +122,35 @@ impl AtmosphereConfig {
     pub fn sun_color_at(&self, altitude: f32) -> [f32; 3] {
         let rayleigh = (-altitude / 8000.0).exp();
         let mie = (-altitude / 1200.0).exp();
-        let elevation = self.sun_elevation_deg.clamp(0.0, 90.0);
-        let airmass = 1.0
-            / (elevation.to_radians().sin().max(0.02) + 0.15 * (elevation + 3.885).powf(-1.253));
-        let aerosol = ((1.0 - mie) * 0.04 * airmass).exp().min(1.35);
+        let aerosol = ((1.0 - mie) * 0.04 * airmass(self.sun_elevation_deg))
+            .exp()
+            .min(1.35);
         self.sun_color.map(|c| c.powf(rayleigh) * aerosol)
+    }
+
+    pub(crate) fn sun_intensity_at(&self, altitude: f32) -> f64 {
+        if !self.auto_sun_intensity || (altitude - self.altitude_m).abs() <= f32::EPSILON {
+            return self.sun_intensity;
+        }
+        default_sun_intensity(
+            f64::from(self.sun_elevation_deg),
+            f64::from(self.haze_density),
+            f64::from(altitude),
+        )
+    }
+
+    pub(crate) fn fill_scale_at(&self, altitude: f32) -> f64 {
+        let elev = f64::from(self.sun_elevation_deg);
+        let haze = haze_transmittance(elev, f64::from(self.haze_density), f64::from(altitude));
+        (sky_illuminance(elev, haze) / sky_illuminance(DEFAULT_SUN_ELEVATION_DEG, 1.0))
+            .clamp(0.25, 2.0)
+    }
+
+    /// Multiplier on the rig's default ambient under the physical sky: 1 at the default sun and haze, higher
+    /// with a higher sun or more haze. Bounded because the visible sky dome keeps its own brightness.
+    #[cfg(test)]
+    pub(crate) fn fill_scale(&self) -> f64 {
+        self.fill_scale_at(self.altitude_m)
     }
 
     pub fn parse(j: &J) -> R<Option<Self>> {
@@ -105,14 +163,18 @@ impl AtmosphereConfig {
             );
         }
         let altitude_m = j["altitude_m"].opt_f(0.0)?;
-        let sun_elevation_deg = j["sun_elevation_deg"].opt_f(15.0)?;
+        let sun_elevation_deg = j["sun_elevation_deg"].opt_f(DEFAULT_SUN_ELEVATION_DEG)?;
         let sun_azimuth_deg = j["sun_azimuth_deg"].opt_f(-145.0)?;
-        let haze_density = j["haze_density"].opt_f(0.00036)?;
+        let haze_density = j["haze_density"].opt_f(DEFAULT_HAZE_DENSITY)?;
         let height_fog_density = j["height_fog_density"].opt_f(0.0005)?;
         let height_fog_falloff = j["height_fog_falloff"].opt_f(0.03)?;
         let height_fog_base_y = j["height_fog_base_y"].opt_f(0.0)?;
         let volumetric_scatter = j["volumetric_scatter"].opt_f(0.45)?;
-        let sun_intensity = j["sun_intensity"].opt_f(2.4)?;
+        let sun_intensity = j["sun_intensity"].opt_f(default_sun_intensity(
+            sun_elevation_deg,
+            haze_density,
+            altitude_m,
+        ))?;
         if ![
             altitude_m,
             sun_elevation_deg,
@@ -154,6 +216,11 @@ impl AtmosphereConfig {
                     return fail("atmosphere.clouds seed and speed must be finite");
                 }
                 Some(CloudConfig {
+                    rule_rows: match &c["layout"] {
+                        J::Null => None,
+                        mode if mode.s()? == "rules" => Some(weather_front(seed as f32)?),
+                        _ => return fail("atmosphere.clouds.layout must be rules"),
+                    },
                     coverage: coverage as f32,
                     erosion: erosion as f32,
                     alto: alto as f32,
@@ -175,6 +242,7 @@ impl AtmosphereConfig {
             sun_dir: sun_direction(elev, azim),
             sun_color: sun_transmittance(elev),
             sun_intensity,
+            auto_sun_intensity: j["sun_intensity"] == J::Null,
             haze_density: haze_density as f32,
             height_fog_density: height_fog_density as f32,
             height_fog_falloff: height_fog_falloff as f32,
@@ -217,6 +285,62 @@ fn fbm4_atmo(mut u: f32, mut v: f32) -> f32 {
     sum
 }
 
+// Pack two rows per uniform. The periodic majority passes join scattered
+// nuclei into weather fronts. Keep the fine 3D cloud turbulence independent.
+fn weather_front(seed: f32) -> R<[i32; 8]> {
+    let src = r#"<sequence values="BC">
+        <convolution neighborhood="Moore" steps="1" in="B" out="C" p="0.5"/>
+        <convolution neighborhood="Moore" periodic="True" steps="2">
+            <rule in="B" out="C" values="C" sum="5..8"/>
+            <rule in="C" out="B" values="B" sum="5..8"/>
+        </convolution>
+    </sequence>"#;
+    let assets = mjcore::Assets::new(std::path::Path::new("."));
+    let mut model = mjcore::Program::load(src, [16, 16, 1], &assets)?;
+    // The seeded RNG folds negative integers onto positive ones.
+    let key = (seed.to_bits().wrapping_mul(0x9e37_79b1) >> 1) as i32;
+    let ctx = model.run(key, 8, false)?;
+    let mut rows = [0i32; 8];
+    for (i, &cell) in ctx.grid.state.iter().enumerate() {
+        rows[i / 32] |= i32::from(cell) << (i % 32);
+    }
+    Ok(rows)
+}
+
+// Match GLSL_WEATHER_COV in both the sky and the cloud shadow.
+fn weather_threshold(cl: &CloudConfig, x: f32, z: f32) -> f32 {
+    let threshold = 0.68 - cl.coverage * 0.42;
+    let Some(rows) = &cl.rule_rows else {
+        return threshold;
+    };
+    let axis = |q: f32| {
+        let p = q * 2.4;
+        let f = p - p.floor();
+        (p.floor() as i32 & 15, f * f * (3.0 - 2.0 * f))
+    };
+    let (i, u) = axis(x);
+    let (j, v) = axis(z);
+    let row = |y: i32| {
+        let bits = rows[(y >> 1) as usize] >> ((y & 1) * 16);
+        let a = ((bits >> i) & 1) as f32;
+        let b = ((bits >> ((i + 1) & 15)) & 1) as f32;
+        a + u * (b - a)
+    };
+    let a = row(j);
+    threshold + 0.13 - 0.26 * (a + v * (row((j + 1) & 15) - a))
+}
+
+fn weather_cov(cl: &CloudConfig, x: f32, z: f32) -> f32 {
+    let threshold = weather_threshold(cl, x, z);
+    let mut merged = cloud_fbm([x, 0.0, z]);
+    // The broad field cannot contribute if the base or threshold exceeds 0.55.
+    if merged.max(threshold) < 0.55 {
+        let wl = cloud_fbm([x * 0.37 + 0.71, 0.5, z * 0.37 + 0.23]);
+        merged = merged.max(cloud_smooth(0.42, 0.80, wl) * 0.55);
+    }
+    ((merged - threshold) / 0.28).clamp(0.0, 1.0)
+}
+
 /// Fast CPU cloud shadow factor in `[1 - shadow_strength, 1.0]` matching the GPU cloud-plane layout.
 pub fn cloud_shadow_factor_2d(
     wx: f32,
@@ -233,11 +357,16 @@ pub fn cloud_shadow_factor_2d(
     let pz = wz + sun_dir[2] * (1400.0 / sy) + c.seed * 97.0;
     let wq_x = px * 0.00018;
     let wq_z = pz * 0.00018;
-    let cell = fbm4_atmo(wq_x, wq_z);
-    let mass = fbm4_atmo(wq_x * 0.37 + 0.71, wq_z * 0.37 + 0.23);
-    let merged = ((mass - 0.42) / 0.38).clamp(0.0, 1.0) * 0.55;
-    let thresh = 0.68 - c.coverage * 0.42;
-    let cov = ((cell.max(merged) - thresh) / 0.28).clamp(0.0, 1.0);
+    let cov = if c.rule_rows.is_some() {
+        weather_cov(c, wq_x, wq_z)
+    } else {
+        // Preserve legacy ground shadows for existing shots.
+        let cell = fbm4_atmo(wq_x, wq_z);
+        let mass = fbm4_atmo(wq_x * 0.37 + 0.71, wq_z * 0.37 + 0.23);
+        let merged = ((mass - 0.42) / 0.38).clamp(0.0, 1.0) * 0.55;
+        let thresh = weather_threshold(c, wq_x, wq_z);
+        ((cell.max(merged) - thresh) / 0.28).clamp(0.0, 1.0)
+    };
     (1.0 - cov * c.shadow_strength).clamp(0.15, 1.0)
 }
 
@@ -483,7 +612,7 @@ fn cloud_texture(p: [f32; 3], tex: &[u8]) -> [f32; 4] {
     out
 }
 
-fn cloud_density(p: [f32; 3], cl: CloudConfig, time: f32, tex: &[u8]) -> f32 {
+fn cloud_density(p: [f32; 3], cl: &CloudConfig, time: f32, tex: &[u8]) -> f32 {
     let h = ((p[1] - 1200.0) / 1400.0).clamp(0.0, 1.0);
     let profile = cloud_smooth(0.0, 0.14, h) * cloud_smooth(1.0, 0.35, h);
     if profile <= 0.001 {
@@ -491,10 +620,7 @@ fn cloud_density(p: [f32; 3], cl: CloudConfig, time: f32, tex: &[u8]) -> f32 {
     }
     let x = (p[0] + time * cl.speed * 18.0 + cl.seed * 131.0) * 0.00018;
     let z = (p[2] + cl.seed * 97.0) * 0.00018;
-    let c0 = cloud_fbm([x, 0.0, z]);
-    let wl = cloud_fbm([x * 0.37 + 0.71, 0.5, z * 0.37 + 0.23]);
-    let cov = ((c0.max(cloud_smooth(0.42, 0.80, wl) * 0.55) - (0.68 - cl.coverage * 0.42)) / 0.28)
-        .clamp(0.0, 1.0);
+    let cov = weather_cov(cl, x, z);
     if cov <= 0.001 {
         return 0.0;
     }
@@ -521,7 +647,7 @@ fn composite_clouds(
     (sd, sc): ([f32; 3], [f32; 3]),
     haze: [f32; 3],
     cos_t: f32,
-    cl: CloudConfig,
+    cl: &CloudConfig,
     time: f32,
 ) {
     if rd[1].abs() <= 0.006 {
@@ -726,7 +852,7 @@ fn sky_radiance(
             *c += sc[k] * disc * 9.0 * (1.0 - storm * 0.8);
         }
     }
-    if let Some(cl) = atmo.clouds {
+    if let Some(cl) = &atmo.clouds {
         composite_clouds(&mut sky, (origin, rd), (sd, sc), haze_col, cos_t, cl, time);
     }
     clamp_lum(sky, 14.0)
@@ -747,6 +873,25 @@ pub(crate) fn probe(atmo: &AtmosphereConfig, dir: crate::V, time: f32) -> crate:
         .into()
 }
 
+/// Mean height-fog density between two heights above the fog base; constant below the base.
+fn mean_height_fog(a: f32, b: f32, falloff: f32) -> f32 {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let below = (-lo / (hi - lo).max(1e-5)).clamp(0.0, 1.0);
+    below + (1.0 - below) * mean_density(lo.max(0.0), hi.max(0.0), 1.0 / falloff.max(1e-6))
+}
+
+/// Opacity of the film's aerial fog at depth `d`; `v` runs from 0 at the bottom row to 1 at the top.
+fn aerial_share(af: &super::AerialFogConfig, d: f64, v: f64) -> f32 {
+    let u = ((d - af.near_start) / (af.far_end - af.near_start)).clamp(0.0, 1.0);
+    let share = if af.density > 0.0 {
+        (1.0 - (-u * af.density).exp()) / (1.0 - (-af.density).exp())
+    } else {
+        u
+    };
+    (share * (-v * af.height_falloff.max(0.0)).exp()).clamp(0.0, 1.0) as f32
+}
+
+/// `aerial_fog` is the fog the film also draws: only the haze beyond its share is added.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_atmosphere_cpu(
     hdr: &mut [[f32; 3]],
@@ -757,6 +902,7 @@ pub fn apply_atmosphere_cpu(
     atmo: &AtmosphereConfig,
     cam: &CameraBasis,
     time: f32,
+    aerial_fog: Option<&super::AerialFogConfig>,
 ) {
     if w == 0 || h == 0 || hdr.len() != w * h {
         return;
@@ -828,8 +974,14 @@ pub fn apply_atmosphere_cpu(
                 (pixel[1] - em[1]).max(0.0) * c_shad + em[1],
                 (pixel[2] - em[2]).max(0.0) * c_shad + em[2],
             ];
-            let h_rel = (wy + atmo.altitude_m - atmo.height_fog_base_y).max(0.0);
-            let h_den = atmo.height_fog_density * (-h_rel * atmo.height_fog_falloff).exp();
+            let start_y = if cam.ortho {
+                wy + cam.back.1 as f32 * d
+            } else {
+                cam.eye.1 as f32
+            };
+            let fog_y = atmo.altitude_m - atmo.height_fog_base_y;
+            let h_den = atmo.height_fog_density
+                * mean_height_fog(start_y + fog_y, wy + fog_y, atmo.height_fog_falloff);
             let end_altitude = (wy + atmo.altitude_m).max(0.0);
             let dh = end_altitude - altitude;
             // The quadratic integral has less than 1e-7 relative error within 12 m.
@@ -839,16 +991,23 @@ pub fn apply_atmosphere_cpu(
                 0.35 * mean_density(altitude, end_altitude, 8000.0)
                     + 0.65 * mean_density(altitude, end_altitude, 1200.0)
             };
-            let optical = ((atmo.haze_density * density + h_den) * d).clamp(0.0, 8.0);
-            let fog_t = 1.0 - (-optical).exp();
+            // Rayleigh extinction follows wavelength^-4 relative to green, so haze_density stays the green value.
+            let rayleigh = 0.35 * mean_density(altitude, end_altitude, 8000.0);
+            let af_t = aerial_fog.map_or(1.0, |af| {
+                1.0 - aerial_share(af, f64::from(d), (h - 1 - y) as f64 / h as f64)
+            });
+            let fog_t = [-0.57f32, 0.0, 1.44].map(|tint| {
+                let optical =
+                    ((atmo.haze_density * (density + rayleigh * tint) + h_den) * d).clamp(0.0, 8.0);
+                1.0 - ((-optical).exp() / af_t.max(1e-4)).min(1.0)
+            });
             let haze_col = directional_haze_color([rx, ry, rz], sd, sc);
             let cos_t = (rx * sd[0] + ry * sd[1] + rz * sd[2]).clamp(-1.0, 1.0);
-            let scatter = atmo.volumetric_scatter
-                * density
-                * (1.0 - (-d * 0.002).exp())
-                * (0.25 + 0.75 * hg_phase(cos_t, 0.65));
+            let scatter =
+                atmo.volumetric_scatter * fog_t[1] * (0.25 + 0.75 * hg_phase(cos_t, 0.65));
             for k in 0..3 {
-                col[k] = col[k] * (1.0 - fog_t) + haze_col[k] * fog_t + sc[k] * scatter * 0.25;
+                col[k] =
+                    col[k] * (1.0 - fog_t[k]) + haze_col[k] * fog_t[k] + sc[k] * scatter * 0.25;
             }
             *pixel = clamp_lum(col, 14.0);
         }
@@ -858,6 +1017,48 @@ pub fn apply_atmosphere_cpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_front_is_periodic_seeded_and_optional() {
+        let c = CloudConfig::default();
+        assert_eq!(weather_threshold(&c, 0., 0.), 0.68 - c.coverage * 0.42);
+        let rows = weather_front(7.).unwrap();
+        assert_eq!(rows, weather_front(7.).unwrap());
+        assert_ne!(rows, weather_front(8.).unwrap());
+        assert_ne!(weather_front(2.).unwrap(), weather_front(-2.).unwrap());
+        assert_ne!(weather_front(-1.).unwrap(), weather_front(4.).unwrap());
+        let c = CloudConfig {
+            rule_rows: Some(rows),
+            ..c
+        };
+        for i in -8..8 {
+            let x = i as f32 * 0.21;
+            let a = weather_threshold(&c, x, -0.07);
+            let b = weather_threshold(&c, x + 16. / 2.4, -0.07 + 16. / 2.4);
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn rule_shadow_tracks_the_advected_sky_column() {
+        let c = CloudConfig {
+            rule_rows: Some(weather_front(7.).unwrap()),
+            seed: 7.,
+            speed: 1.5,
+            shadow_strength: 0.5,
+            ..Default::default()
+        };
+        let sun = [0.48, 0.8, -0.36];
+        for i in -16..16 {
+            let x = i as f32 * 429.;
+            let z = i as f32 * 193.;
+            let shadow = cloud_shadow_factor_2d(x, z, sun, &c, 3.);
+            let px = x + sun[0] * (1400. / sun[1]) + 3. * c.speed * 18. + c.seed * 131.;
+            let pz = z + sun[2] * (1400. / sun[1]) + c.seed * 97.;
+            let cov = weather_cov(&c, px * 0.00018, pz * 0.00018);
+            assert!(((1. - shadow) / c.shadow_strength - cov).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn golden_hour_transmittance_and_cloud_shadows() {
@@ -889,6 +1090,28 @@ mod tests {
     }
 
     #[test]
+    fn omitted_key_and_fill_follow_sun_and_haze_but_explicit_intensity_stays() {
+        let atmo = |s: &str| {
+            AtmosphereConfig::parse(&parse(s.as_bytes()).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let base = atmo("{}");
+        assert_eq!(base.sun_intensity, 2.4);
+        assert!((base.fill_scale() - 1.0).abs() < 1e-6);
+
+        let hazy = atmo(r#"{"haze_density":0.001}"#);
+        assert!(hazy.sun_intensity < base.sun_intensity && hazy.fill_scale() > 1.0);
+        let low = atmo(r#"{"sun_elevation_deg":3}"#);
+        let high = atmo(r#"{"sun_elevation_deg":50}"#);
+        assert!(low.fill_scale() < 1.0 && high.fill_scale() > 1.0);
+        assert_eq!(default_sun_intensity(-5.0, DEFAULT_HAZE_DENSITY, 0.0), 0.0);
+
+        let explicit = atmo(r#"{"sun_intensity":3,"haze_density":0.003}"#);
+        assert_eq!(explicit.sun_intensity, 3.0);
+    }
+
+    #[test]
     fn probe_matches_rendered_sky_without_the_sun_disc() {
         use crate::V;
         let mut atmo = AtmosphereConfig {
@@ -898,6 +1121,7 @@ mod tests {
             sun_dir: sun_direction(5.0, 30.0),
             sun_color: sun_transmittance(5.0),
             sun_intensity: 2.4,
+            auto_sun_intensity: false,
             haze_density: 0.00036,
             height_fog_density: 0.0005,
             height_fog_falloff: 0.03,

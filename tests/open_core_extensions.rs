@@ -128,7 +128,6 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
         ("terra-fsi", "terra_fsi"),
         ("fsi_2way", "terra_fsi"),
         ("fsi-2way", "terra_fsi"),
-        ("world", "world"),
     ] {
         let job = format!(r#"{{"op":"{op}"}}"#);
         let (ok, stdout, stderr) =
@@ -165,25 +164,19 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
     assert!(!ok);
     assert_offer(&format!("{stdout}{stderr}"), "cosmos");
 
-    // shot.world used to fail as "unknown field 'world'; did you mean 'wind'?"
-    let world_shot = format!(
-        r#"{{"op":"shot","model":"{}","world":{{"preset":"meadow"}},"output":"{}"}}"#,
-        glb.to_string_lossy().replace('\\', "/"),
-        tmp.join("world.png").to_string_lossy().replace('\\', "/"),
-    );
-    let (ok, stdout, stderr) = run_cli_raw(
-        &["submit", "--standalone", "--json", "-"],
-        Some(&world_shot),
-    );
-    assert!(!ok);
-    assert_offer(&format!("{stdout}{stderr}"), "world");
-    assert!(!tmp.join("world.png").exists());
-
-    for (op, module) in [
-        ("cosmos", "cosmos"),
-        ("terra-fsi", "terra_fsi"),
-        ("world", "world"),
+    for job in [
+        r#"{"op":"world"}"#,
+        r#"{"op":"shot","world":{"preset":"meadow"}}"#,
+        r#"{"op":"score","world":{}}"#,
+        r#"{"op":"batch","actions":[{"steps":[{"op":"world"}]}]}"#,
     ] {
+        let (ok, out, err) = run_cli_raw(&["submit", "--standalone", "--json", "-"], Some(job));
+        let message = format!("{out}{err}");
+        assert!(!ok && message.contains("WORLD_RETIRED"), "{message}");
+        assert!(message.contains("shot.terrain") && !message.contains(PRO_PURCHASE));
+    }
+
+    for (op, module) in [("cosmos", "cosmos"), ("terra-fsi", "terra_fsi")] {
         let (ok_desc, out_d, err_d) =
             run_cli_raw(&["tool", "describe", "--op", op, "--json"], None);
         assert!(!ok_desc);
@@ -225,7 +218,8 @@ fn community_binary_rejects_pro_ops_and_fields_cleanly() {
     let line = index["addins"].s().unwrap();
     assert!(line.starts_with("license required:"), "{line}");
     assert!(line.contains("formframe tool describe --op <id>"), "{line}");
-    for id in ["cosmos", "terra_fsi", "world"] {
+    assert!(!line.contains("world="), "{line}");
+    for id in ["cosmos", "terra_fsi"] {
         assert!(line.contains(&format!("{id}=")), "{line}");
         let (ok, out, err) = run_cli_raw(&["tool", "describe", "--op", id, "--json"], None);
         assert!(!ok);

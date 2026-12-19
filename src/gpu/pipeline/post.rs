@@ -355,7 +355,19 @@ fn post_atmosphere(
             "u_atmo_p1",
             [atmo.volumetric_scatter, ccov, csh, cseed],
         );
+        let rows = atmo.clouds.as_ref().and_then(|c| c.rule_rows.as_ref());
+        gl.u1i(atmo_prog, "u_weather_rules", rows.is_some() as i32);
+        if let Some(data) = rows {
+            gl.u1iv(atmo_prog, "u_weather_rows[0]", data);
+        }
         gl.u1f(atmo_prog, "u_cloud_time", ctime);
+        gl.u4f(
+            atmo_prog,
+            "u_atmo_af",
+            film.aerial_fog.map_or([0.0; 4], |af| {
+                [af.near_start, af.far_end, af.density, af.height_falloff]
+            }),
+        );
         gl.draw_arrays(GL_TRIANGLES, 0, 3);
         hdr.cur = dst_t;
     }

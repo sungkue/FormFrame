@@ -53,6 +53,16 @@ pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameIn
     }
 }
 
+/// Exact light-space extents for unchanged geometry. Camera clipping and
+/// instance selection below remain per-view, including reflected views.
+#[derive(Default)]
+pub(super) struct CasterBounds {
+    keys: Vec<[u64; 2]>,
+    direction: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
 struct ShadowCasters<'a> {
     meshes: Vec<(usize, &'a GpuMeshFrame)>,
     terrain: &'a [usize],
@@ -177,16 +187,29 @@ pub(super) fn dir_shadow_pass(
         }
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
-        for (_, mf) in &casters.meshes {
-            for pn in mf.pos_norms.iter() {
-                let p = V(pn[0] as f64, pn[1] as f64, pn[2] as f64);
-                for (i, a) in [right, up, key].iter().enumerate() {
-                    let x = p.dot(*a);
-                    lo[i] = lo[i].min(x);
-                    hi[i] = hi[i].max(x);
+        let mut cache = shot.shadow_bounds.borrow_mut();
+        let keys = || casters.meshes.iter().map(|(i, _)| slots.keys[*i]);
+        if cache.direction == key.a() && keys().eq(cache.keys.iter().copied()) {
+            lo = cache.lo;
+            hi = cache.hi;
+        } else {
+            for (_, mf) in &casters.meshes {
+                for pn in mf.pos_norms.iter() {
+                    let p = V(pn[0] as f64, pn[1] as f64, pn[2] as f64);
+                    for (i, a) in [right, up, key].iter().enumerate() {
+                        let x = p.dot(*a);
+                        lo[i] = lo[i].min(x);
+                        hi[i] = hi[i].max(x);
+                    }
                 }
             }
+            cache.keys.clear();
+            cache.keys.extend(keys());
+            cache.direction = key.a();
+            cache.lo = lo;
+            cache.hi = hi;
         }
+        drop(cache);
         for &sid in casters.terrain {
             if let Some(positions) = &shot.setup.meshes[sid].static_pos_norms {
                 for pn in positions {

@@ -1,3 +1,4 @@
+#![allow(clippy::unnecessary_cast)]
 mod common;
 use common::{TempDir, json::parse_json, json_quote, run_cli};
 use std::{fs, time::Instant};
