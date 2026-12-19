@@ -282,15 +282,16 @@ impl<'j> Lighting<'j> {
     }
 
     pub(super) fn local_at(&self, scene: &Scene, world: &World, f: usize) -> R<Vec<LocalLight>> {
-        let (actors, fps, clock) = (&scene.actors, scene.fps, &world.clock);
+        let (actors, fps) = (&scene.actors, scene.fps);
+        let tick = world.dual_clock(fps).tick(f);
         let mut poses = std::collections::BTreeMap::new();
         // the same frame as the directional light of these light_keys (`Views::shoot`)
-        let key_f = clock.world_frame(f, fps).round() as usize;
+        let key_f = tick.fx_key_frame.round() as usize;
         let mut lights = self.local.resolve(key_f, |index, bone| {
             let actor = actors.get(index).ok_or("light attach_actor out of range")?;
             let (world, place) = poses
                 .entry(index)
-                .or_insert_with(|| actor.timeline.at(&actor.model, clock.at(f as f64 / fps)));
+                .or_insert_with(|| actor.timeline.at(&actor.model, tick.sim_t));
             if let Some(bone) = bone {
                 let id = actor.model.id(bone)?;
                 Ok(place.mul(world[id]))

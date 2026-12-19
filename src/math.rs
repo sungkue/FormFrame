@@ -190,9 +190,21 @@ impl Tr {
     }
 }
 impl M {
-    pub fn winding(self) -> f64 {
+    #[inline]
+    pub fn det(self) -> f64 {
         let [x, y, z] = self.0;
-        if x.dot(y.cross(z)) < 0. { -1. } else { 1. }
+        x.dot(y.cross(z))
+    }
+    #[inline]
+    pub fn orient_tri(winding: f64, tri: [usize; 3]) -> [usize; 3] {
+        if winding < 0. {
+            [tri[0], tri[2], tri[1]]
+        } else {
+            tri
+        }
+    }
+    pub fn winding(self) -> f64 {
+        if self.det() < 0. { -1. } else { 1. }
     }
     pub fn normal(self, v: V) -> V {
         let [x, y, z] = self.0;
@@ -211,7 +223,7 @@ impl M {
     }
     pub fn inv_dir(self, v: V) -> V {
         let [x, y, z] = self.0;
-        let det = x.dot(y.cross(z));
+        let det = self.det();
         V(v.dot(y.cross(z)), v.dot(z.cross(x)), v.dot(x.cross(y))) * (1. / det)
     }
     pub fn from(a: [f64; 16]) -> M {
@@ -220,7 +232,7 @@ impl M {
     }
     pub fn decomp(self) -> Tr {
         let [x, y, z] = self.0;
-        let sx = x.len() * if x.dot(y.cross(z)) < 0. { -1. } else { 1. };
+        let sx = x.len() * if self.det() < 0. { -1. } else { 1. };
         let (u, v, w) = (x * (1. / sx), y.unit(), z.unit());
         let trace = u.0 + v.1 + w.2;
         let q = if trace > 0. {
@@ -270,6 +282,46 @@ mod tests {
         let (s40, c40) = 40f64.to_radians().sin_cos();
         let want = V(c40 * c30, s40 * c30, -s30);
         assert!(close(rot([20., 30., 40.], V(1., 0., 0.)), want));
+    }
+    #[test]
+    fn negative_det_winding_orient_and_normal_consistency() {
+        let mirror_x = M(
+            [V(-1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)],
+            V(2., 0., 0.),
+        );
+        assert_eq!(mirror_x.det(), -1.);
+        assert_eq!(mirror_x.winding(), -1.);
+        assert_eq!(M::orient_tri(mirror_x.winding(), [0, 1, 2]), [0, 2, 1]);
+        assert!(close(mirror_x.normal(V(1., 0., 0.)), V(-1., 0., 0.)));
+        assert!(close(mirror_x.normal(V(0., 1., 0.)), V(0., 1., 0.)));
+        assert!(close(mirror_x.normal(V(0., 0., 1.)), V(0., 0., 1.)));
+
+        let mirror_xyz = M(
+            [V(-2., 0., 0.), V(0., -3., 0.), V(0., 0., -4.)],
+            V::default(),
+        );
+        assert_eq!(mirror_xyz.det(), -24.);
+        assert_eq!(mirror_xyz.winding(), -1.);
+        let tri_src = [V(0., 0., 0.), V(1., 0., 0.), V(0., 1., 0.)];
+        let geo_src = (tri_src[1] - tri_src[0]).cross(tri_src[2] - tri_src[0]);
+        let idx = M::orient_tri(mirror_xyz.winding(), [0, 1, 2]);
+        let tri_dst = idx.map(|i| mirror_xyz.pt(tri_src[i]));
+        let geo_dst = (tri_dst[1] - tri_dst[0])
+            .cross(tri_dst[2] - tri_dst[0])
+            .unit();
+        assert!(close(geo_dst, mirror_xyz.normal(geo_src)));
+
+        let mirror_xy = M(
+            [V(-1., 0., 0.), V(0., -1., 0.), V(0., 0., 1.)],
+            V::default(),
+        );
+        assert_eq!(mirror_xy.det(), 1.);
+        assert_eq!(mirror_xy.winding(), 1.);
+        assert_eq!(M::orient_tri(mirror_xy.winding(), [0, 1, 2]), [0, 1, 2]);
+        assert!(close(
+            mirror_xy.normal(V(1., 1., 0.)),
+            V(-1., -1., 0.).unit()
+        ));
     }
 }
 

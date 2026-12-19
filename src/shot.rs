@@ -11,11 +11,14 @@ use crate::{
 };
 mod camera;
 pub(crate) mod camera_moves;
+mod clock;
 mod coupled;
 pub(crate) mod direct;
 pub(crate) mod facts;
+mod frame_ir;
 mod frame_probe;
 mod frames;
+mod mat_eval;
 mod meter;
 mod output_plan;
 mod physics_link;
@@ -31,6 +34,8 @@ mod world;
 use camera::camera;
 pub use camera::tracks_only;
 pub(crate) use camera::{SubjectFrame, evaluate_camera, shot_size_fields, track_vec};
+pub(crate) use frame_ir::{StaticActorIR, StaticSceneIR};
+use mat_eval::prepare_look;
 use output_plan::OutputPlan;
 use renderer::Renderer;
 pub(crate) use report::{estimate as estimate_cost, recommendations, summarize_shot};
@@ -181,21 +186,6 @@ impl Actor {
                 .cloth(state, mid, world, place, &mut skin.positions);
         }
         Ok(skin)
-    }
-
-    // Only the actor's own meshes use the rig's visibility and cloth state.
-    fn drawn_mesh(
-        &self,
-        mid: usize,
-        key_frame: f64,
-        world: &crate::model::World,
-        place: M,
-        state: Option<&crate::physics::State>,
-        normal: impl Fn(V) -> V,
-    ) -> R<Option<(crate::material::FrameMatMod, Skin)>> {
-        self.visible_mod(mid, key_frame)
-            .map(|mat_mod| Ok((mat_mod, self.posed_mesh(mid, world, place, state, normal)?)))
-            .transpose()
     }
 }
 fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
@@ -3027,20 +3017,118 @@ fn draw(
     radius: f64,
     ground: f64,
 ) {
-    let mut local_shadows =
-        if film.pbr && !frame.hdr.is_empty() && frame.local.iter().any(|l| l.cast_shadows()) {
-            frame
-                .local
-                .iter()
-                .map(|l| {
-                    l.cast_shadows().then(|| {
-                        LocalShadow::new(l.pos(), l.dir(), l.range(), l.cone(), l.shadow_size())
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let is_local_caster = |g: &Geometry| {
+        g.cast_shadows
+            && !g
+                .paint
+                .is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid) || p.optics(g.mid).is_some())
+            && g.mat_mod.opacity >= 1.0
+    };
+    let is_static_local_caster = |g: &Geometry| {
+        g.is_env
+            && is_local_caster(g)
+            && !g
+                .paint
+                .is_some_and(|p| p.alpha_test_eval(g.mid, &g.mat_mod))
+    };
+    let mut local_cached = Vec::new();
+    let mut has_dynamic_local = false;
+    let mut local_shadows = if film.pbr
+        && !frame.hdr.is_empty()
+        && frame.local.iter().any(|l| l.cast_shadows())
+    {
+        let has_static_local = geometry.iter().any(is_static_local_caster);
+        has_dynamic_local = geometry
+            .iter()
+            .any(|g| is_local_caster(g) && !is_static_local_caster(g));
+        let static_scene_hash = has_static_local.then(|| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            let mut feed = |bytes: &[u8]| {
+                for &b in bytes {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            for g in geometry.iter().filter(|g| is_static_local_caster(g)) {
+                feed(&(g.positions.len() as u64).to_le_bytes());
+                for p in g.positions.iter() {
+                    feed(&p.0.to_bits().to_le_bytes());
+                    feed(&p.1.to_bits().to_le_bytes());
+                    feed(&p.2.to_bits().to_le_bytes());
+                }
+                let tris = g.tris();
+                feed(&(tris.len() as u64).to_le_bytes());
+                for t in tris {
+                    for &idx in t {
+                        feed(&(idx as u64).to_le_bytes());
+                    }
+                }
+                feed(&[0u8]); // alpha_test = false
+            }
+            h
+        });
+        local_cached.reserve(frame.local.len());
+        frame
+            .local
+            .iter()
+            .map(|l| {
+                if !l.cast_shadows() {
+                    local_cached.push(false);
+                    return None;
+                }
+                let mut map =
+                    LocalShadow::new(l.pos(), l.dir(), l.range(), l.cone(), l.shadow_size());
+                let mut used_cache = false;
+                if let Some(scene_hash) = static_scene_hash {
+                    let tan_half_fov = if let Some([_, outer_cos]) = l.cone()
+                        && outer_cos >= 0.35
+                    {
+                        ((1. - outer_cos * outer_cos).max(0.).sqrt() / outer_cos).max(0.05) * 1.04
+                    } else {
+                        // Negative sign distinguishes 6-face point cubemaps from 1-face spots.
+                        -1.03
+                    };
+                    let key = crate::shadow::StaticShadowKey {
+                        scene_hash,
+                        light_transform_hash: crate::shadow::StaticShadowKey::light_transform_hash(
+                            l.shadow_size(),
+                            l.pos(),
+                            l.dir(),
+                            tan_half_fov,
+                            l.range(),
+                        ),
+                    };
+                    if let Ok((faces, _)) =
+                        crate::shadow::cached_static_perspective_faces(key, || {
+                            let mut base = LocalShadow::new(
+                                l.pos(),
+                                l.dir(),
+                                l.range(),
+                                l.cone(),
+                                l.shadow_size(),
+                            );
+                            for face in base.faces_mut() {
+                                for g in geometry.iter().filter(|g| is_static_local_caster(g)) {
+                                    face.caster(&g.positions, g.tris(), None, g.mid);
+                                }
+                            }
+                            Ok(base.faces_mut().to_vec())
+                        })
+                        && faces.len() == map.faces_mut().len()
+                    {
+                        for (dst, cached) in map.faces_mut().iter_mut().zip(faces.iter()) {
+                            *dst = cached.clone();
+                        }
+                        used_cache = true;
+                    }
+                }
+                local_cached.push(used_cache);
+                Some(map)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut shadows = (film.shadow > 0).then(|| {
         Shadow::new(
             film.shadow,
@@ -3067,7 +3155,7 @@ fn draw(
         enum ShadowTask<'a> {
             Rain(&'a mut Shadow),
             Dir(&'a mut Shadow),
-            Local(&'a mut crate::shadow::PerspectiveShadow),
+            Local(&'a mut crate::shadow::PerspectiveShadow, bool),
         }
         let mut tasks = Vec::new();
         if let Some(dir_map) = shadows.as_mut() {
@@ -3076,9 +3164,13 @@ fn draw(
         if let Some(map) = rain_cover.as_mut() {
             tasks.push(ShadowTask::Rain(map));
         }
-        for map in local_shadows.iter_mut().flatten() {
-            for face in map.faces_mut() {
-                tasks.push(ShadowTask::Local(face));
+        for (slot, &skip_static) in local_shadows.iter_mut().zip(local_cached.iter()) {
+            if let Some(map) = slot.as_mut()
+                && (!skip_static || has_dynamic_local)
+            {
+                for face in map.faces_mut() {
+                    tasks.push(ShadowTask::Local(face, skip_static));
+                }
             }
         }
         let casters = || geometry.iter().filter(|g| g.cast_shadows);
@@ -3106,12 +3198,9 @@ fn draw(
                     map.caster(&g.positions, g.tris(), paint, g.mid);
                 }
             }
-            ShadowTask::Local(face) => {
+            ShadowTask::Local(face, skip_static) => {
                 for g in casters() {
-                    if g.paint.is_some_and(|p| {
-                        p.is_blend(g.mid) || p.emits(g.mid) || p.optics(g.mid).is_some()
-                    }) || g.mat_mod.opacity < 1.0
-                    {
+                    if !is_local_caster(g) || (skip_static && is_static_local_caster(g)) {
                         continue;
                     }
                     let paint = g.paint.map(|p| (p, &g.mat_mod));
@@ -3803,34 +3892,6 @@ fn initial_anchors(
     Ok((anchored, flights, flight_ms))
 }
 
-fn prepare_look(j: &mut Cow<'_, J>, stage: Option<crate::film::auto::StageKind>) -> R<()> {
-    let photo = crate::film::auto::photographic(j);
-    crate::film::fill_look_preset(j)?;
-    if let Some(stage) = stage {
-        crate::film::fill(j.to_mut(), &stage.fields());
-    }
-    if photo {
-        let job = j.to_mut();
-        if job["terrain"] != J::Null
-            && ["hdri", "background", "atmosphere", "light_keys", "lighting"]
-                .iter()
-                .all(|k| job[*k] == J::Null)
-        {
-            job["atmosphere"] = obj([]);
-        }
-        let daylight = &crate::film::look_presets()["daylight_exterior"]["defaults"];
-        crate::film::fill(&mut job["ssgi"], &daylight["ssgi"]);
-        if matches!(job["atmosphere"], J::Obj(_) | J::Bool(true))
-            && job["fog"] == J::Null
-            && job["atmosphere"]["haze_density"] == J::Null
-        {
-            crate::film::fill(&mut job["aerial_fog"], &J::Bool(true));
-        }
-    }
-    direct::switches(j);
-    Ok(())
-}
-
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut j = direct::camera(j)?;
     let declared = crate::film::Declared::of(&j);
@@ -3845,8 +3906,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let preset = j["look_preset"].clone();
     let auto_haze = crate::film::auto::photographic(&j) && j["aerial_fog"] == J::Null;
     let fog_distances = crate::film::AerialFogConfig::has_distances(&j["aerial_fog"]);
-    prepare_look(&mut j, auto.stage)?;
-    direct::physical_materials(&mut j)?;
+    mat_eval::resolve_job_look_and_materials(&mut j, auto.stage)?;
     let j = j.as_ref();
     let expanded = crate::vfx_presets::expand(j, &|p: &Path| load(p))?;
     let (j, vfx_effects) = match &expanded {
@@ -4681,32 +4741,34 @@ fn compute_actor_motion_spans(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_gpu_frame(
-    f: usize,
-    i: usize,
+    frame_ir: frame_ir::FrameIR<'_>,
     start: usize,
     fps: f64,
     w: usize,
     h: usize,
     film: &Film,
     style: Style,
-    view: View,
-    prev_view: Option<View>,
-    actor_motions: Vec<crate::film::ActorMotionSpan>,
-    local: Vec<crate::render_types::LocalLight>,
     actors: &[Actor],
-    labels: &[String],
     effects: &crate::vfx::Effects,
     fluid_system: &crate::fluid2d::FluidSystem,
     clock: &crate::vfx::Clock,
     static_map: &ShotStaticMap,
     need_pose2d: bool,
-    world_fx: &crate::shot_world::WorldFx,
     dynamic_meshes: &[Vec<bool>],
     ext_passes: &[Arc<dyn crate::ext::PreparedRenderShot>],
     measure: bool,
-    screen: Vec<(usize, f32, crate::screen_shader::ScreenTo)>,
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>, [Vec<usize>; 2])> {
-    let time = f as f64 / fps;
+    let tick = frame_ir.tick;
+    let f = tick.frame;
+    let i = frame_ir.frame_index;
+    let view = frame_ir.view;
+    let prev_view = frame_ir.prev_view;
+    let ext_actors = frame_ir.ext_actors();
+    let actor_motions = frame_ir.actor_motions;
+    let local = frame_ir.local_lights;
+    let screen = frame_ir.screen_passes;
+    let particle_instances = frame_ir.particle_instances;
+    let frame_actors = frame_ir.actors;
     // GPU positions are world - origin, subtracted in f64 before every f32 cast below
     let origin = crate::gpu::render_origin(view.eye);
     let rig = view
@@ -4722,8 +4784,7 @@ fn prepare_gpu_frame(
     let env_levels = if film.pbr && film.hdri.is_none() {
         Some(
             // the drawn sky's clock (`vfx_t`), so mirrored clouds follow time_scale_keys too
-            film.reflections(rig, clock.world_at(time) as f32)
-                .into_levels(),
+            film.reflections(rig, tick.fx_t as f32).into_levels(),
         )
     } else {
         None
@@ -4753,9 +4814,6 @@ fn prepare_gpu_frame(
         h,
         rgb: vec![0; w * h * 3],
     });
-    // The mesh and its material keys both follow the actor clock, including hitstops.
-    let sim_t = clock.at(time);
-    let key_frame = crate::keys::frame(sim_t, fps);
     let push_gpu_mesh =
         |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
          static_id: usize,
@@ -4817,29 +4875,22 @@ fn prepare_gpu_frame(
             });
         };
     let mut node_offset = 0usize;
-    let mut ext_actors: Vec<(&str, M)> = Vec::with_capacity(actors.len());
-    for ((actor_idx, a), label) in actors.iter().enumerate().zip(labels) {
-        let (mut world, place) = a.timeline.at(&a.model, sim_t);
-        ext_actors.push((label.as_str(), place));
-        // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
-        let drawn = match &a.sequence {
-            Some(seq) => seq
-                .resolve_index(key_frame, fps)
-                .and_then(|sf| seq.frames[sf].1.as_ref()),
-            None => a.paint.as_ref(),
-        };
-        let frame_paint = world_fx.paint(actor_idx, f, key_frame, drawn);
-        let state = a.apply_snapshot(i, &mut world, place);
+    for slice in frame_actors {
+        let actor_idx = slice.actor_idx;
+        let a = &actors[actor_idx];
+        let world = slice.world;
+        let place = slice.place;
+        let state = slice.state;
+        let material = slice.material;
         if let Some(ref seq) = a.sequence {
-            if let Some(sf) = seq.resolve_index(key_frame, fps) {
-                let (ref sm, ref sp) = seq.frames[sf];
+            if let Some(sf) = material.active_seq_frame {
+                let (ref sm, _) = seq.frames[sf];
                 let sworld = sm.world(&sm.rest);
-                let seq_paint = frame_paint.as_ref().or(sp.as_ref());
+                let seq_paint = material.effective_paint();
                 for (mid, mesh) in sm.meshes.iter().enumerate() {
-                    let mat_mod = a.mat_keys.evaluate(mid, key_frame);
-                    if !mat_mod.visible {
+                    let Some(mat_mod) = material.eval_mesh_mod(a, mid, true) else {
                         continue;
-                    }
+                    };
                     let skin = Skin::get(sm, mid, &sworld)?;
                     push_gpu_mesh(
                         &mut meshes,
@@ -4867,8 +4918,9 @@ fn prepare_gpu_frame(
                 }
             }
         } else {
+            let effective_paint = material.effective_paint();
             for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                let Some(mat_mod) = a.visible_mod(mid, key_frame) else {
+                let Some(mat_mod) = material.eval_mesh_mod(a, mid, false) else {
                     continue;
                 };
                 // Cloth moves vertices after placement, outside the pose key: its meshes repack.
@@ -4888,7 +4940,6 @@ fn prepare_gpu_frame(
                     );
                     (rows, Arc::new(skin), None)
                 };
-                let effective_paint = frame_paint.as_ref().or(a.paint.as_ref());
                 let mesh_shell_state = if a.shell_meta.is_some() && !mesh.shell_mask.is_empty() {
                     a.shell_states
                         .get(i)
@@ -4957,7 +5008,7 @@ fn prepare_gpu_frame(
         node_offset += a.model.names.len();
     }
     let p_node_offset = node_offset.max(1);
-    for inst in effects.mesh_instances(i) {
+    for inst in particle_instances {
         let (ref pm, ref pp) = effects.particle_models()[inst.model_idx];
         let pworld = pm.world(&pm.rest);
         let mat_mod = crate::material::FrameMatMod {
@@ -5057,7 +5108,7 @@ fn prepare_gpu_frame(
         }
     }
 
-    let vfx_t = clock.world_at(time);
+    let vfx_t = tick.fx_t;
     let mut fluids = Vec::new();
     for layer in &fluid_system.layers {
         if let Some(Some(snap)) = layer.frames.get(i) {
@@ -5260,7 +5311,7 @@ fn prepare_gpu_frame(
                 .map(|p| {
                     p.prepare_frame(&crate::ext::FrameSample {
                         frame: f,
-                        time_s: sim_t,
+                        time_s: tick.sim_t,
                         eye: view.eye,
                         actors: &ext_actors,
                     })

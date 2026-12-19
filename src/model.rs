@@ -98,9 +98,6 @@ pub(crate) fn at(j: &J, i: usize) -> R<&J> {
         .get(i)
         .ok_or_else(|| format!("invalid glTF index {i}").into())
 }
-fn index_ref(s: &str) -> Option<usize> {
-    s.strip_prefix('#')?.parse().ok()
-}
 pub fn axis_name_from_vec(v: V, exclude: Option<usize>) -> (&'static str, usize) {
     let a = v.a();
     let mut best_i = if exclude == Some(0) { 1 } else { 0 };
@@ -486,8 +483,19 @@ impl Model {
         }
         Ok((m, raw_bin))
     }
+    pub fn parse_bone_index(s: &str) -> Option<usize> {
+        s.strip_prefix('#')?.parse().ok()
+    }
+    pub fn bone_ref(&self, idx: usize) -> String {
+        let name = &self.names[idx];
+        if self.names.iter().filter(|s| *s == name).count() == 1 {
+            name.clone()
+        } else {
+            format!("#{idx}")
+        }
+    }
     pub fn id(&self, name: &str) -> R<usize> {
-        if let Some(i) = index_ref(name) {
+        if let Some(i) = Self::parse_bone_index(name) {
             return if i < self.names.len() {
                 Ok(i)
             } else {
@@ -498,24 +506,28 @@ impl Model {
                 ))
             };
         }
-        let mut it = self
+        let matches: Vec<usize> = self
             .names
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.as_str() == name);
-        let i = it
-            .next()
-            .ok_or_else(|| {
-                format!(
-                    "missing bone {name}{}",
-                    crate::discovery::name_help(name, self.names.iter().map(String::as_str))
-                )
-            })?
-            .0;
-        if it.next().is_some() {
-            return fail(&format!("ambiguous bone {name}"));
+            .filter_map(|(i, s)| (s.as_str() == name).then_some(i))
+            .collect();
+        match matches.as_slice() {
+            [] => fail(&format!(
+                "missing bone {name}{}",
+                crate::discovery::name_help(name, self.names.iter().map(String::as_str))
+            )),
+            [i] => Ok(*i),
+            [a, b] => fail(&format!("ambiguous bone {name} (use #{a} or #{b})")),
+            many => {
+                let refs = many
+                    .iter()
+                    .map(|i| format!("#{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                fail(&format!("ambiguous bone {name} (use {refs})"))
+            }
         }
-        Ok(i)
     }
     pub(crate) fn acc(&self, i: usize, dim: usize) -> R<Access<'_>> {
         let a = at(&self.doc["accessors"], i)?;
@@ -881,7 +893,7 @@ impl Model {
             return Ok(&J::Null);
         }
         let list = self.doc["animations"].list()?;
-        let a = if let Some(i) = index_ref(name) {
+        let a = if let Some(i) = Self::parse_bone_index(name) {
             list.get(i).ok_or_else(|| {
                 format!(
                     "clip index {name} out of range: the model has {} clips",
@@ -998,16 +1010,33 @@ impl Mesh {
         if self.binds.is_empty() {
             return world[self.node].winding();
         }
-        // Skinning ignores the mesh node. A reflection shared by the joint palette mirrors the primitive.
-        if self
-            .binds
-            .iter()
-            .all(|&(joint, bind)| world[joint].winding() * bind.winding() < 0.)
+        // Skinning ignores the mesh node. A reflection shared by all active weighted joints mirrors the primitive.
+        let mut any_active = false;
+        for ws in &self.weights {
+            for &(j, w) in ws {
+                if w > 0.
+                    && let Some(&(joint, bind)) = self.binds.get(j)
+                {
+                    any_active = true;
+                    if world[joint].winding() * bind.winding() >= 0. {
+                        return 1.;
+                    }
+                }
+            }
+        }
+        if any_active
+            || self
+                .binds
+                .iter()
+                .all(|&(joint, bind)| world[joint].winding() * bind.winding() < 0.)
         {
             -1.
         } else {
             1.
         }
+    }
+    pub fn oriented_tri(&self, world: &World, tri: [usize; 3]) -> [usize; 3] {
+        M::orient_tri(self.winding(world), tri)
     }
     fn morphed(&self, w: &World, i: usize, normal: bool) -> V {
         let mut v = if normal {
@@ -1942,4 +1971,93 @@ pub(crate) fn reduce(keys: &[[f64; 4]], kind: &str, cubic: bool, tol: f64) -> Ve
         .enumerate()
         .filter_map(|(i, &k)| k.then_some(i))
         .collect()
+}
+
+#[cfg(test)]
+mod p3_tests {
+    use super::*;
+
+    fn test_model(names: &[&str]) -> Model {
+        Model {
+            deps: vec![],
+            doc: J::Null,
+            bin: vec![],
+            names: names.iter().map(|s| (*s).to_owned()).collect(),
+            parent: vec![None; names.len()],
+            order: (0..names.len()).collect(),
+            rest: vec![Tr::default(); names.len()],
+            meshes: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_bone_index_and_bone_ref_round_trip_duplicates() {
+        assert_eq!(Model::parse_bone_index("#0"), Some(0));
+        assert_eq!(Model::parse_bone_index("#14"), Some(14));
+        assert_eq!(Model::parse_bone_index("Arm"), None);
+        assert_eq!(Model::parse_bone_index("#"), None);
+        assert_eq!(Model::parse_bone_index("#-1"), None);
+        assert_eq!(Model::parse_bone_index("#abc"), None);
+
+        let m = test_model(&["Root", "Arm", "Arm"]);
+        assert_eq!(m.bone_ref(0), "Root");
+        assert_eq!(m.bone_ref(1), "#1");
+        assert_eq!(m.bone_ref(2), "#2");
+        assert_eq!(m.id(&m.bone_ref(0)).unwrap(), 0);
+        assert_eq!(m.id(&m.bone_ref(1)).unwrap(), 1);
+        assert_eq!(m.id(&m.bone_ref(2)).unwrap(), 2);
+        let err = m.id("Arm").unwrap_err().to_string();
+        assert_eq!(err, "ambiguous bone Arm (use #1 or #2)");
+
+        let m3 = test_model(&["Dup", "Dup", "Dup"]);
+        assert_eq!(
+            m3.id("Dup").unwrap_err().to_string(),
+            "ambiguous bone Dup (use #0, #1, #2)"
+        );
+    }
+
+    #[test]
+    fn mesh_winding_and_skin_normals_respect_active_reflected_joints() {
+        let id_m = Tr::default().mat();
+        let mirror_x = M([V(-1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)], V::default());
+        let mesh = Mesh {
+            targets: vec![],
+            defaults: vec![],
+            material: None,
+            double_sided: false,
+            uv: vec![],
+            node: 0,
+            verts: vec![V(0., 0., 0.), V(1., 0., 0.), V(0., 1., 0.)],
+            normals: vec![V(0., 0., 1.); 3],
+            colors: vec![],
+            shell_mask: vec![],
+            triangles: vec![[0, 1, 2]],
+            weights: vec![vec![(0, 1.)], vec![(0, 1.)], vec![(0, 1.)]],
+            // Joint 0 is weighted and mirrored; joint 1 is unused and positive-det.
+            binds: vec![(0, id_m), (1, id_m)],
+        };
+        let world = World {
+            nodes: vec![mirror_x, id_m],
+            morph: Default::default(),
+        };
+        assert_eq!(mesh.winding(&world), -1.);
+        assert_eq!(mesh.oriented_tri(&world, [0, 1, 2]), [0, 2, 1]);
+
+        let skinned = mesh.skin(&world);
+        let tri = mesh.oriented_tri(&world, [0, 1, 2]);
+        let geo_n = (skinned[tri[1]] - skinned[tri[0]])
+            .cross(skinned[tri[2]] - skinned[tri[0]])
+            .unit();
+        for n in mesh.skin_normals(&world) {
+            assert!((n - geo_n).len() < 1e-12);
+        }
+
+        // Positive-determinant world stays positive and unchanged.
+        let pos_world = World {
+            nodes: vec![id_m, id_m],
+            morph: Default::default(),
+        };
+        assert_eq!(mesh.winding(&pos_world), 1.);
+        assert_eq!(mesh.oriented_tri(&pos_world, [0, 1, 2]), [0, 1, 2]);
+    }
 }

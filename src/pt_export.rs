@@ -665,6 +665,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
         }
         Ok(model)
     };
+    let mut static_actors = Vec::new();
     for a in std::iter::once(&j)
         .filter(|j| j["model"] != J::Null)
         .chain(j["actors"].list()?)
@@ -675,9 +676,15 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
         } else {
             a["offset"].numbers()?
         };
-        let model = load(path)?;
-        let paints = Materials::load_budget(&model, &options, budget)?;
+        let model = Arc::new(load(path)?);
+        let paints = Arc::new(Materials::load_budget(&model, &options, budget)?);
         scene.model(path, &model, &paints, offset.into(), None, None)?;
+        static_actors.push(crate::shot::StaticActorIR {
+            model,
+            source: Some(path.to_owned()),
+            paint: Some(paints),
+            shell_meta: None,
+        });
     }
     // Core centers terrain and scatter on the actors' rest bounds, or on the origin without any.
     let center = if scene.lo[0].is_finite() {
@@ -689,7 +696,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     let mut ground = None;
     if let Some(mut cfg) = TerrainConfig::parse(&j["terrain"])? {
         cfg.bake_shadows = false; // the workers trace them
-        let built = build_terrain_mesh(&cfg, center, [0., 1., 0.]);
+        let built = Arc::new(build_terrain_mesh(&cfg, center, [0., 1., 0.]));
         scene.terrain(&cfg, &built)?;
         ground = Some((cfg, built));
     }
@@ -698,7 +705,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     let mut prototypes = HashMap::new();
     let groups = parse_instance_groups(
         &surroundings,
-        ground.as_ref().map(|(cfg, built)| (cfg, built)),
+        ground.as_ref().map(|(cfg, built)| (cfg, built.as_ref())),
         center,
         &mut |path| {
             if let Some(model) = prototypes.get(path) {
@@ -711,12 +718,19 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
         crate::system::compute_mem_budget(threads, None).max(budget),
         &mut 0,
     )?;
+    let static_ir = crate::shot::StaticSceneIR::from_static_parts(
+        static_actors,
+        ground.as_ref().map(|(_, built)| Arc::clone(built)),
+        Arc::from(groups),
+        scene.lo,
+        scene.hi,
+    );
     let view = foliage::View::for_shot(&j, scene.photo);
     let mut tail = Vec::new();
-    if !groups.is_empty() {
-        tail.extend(u32::try_from(groups.len())?.to_le_bytes());
+    if !static_ir.instance_groups.is_empty() {
+        tail.extend(u32::try_from(static_ir.instance_groups.len())?.to_le_bytes());
     }
-    for (group, spec) in groups.iter().zip(j["instances"].list()?) {
+    for (group, spec) in static_ir.instance_groups.iter().zip(j["instances"].list()?) {
         let path = Path::new(spec["model"].s()?);
         let paints = group
             .paint
@@ -755,7 +769,7 @@ fn write_scene(job: &Path, out: Option<&Path>) -> R<J> {
     }
     let materials = scene.mats.len() / 48;
     let counts = [
-        if groups.is_empty() {
+        if static_ir.instance_groups.is_empty() {
             0x31544646 // "FFT1"
         } else {
             0x32544646 // "FFT2"

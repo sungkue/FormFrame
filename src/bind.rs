@@ -634,7 +634,7 @@ pub fn parse_pos(v: &J, field: &str) -> R<Pos> {
         b => Some(
             b.s()
                 .ok()
-                .and_then(|s| s.strip_prefix('#')?.parse().ok())
+                .and_then(crate::model::Model::parse_bone_index)
                 .ok_or_else(|| format!("{field}.bone: expected \"#<node>\", got {}", b.got()))?,
         ),
     };

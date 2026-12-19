@@ -674,17 +674,12 @@ fn run_action(
                 if action["thresholds"] != J::Null {
                     score["thresholds"] = action["thresholds"].clone()
                 }
-                for k in [
-                    "output_mode",
-                    "max_issues",
-                    "allow_fall",
-                    "allow_bone_stretch",
-                    "humanoid_rig",
-                ] {
+                for k in ["output_mode", "max_issues", "humanoid_rig"] {
                     if action[k] != J::Null {
                         score[k] = action[k].clone();
                     }
                 }
+                crate::quality::QaExemptions::propagate_batch_score(action, s, &mut score);
                 if s["async"] == J::Bool(true) {
                     score["async"] = J::Bool(true);
                 }

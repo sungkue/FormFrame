@@ -300,6 +300,11 @@ pub(crate) enum EncodingProfile {
 impl EncodingProfile {
     pub(crate) fn from_job(j: &J) -> Self {
         if j["encoding_profile"].s().ok() == Some("legacy") {
+            if j["dry_run"] != J::Bool(true) {
+                crate::system::input_warning(
+                    "encoding_profile 'legacy' uses non-deterministic encoder flags (-shortest / zerolatency); prefer 'quality' for reproducible video output".into(),
+                );
+            }
             Self::Legacy
         } else {
             Self::Quality

@@ -280,6 +280,20 @@ impl Clock {
         &self.stops
     }
 
+    /// True when output second `out_s` falls inside a hitstop pause interval,
+    /// using the exact same `time_before` rule as [`Clock::at`].
+    pub fn is_hitstop_at(&self, out_s: f64) -> bool {
+        for &(s, d) in &self.stops {
+            if time_before(out_s, s) {
+                break;
+            }
+            if !time_before(s + d, out_s) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// First and last frame in `start..=end` whose world time lies in `t0..=t1`.
     pub fn active_frames(
         &self,

@@ -254,7 +254,8 @@ fn scan_joints(
             let detached = crate::rig::is_detached_or_control_bone(&m.names[i])
                 || crate::rig::is_detached_or_control_bone(&m.names[p]);
             let in_anatomy = s.rig.pelvis.is_none() || s.pelvis_subtree.contains(&i);
-            let allowed = s.stretch_allowed(&m.names[i]) || s.stretch_allowed(&m.names[p]);
+            let allowed = s.exemptions.stretch_allowed(&m.names[i])
+                || s.exemptions.stretch_allowed(&m.names[p]);
             if !is_pelvis && parent_is_skin && !detached && in_anatomy && !allowed {
                 let len = (rest[i].1 - rest[p].1).len();
                 if len > 1e-6 {

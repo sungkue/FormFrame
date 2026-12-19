@@ -5,6 +5,7 @@ mod audio;
 mod autorig;
 mod autostart;
 mod autotune;
+pub(crate) mod backend_caps;
 mod bake;
 pub mod bake_cache;
 mod batch;

@@ -177,6 +177,12 @@ impl Surface {
             }
         }
     }
+    fn heap_bytes(&self) -> usize {
+        match &self.branch {
+            Branch::Leaf(ts) => ts.capacity() * size_of::<Tri>(),
+            Branch::Split(a, b) => 2 * size_of::<Self>() + a.heap_bytes() + b.heap_bytes(),
+        }
+    }
     pub fn penetration(&self, p: V) -> f64 {
         self.outward(p).len()
     }
@@ -236,6 +242,58 @@ pub fn closed(model: &Model, ids: &[usize]) -> R<()> {
     }
     Ok(())
 }
+/// Collision-resistant key for cached static triangle `Surface` BVHs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SurfaceBvhKey {
+    pub digest: u128,
+    pub tri_count: usize,
+}
+
+impl SurfaceBvhKey {
+    pub(crate) fn from_triangles(tris: &[Tri]) -> Self {
+        const FNV_OFFSET_128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const FNV_PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut h = FNV_OFFSET_128;
+        for tri in tris {
+            for v in tri {
+                for c in v.a() {
+                    for byte in c.to_bits().to_le_bytes() {
+                        h ^= u128::from(byte);
+                        h = h.wrapping_mul(FNV_PRIME_128);
+                    }
+                }
+            }
+        }
+        Self {
+            digest: h,
+            tri_count: tris.len(),
+        }
+    }
+}
+
+static SURFACE_BVH_CACHE: crate::bake_cache::BakeCache<SurfaceBvhKey, Surface> =
+    crate::bake_cache::BakeCache::new();
+
+/// Returns a cached static triangle `Surface` BVH (building on miss), recording
+/// `bvh_hit` or `bvh_miss` in the per-request cache events.
+#[allow(dead_code)]
+pub(crate) fn cached_surface_bvh(triangles: Vec<Tri>) -> R<(std::sync::Arc<Surface>, bool)> {
+    let key = SurfaceBvhKey::from_triangles(&triangles);
+    let limit = crate::system::cache_budget().shared;
+    let (surface, hit) = SURFACE_BVH_CACHE.get_or_bake(
+        key,
+        limit,
+        || Ok(Surface::build(triangles)),
+        |_, s| s.heap_bytes(),
+    )?;
+    crate::system::cache_event(if hit { "bvh_hit" } else { "bvh_miss" });
+    Ok((surface, hit))
+}
+
+pub(crate) fn cache_usage() -> crate::system::CacheUsage {
+    SURFACE_BVH_CACHE.usage()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +306,28 @@ mod tests {
         let s = Surface::build(vec![[a, c, b], [a, b, d], [a, d, c], [b, c, d]]);
         assert!((s.penetration(V(0.1, 0.2, 0.2)) - 0.1).abs() < 1e-9);
         assert_eq!(s.penetration(V(0.8, 0.8, 0.8)), 0.);
+    }
+
+    #[test]
+    fn cached_surface_bvh_reuses_identical_triangles() {
+        let a = V::default();
+        let b = V(1.25, 0., 0.);
+        let c = V(0., 1.25, 0.);
+        let d = V(0., 0., 1.25);
+        let tris = vec![[a, c, b], [a, b, d], [a, d, c], [b, c, d]];
+        let (first, hit1) = cached_surface_bvh(tris.clone()).unwrap();
+        let (second, hit2) = cached_surface_bvh(tris).unwrap();
+        assert!(!hit1);
+        assert!(hit2);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            first.signed_distance(V(0.1, 0.2, 0.2)).to_bits(),
+            second.signed_distance(V(0.1, 0.2, 0.2)).to_bits()
+        );
+        let mut altered = vec![[a, c, b], [a, b, d], [a, d, c], [b, c, d]];
+        altered[0][1] = V(0., 1.2500001, 0.);
+        let (third, hit3) = cached_surface_bvh(altered).unwrap();
+        assert!(!hit3);
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
     }
 }

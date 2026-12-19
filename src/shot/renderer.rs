@@ -3,7 +3,12 @@ use super::{
     output_plan::{Frames, OutputPlan},
 };
 use crate::{
-    R, fail,
+    R,
+    backend_caps::{
+        GpuRequirement, GpuWait, RouteDecision, ShotFeatureProfile, route_shot_backend,
+        validate_cpu_features,
+    },
+    fail,
     gpu::{GpuCaps, GpuLease, RendererMode},
     json::*,
 };
@@ -63,13 +68,15 @@ impl Renderer {
                 .list()
                 .is_ok_and(|lights| lights.iter().any(|l| l["glow"] != J::Null))
         });
-        let must_gpu = needs_gpu_custom_shader
-            || has_glow
-            || scene.film.planar_reflection.is_some()
-            || scene.film.hdri.is_some()
-            || scene.film.combustion.is_some()
-            || !scene.screen.is_empty()
-            || scene.actors.iter().any(|a| a.shell_meta.is_some());
+        let gpu_req = GpuRequirement {
+            needs_gpu_custom_shader,
+            has_glow,
+            has_planar_reflection: scene.film.planar_reflection.is_some(),
+            has_hdri: scene.film.hdri.is_some(),
+            has_combustion: scene.film.combustion.is_some(),
+            has_screen_shaders: !scene.screen.is_empty(),
+            has_dynamic_shell: scene.actors.iter().any(|a| a.shell_meta.is_some()),
+        };
         let waits_for_gpu = matches!(
             plan.frames,
             Some(Frames::Sequence { .. } | Frames::Video(_))
@@ -91,45 +98,27 @@ impl Renderer {
         } else {
             local_light_requirements(j, scene, world, lighting, vfx)?
         };
-        let mut renderer = if zero {
-            Self::Cpu { fallback: None }
-        } else if let Some(reason) = misfit {
-            if matches!(renderer_mode, RendererMode::Gpu) || must_gpu {
-                return fail(&format!(
-                    "{reason}. Use auto or cpu without GPU-only features to keep every local light"
-                ));
-            }
-            Self::Cpu {
-                fallback: matches!(renderer_mode, RendererMode::Auto).then_some(reason),
-            }
-        } else if scene.has_optics {
-            if matches!(renderer_mode, RendererMode::Gpu) || must_gpu {
-                return fail(
-                    "material_overrides.optics requires CPU rendering. Use renderer cpu or auto without GPU-only features",
-                );
-            }
-            Self::Cpu {
-                fallback: matches!(renderer_mode, RendererMode::Auto)
-                    .then(|| "material_overrides.optics requires CPU".into()),
-            }
-        } else if has_diag_pass {
-            Self::Cpu {
-                fallback: (!matches!(renderer_mode, RendererMode::Cpu)).then(|| {
-                    "diagnostic passes (zebra/curvature) routed to deterministic CPU path".into()
-                }),
-            }
-        } else {
-            match renderer_mode {
-                RendererMode::Cpu => Self::Cpu { fallback: None },
-                RendererMode::Auto => {
-                    let lease = if must_gpu {
-                        Some(crate::gpu::lease_gpu())
-                    } else if waits_for_gpu {
-                        crate::gpu::lease_gpu_within(std::time::Duration::from_secs(gpu_wait_s))
-                    } else {
-                        crate::gpu::try_lease_gpu()
-                    };
-                    match lease.map(|l| (l, crate::gpu::probe())) {
+        let profile = ShotFeatureProfile {
+            zero_passes: zero,
+            has_diag_pass,
+            has_optics: scene.has_optics,
+            local_light_misfit: misfit.as_deref(),
+            gpu_req,
+            waits_for_gpu,
+            gpu_wait_s,
+        };
+        let mut renderer = match route_shot_backend(renderer_mode, &profile)? {
+            RouteDecision::UseCpu { fallback } => Self::Cpu { fallback },
+            RouteDecision::TryGpu { wait } => {
+                let lease = match wait {
+                    GpuWait::Unlimited => Some(crate::gpu::lease_gpu()),
+                    GpuWait::Bounded(s) => {
+                        crate::gpu::lease_gpu_within(std::time::Duration::from_secs(s))
+                    }
+                    GpuWait::None => crate::gpu::try_lease_gpu(),
+                };
+                match renderer_mode {
+                    RendererMode::Auto => match lease.map(|l| (l, crate::gpu::probe())) {
                         None if waits_for_gpu => cpu(format!("GPU busy for {gpu_wait_s} s")),
                         None => cpu("GPU busy with another shot".into()),
                         Some((lease, Ok(caps))) => match gpu_misfit(scene, caps.max_tex_size) {
@@ -140,22 +129,23 @@ impl Renderer {
                             },
                         },
                         Some((_, Err(reason))) => cpu(reason),
+                    },
+                    RendererMode::Gpu => {
+                        let lease = lease.expect("gpu route waits without limit");
+                        let caps = crate::gpu::probe().map_err(
+                            |e| -> Box<dyn std::error::Error + Send + Sync> {
+                                format!("GPU renderer unavailable: {e}").into()
+                            },
+                        )?;
+                        if let Some(reason) = gpu_misfit(scene, caps.max_tex_size) {
+                            return fail(&reason);
+                        }
+                        Self::Gpu {
+                            caps,
+                            lease: Some(lease),
+                        }
                     }
-                }
-                RendererMode::Gpu => {
-                    let lease = crate::gpu::lease_gpu();
-                    let caps = crate::gpu::probe().map_err(
-                        |e| -> Box<dyn std::error::Error + Send + Sync> {
-                            format!("GPU renderer unavailable: {e}").into()
-                        },
-                    )?;
-                    if let Some(reason) = gpu_misfit(scene, caps.max_tex_size) {
-                        return fail(&reason);
-                    }
-                    Self::Gpu {
-                        caps,
-                        lease: Some(lease),
-                    }
+                    RendererMode::Cpu => unreachable!("cpu mode always routes to UseCpu"),
                 }
             }
         };
@@ -176,35 +166,7 @@ impl Renderer {
                         scene.video_limit(),
                     );
                 }
-                if !zero && scene.actors.iter().any(|a| a.shell_meta.is_some()) {
-                    let msg = "dynamic shell rendering requires GPU renderer (--renderer gpu|auto)";
-                    *fallback = Some(match fallback.take() {
-                        Some(prev) => format!("{prev}; {msg}"),
-                        None => msg.into(),
-                    });
-                }
-                if !zero && has_glow {
-                    return fail("point_lights.glow requires GPU renderer (gpu or auto)");
-                }
-                if !zero && scene.film.planar_reflection.is_some() {
-                    return fail("planar_reflection requires GPU renderer (gpu or auto)");
-                }
-                if scene.film.hdri.is_some() {
-                    return fail("hdri requires GPU renderer (gpu or auto)");
-                }
-                if needs_gpu_custom_shader {
-                    return fail(
-                        "custom_shader requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
-                    );
-                }
-                if scene.film.combustion.is_some() {
-                    return fail("vfx_combustion requires GPU renderer (gpu or auto)");
-                }
-                if !scene.screen.is_empty() {
-                    return fail(
-                        "screen_shaders requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
-                    );
-                }
+                validate_cpu_features(zero, gpu_req, fallback)?;
             }
             Self::Gpu { .. } => crate::system::mark_gpu_active(),
         }

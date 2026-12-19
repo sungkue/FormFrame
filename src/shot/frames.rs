@@ -1,6 +1,7 @@
 use super::{
-    Frame, Geometry, Movie, Scene, ShotStaticMap, Skin, View, build_gpu_shot_setup, camera,
-    compute_actor_motion_spans, draw, frame_probe, is_camera_cut, meter, node_starts,
+    Frame, Geometry, Movie, Scene, ShotStaticMap, Skin, View, build_gpu_shot_setup, camera, draw,
+    frame_ir::FrameIR,
+    frame_probe, meter, node_starts,
     output_plan::{Frames, OutputPlan},
     prepare_gpu_frame,
     renderer::Renderer,
@@ -15,7 +16,6 @@ use crate::{
     gpu::GpuLease,
     image::Image,
     json::*,
-    material::Materials,
     math::*,
     output::Sealed,
     render_types::{Lights, LocalLight, NEAR},
@@ -30,11 +30,11 @@ use std::{
     },
 };
 
-struct FrameCtx<'a> {
-    scene: &'a Scene<'a>,
-    world: &'a World,
-    vfx: &'a Vfx,
-    cameras: &'a Views,
+pub(super) struct FrameCtx<'a> {
+    pub(super) scene: &'a Scene<'a>,
+    pub(super) world: &'a World,
+    pub(super) vfx: &'a Vfx,
+    pub(super) cameras: &'a Views,
     lighting: &'a Lighting<'a>,
     out: &'a Path,
     ext_passes: Vec<Arc<dyn crate::ext::PreparedRenderShot>>,
@@ -91,7 +91,7 @@ impl FrameCtx<'_> {
         Ok(())
     }
 
-    fn local_lights(&self, i: usize) -> R<Vec<LocalLight>> {
+    pub(super) fn local_lights(&self, i: usize) -> R<Vec<LocalLight>> {
         // Scene keys use absolute frames, simulated emitters use the shot-relative index.
         let mut lights = self
             .lighting
@@ -613,7 +613,7 @@ fn gpu_setup(ctx: &FrameCtx, frames: &Frames) -> (crate::gpu::GpuShotSetup, Shot
         &scene.film,
         ctx.lighting.style,
         &scene.actors,
-        scene.terrain_built.as_ref(),
+        scene.terrain_built.as_deref(),
         &scene.instance_groups,
         &ctx.vfx.effects,
         center,
@@ -660,7 +660,6 @@ fn gpu_frame(
         scene,
         world,
         vfx,
-        cameras,
         lighting,
         ref ext_passes,
         ..
@@ -668,73 +667,36 @@ fn gpu_frame(
     let Scene {
         w,
         h,
-        ref film,
         ref actors,
-        ref labels,
-        lo,
-        hi,
         fps,
         ..
     } = *scene;
-    let (_, radius) = bounds_sphere(lo, hi);
     let World {
-        ref clock,
-        start,
-        ref world_fx,
-        ..
+        ref clock, start, ..
     } = *world;
     let Vfx {
         fluid: ref fluid_system,
         ref effects,
     } = *vfx;
-    let views = &cameras.views;
-    let f = start + i;
-    let view = views[i];
-    let local = ctx.local_lights(i)?;
-    let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
-    let prev_view = if i > 0 {
-        (!is_cut).then(|| views[i - 1])
-    } else if film.has_actor_motion_blur() && f > 0 {
-        Some(view)
-    } else {
-        None
-    };
-    let actor_motions = if film.has_actor_motion_blur() {
-        compute_actor_motion_spans(actors, f, start, fps, clock, is_cut)
-    } else {
-        Vec::new()
-    };
-    let t = f as f64 / fps;
-    let screen = (scene.screen.iter().enumerate())
-        .filter_map(|(k, (spec, window, hold, to))| {
-            crate::screen_shader::progress(*window, *hold, &spec.ease, t).map(|p| (k, p, *to))
-        })
-        .collect();
+    let frame_ir = FrameIR::evaluate(ctx, i)?;
+    let f = frame_ir.tick.frame;
     let (mut input, pose2d, dropped) = prepare_gpu_frame(
-        f,
-        i,
+        frame_ir,
         start,
         fps,
         w,
         h,
-        film,
+        &scene.film,
         lighting.style,
-        view,
-        prev_view,
-        actor_motions,
-        local,
         actors,
-        labels,
         effects,
         fluid_system,
         clock,
         static_map,
         need_pose2d,
-        world_fx,
         dynamic_meshes,
         ext_passes,
         ctx.sensors.as_ref().is_some_and(|s| s.is_row(f)),
-        screen,
     )?;
     input.lights.exposure *= ctx.exposure_gain as f32;
     Ok((input, pose2d, dropped))
@@ -1211,7 +1173,6 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         ref actors,
         ref fp_cfg,
         ref chapters,
-        ref labels,
         ref terrain_built,
         ref instance_groups,
         lo,
@@ -1222,24 +1183,23 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let (sw, sh) = scene.render_size();
     let (center, radius) = bounds_sphere(lo, hi);
     let World {
-        ref clock,
-        start,
-        ref world_fx,
-        ..
+        ref clock, start, ..
     } = *world;
     let Vfx {
         fluid: ref fluid_system,
         ref effects,
     } = *vfx;
-    let Views {
-        ref views,
-        ref fp_views,
-        ..
-    } = *cameras;
+    let Views { ref fp_views, .. } = *cameras;
     let style = lighting.style;
-    let f = start + i;
-    let time = f as f64 / fps;
-    let mut view = views[i];
+    let frame_ir = FrameIR::evaluate(ctx, i)?;
+    let tick = frame_ir.tick;
+    let f = tick.frame;
+    let time = tick.out_s;
+    let mut view = frame_ir.view;
+    let prev_view = frame_ir.prev_view;
+    let ext_actors = frame_ir.ext_actors();
+    let actor_motions = frame_ir.actor_motions;
+    let particle_instances = frame_ir.particle_instances;
     // the GPU scales the same rig's exposure (`gpu_frame`); the CPU reads it from the view's rig
     if ctx.exposure_gain != 1. {
         let rig = view
@@ -1258,21 +1218,10 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         frame.frags = vec![0; s.source_count()];
     }
     frame.prepare_environment(view, style, film, time as f32);
-    frame.local = ctx.local_lights(i)?;
-    let sim_t = clock.at(time);
-    // extension passes see every actor's placement, and PreOpaque runs before the actor loop
-    let poses: Vec<_> = actors
-        .iter()
-        .map(|a| a.timeline.at(&a.model, sim_t))
-        .collect();
-    let ext_actors: Vec<(&str, M)> = labels
-        .iter()
-        .zip(&poses)
-        .map(|(l, (_, place))| (l.as_str(), *place))
-        .collect();
+    frame.local = frame_ir.local_lights;
     let sample = crate::ext::FrameSample {
         frame: f,
-        time_s: sim_t,
+        time_s: tick.sim_t,
         eye: view.eye,
         actors: &ext_actors,
     };
@@ -1285,7 +1234,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
         let ext_view = crate::ext::RenderViewUniforms {
             // the GPU path's frame time (`vfx_t`), so both renderers hand passes the same clock
-            time: clock.world_at(time) as f32,
+            time: tick.fx_t as f32,
             frame: f,
             width: sw,
             height: sh,
@@ -1322,44 +1271,36 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         crate::film::BackgroundSource::Extension(_)
     )
     .then(|| frame.z.clone());
+    let mut frame_materials = Vec::with_capacity(frame_ir.actors.len());
+    let mut actor_slices = Vec::with_capacity(frame_ir.actors.len());
+    for slice in frame_ir.actors {
+        frame_materials.push(slice.material);
+        actor_slices.push((slice.actor_idx, slice.world, slice.place, slice.state));
+    }
     let mut geometry = vec![];
     let mut node_offset = 0;
-    // The mesh and its material keys both follow the actor clock, including hitstops.
-    let key_frame = crate::keys::frame(sim_t, fps);
-    // Keys patch the paint this frame draws: the mesh_sequence frame's when the actor has one.
-    let frame_paints: Vec<Option<Materials>> = actors
-        .iter()
-        .enumerate()
-        .map(|(ai, a)| {
-            let drawn = match &a.sequence {
-                Some(seq) => seq
-                    .resolve_index(key_frame, fps)
-                    .and_then(|sf| seq.frames[sf].1.as_ref()),
-                None => a.paint.as_ref(),
-            };
-            world_fx.paint(ai, f, key_frame, drawn)
-        })
-        .collect();
-    for (ai, (a, (mut world, place))) in actors.iter().zip(poses).enumerate() {
-        let state = a.apply_snapshot(i, &mut world, place);
+    for ((actor_idx, world, place, state), material) in
+        actor_slices.into_iter().zip(frame_materials.iter())
+    {
+        let a = &actors[actor_idx];
         if names.iter().any(|n| n != "pose2d") {
             if let Some(ref seq) = a.sequence {
-                if let Some(sf) = seq.resolve_index(key_frame, fps) {
-                    let (ref sm, ref sp) = seq.frames[sf];
+                if let Some(sf) = material.active_seq_frame {
+                    let (ref sm, _) = seq.frames[sf];
                     let sworld = sm.world(&sm.rest);
                     let diag = (!frame.diag_curv.is_empty())
                         .then(|| crate::mesh_qa::vertex_curvature_markers(sm, &sworld, 35.0));
+                    let seq_paint = material.effective_paint();
                     for (mid, mesh) in sm.meshes.iter().enumerate() {
-                        let mat_mod = a.mat_keys.evaluate(mid, key_frame);
-                        if !mat_mod.visible {
+                        let Some(mat_mod) = material.eval_mesh_mod(a, mid, true) else {
                             continue;
-                        }
+                        };
                         let Skin { positions, normals } =
                             Skin::placed(sm, mid, &sworld, place, |n| view.normal(n))?;
                         geometry.push(Geometry {
                             mesh,
                             filtered_tris: None,
-                            paint: frame_paints[ai].as_ref().or(sp.as_ref()),
+                            paint: seq_paint,
                             mat_mod,
                             tint: None,
                             positions: positions.into(),
@@ -1382,17 +1323,18 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             } else {
                 let diag = (!frame.diag_curv.is_empty())
                     .then(|| crate::mesh_qa::vertex_curvature_markers(&a.model, &world, 35.0));
+                let effective_paint = material.effective_paint();
                 for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                    let Some((mat_mod, Skin { positions, normals })) =
-                        a.drawn_mesh(mid, key_frame, &world, place, state, |n| view.normal(n))?
-                    else {
+                    let Some(mat_mod) = material.eval_mesh_mod(a, mid, false) else {
                         continue;
                     };
+                    let Skin { positions, normals } =
+                        a.posed_mesh(mid, &world, place, state, |n| view.normal(n))?;
                     let filtered_tris = a.fp_filtered_tris.get(mid).and_then(|o| o.as_deref());
                     geometry.push(Geometry {
                         mesh,
                         filtered_tris,
-                        paint: frame_paints[ai].as_ref().or(a.paint.as_ref()),
+                        paint: effective_paint,
                         mat_mod,
                         tint: None,
                         positions: positions.into(),
@@ -1418,7 +1360,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     }
     if names.iter().any(|n| n != "pose2d") {
         let p_node_offset = node_offset.max(1);
-        for inst in effects.mesh_instances(i) {
+        for inst in particle_instances {
             let (ref pm, ref pp) = effects.particle_models()[inst.model_idx];
             let pworld = pm.world(&pm.rest);
             let mat_mod = crate::material::FrameMatMod {
@@ -1502,7 +1444,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         }
     }
     frame.draw_ghost_trails(actors, effects, view, f, start, fps, clock)?;
-    let vfx_t = clock.world_at(time);
+    let vfx_t = tick.fx_t;
     effects.draw(
         i,
         vfx_t,
@@ -1511,16 +1453,8 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         |pt| view.px_world(pt),
         |quad, sprite| frame.effect_quad(quad, sprite, view),
     );
-    let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
-    let prev_view = if i > 0 {
-        (!is_cut).then(|| views[i - 1])
-    } else if film.has_actor_motion_blur() && f > 0 {
-        Some(view)
-    } else {
-        None
-    };
     if film.has_actor_motion_blur() {
-        frame.actor_motions = compute_actor_motion_spans(actors, f, start, fps, clock, is_cut);
+        frame.actor_motions = actor_motions;
     }
     run_cpu_ext(crate::ext::RenderStage::PostVfx, &mut frame)?;
     if let Some(bz) = background_z {

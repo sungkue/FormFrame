@@ -2052,6 +2052,21 @@ fn interior_window_light(fu: f64, fv: f64, d: V, curtain: f64, room: f64) -> f64
     let frame = 1. - smoothstep(0.02, 0.04, inset(fu, fv).min(reveal));
     lit * (1. - 0.9 * frame)
 }
+/// Read-only CPU noise sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_noise(p: V) -> f64 {
+    noise(p)
+}
+/// Read-only CPU 3-octave FBM sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_fbm(p: V) -> f64 {
+    fbm(p)
+}
+/// Read-only CPU interior-window lighting sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_interior_window_light(fu: f64, fv: f64, d: V, curtain: f64, room: f64) -> f64 {
+    interior_window_light(fu, fv, d, curtain, room)
+}
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -2678,5 +2693,140 @@ mod tests {
         }
         assert!(validate_custom_uniform_name("u_view").is_ok());
         assert!(validate_custom_uniform_name("u_glow").is_ok());
+    }
+
+    #[test]
+    fn procedural_noise_fbm_and_window_light_match_glsl_ports() {
+        let hash_u = |x: u32, y: u32, z: u32| -> f32 {
+            let mut h = x.wrapping_mul(0x8da6_b343)
+                ^ y.wrapping_mul(0xd816_3841)
+                ^ z.wrapping_mul(0xcb1a_b31f);
+            h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+            (h ^ (h >> 15)) as f32 / 4_294_967_295.0
+        };
+        let glsl_noise = |p: [f32; 3]| -> f32 {
+            let fl = p.map(f32::floor);
+            let ip = fl.map(|c| c as i32 as u32);
+            let f = [p[0] - fl[0], p[1] - fl[1], p[2] - fl[2]];
+            let u = f.map(|c| c * c * (3.0 - 2.0 * c));
+            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let [x, y, z] = ip;
+            let p0 = mix(
+                mix(hash_u(x, y, z), hash_u(x + 1, y, z), u[0]),
+                mix(hash_u(x, y + 1, z), hash_u(x + 1, y + 1, z), u[0]),
+                u[1],
+            );
+            let p1 = mix(
+                mix(hash_u(x, y, z + 1), hash_u(x + 1, y, z + 1), u[0]),
+                mix(hash_u(x, y + 1, z + 1), hash_u(x + 1, y + 1, z + 1), u[0]),
+                u[1],
+            );
+            mix(p0, p1, u[2])
+        };
+        let glsl_fbm = |p: [f32; 3]| -> f32 {
+            (glsl_noise(p)
+                + 0.5 * glsl_noise(p.map(|c| c * 2.03))
+                + 0.25 * glsl_noise(p.map(|c| c * 4.11)))
+                / 1.75
+        };
+
+        for p in [
+            V(0.25, 0.5, 0.75),
+            V(1.7, -2.3, 4.1),
+            V(-3.4, 5.1, -0.6),
+            V(12.25, 0.125, -7.875),
+        ] {
+            let p32 = [p.0 as f32, p.1 as f32, p.2 as f32];
+            let dn = (sample_noise(p) - f64::from(glsl_noise(p32))).abs();
+            let df = (sample_fbm(p) - f64::from(glsl_fbm(p32))).abs();
+            assert!(dn < 1e-6, "noise mismatch at {p:?}: {dn}");
+            assert!(df < 1e-6, "fbm mismatch at {p:?}: {df}");
+        }
+
+        // Mirror GLSL sh == 16 interior_window_light in f32.
+        let glsl_window = |fu: f32, fv: f32, d: [f32; 3], curtain: f32, room: f32| -> f32 {
+            let ss = |e0: f32, e1: f32, x: f32| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let tx = if d[0] > 0.0 {
+                (1.0 - fu) / d[0]
+            } else if d[0] < 0.0 {
+                -fu / d[0]
+            } else {
+                1e9
+            };
+            let ty = if d[1] > 0.0 {
+                (1.0 - fv) / d[1]
+            } else if d[1] < 0.0 {
+                -fv / d[1]
+            } else {
+                1e9
+            };
+            let tz = 1.0 / d[2];
+            let tt = tx.min(ty).min(tz);
+            let hx = fu + d[0] * tt;
+            let hy = fv + d[1] * tt;
+            let hz = d[2] * tt;
+            let wall = if tt == tz {
+                0.55 * (0.55 + 0.45 * hy)
+            } else if tt == tx {
+                0.4 * (0.6 + 0.4 * hy)
+            } else if d[1] > 0.0 {
+                0.7 + 0.6
+                    * (1.0 - ((hx - 0.5) * (hx - 0.5) + (hz - 0.5) * (hz - 0.5)) * 4.0).max(0.0)
+            } else {
+                0.22
+            };
+            let (ex, ey, ez) = (hx.min(1.0 - hx), hy.min(1.0 - hy), 1.0 - hz);
+            let occ_e = ex + ey + ez - ex.min(ey).min(ez) - ex.max(ey).max(ez);
+            let mut lit = wall
+                * (0.55 + 0.45 * ss(0.0, 0.35, occ_e))
+                * (1.0 - 0.45 * hz)
+                * (0.7 + 0.5 * room);
+            let tp = 0.45 / d[2];
+            if tp < tt {
+                let px = fu + d[0] * tp;
+                let py = fv + d[1] * tp;
+                let m = (1.0 - ss(0.30, 0.32, py))
+                    * (1.0 - ss(0.18, 0.20, (px - 0.2 - 0.6 * room).abs()));
+                lit += (0.06 + 0.3 * py - lit) * m;
+            }
+            let cx = (fu + d[0] * (0.08 / d[2])).clamp(0.0, 1.0);
+            let half_c = 0.54 * curtain.clamp(0.0, 1.0);
+            let mask = (1.0 - ss(half_c - 0.04, half_c, cx)).max(ss(
+                1.0 - half_c,
+                1.0 - half_c + 0.04,
+                cx,
+            ));
+            let fold = 0.8 + 0.2 * (cx * 31.0 + 2.0 * (cx * 7.0).sin()).sin();
+            lit = lit * (1.0 - 0.55 * mask) + 0.22 * fold * mask;
+            let rvx = fu + d[0] * (0.06 / d[2]);
+            let rvy = fv + d[1] * (0.06 / d[2]);
+            let inset = fu
+                .min(1.0 - fu)
+                .min(fv.min(1.0 - fv))
+                .min(rvx.min(1.0 - rvx).min(rvy.min(1.0 - rvy)));
+            lit * (1.0 - 0.9 * (1.0 - ss(0.02, 0.04, inset)))
+        };
+
+        for (fu, fv, d, curtain, room) in [
+            (0.5, 0.5, V(0.0, 0.0, 1.0), 0.2, 0.35),
+            (0.25, 0.72, V(0.35, -0.2, 0.85), 0.65, 0.8),
+            (0.82, 0.18, V(-0.4, 0.5, 0.7), 0.95, 0.15),
+        ] {
+            let cpu = sample_interior_window_light(fu, fv, d, curtain, room);
+            let gpu = f64::from(glsl_window(
+                fu as f32,
+                fv as f32,
+                [d.0 as f32, d.1 as f32, d.2 as f32],
+                curtain as f32,
+                room as f32,
+            ));
+            assert!(
+                (cpu - gpu).abs() < 1e-5,
+                "interior_window mismatch ({fu},{fv},{d:?}): {cpu} vs {gpu}"
+            );
+        }
     }
 }

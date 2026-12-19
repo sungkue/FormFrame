@@ -711,6 +711,14 @@ impl Runtime {
         if daemon {
             report("job_history", self.jobs.usage());
             report("parts", crate::modeler::cache::usage());
+            let shadow_usage = crate::shadow::cache_usage();
+            if shadow_usage.entries > 0 || shadow_usage.bytes > 0 || shadow_usage.evictions > 0 {
+                report("static_shadow", shadow_usage);
+            }
+            let bvh_usage = crate::surface::cache_usage();
+            if bvh_usage.entries > 0 || bvh_usage.bytes > 0 || bvh_usage.evictions > 0 {
+                report("static_bvh", bvh_usage);
+            }
         }
         out
     }

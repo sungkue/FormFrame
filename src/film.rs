@@ -2756,6 +2756,30 @@ fn agx(rgb: [f32; 3]) -> [f32; 3] {
     outset.map(|row| dot(row, sigmoid).max(0.).powf(2.2))
 }
 
+/// Read-only tonemap evaluation matching `src/gpu/tone.glsl` for parity tests.
+#[allow(dead_code)]
+pub(crate) fn eval_tonemap_sample(mode: ToneMode, cine_shoulder: bool, rgb: [f32; 3]) -> [f32; 3] {
+    match mode {
+        ToneMode::Agx => agx(rgb),
+        ToneMode::Hable => hable(rgb),
+        ToneMode::Aces => {
+            let v = rgb.map(|c| c.clamp(0., 1e15));
+            let pc =
+                v.map(|c| (c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0., 1.));
+            if !cine_shoulder {
+                return pc;
+            }
+            let m = v[0].max(v[1]).max(v[2]);
+            let tm = (m * (2.51 * m + 0.03) / (m * (2.43 * m + 0.59) + 0.14)).clamp(0., 1.);
+            let ratio = tm / m.max(1e-6);
+            let hp = v.map(|c| c * ratio);
+            let w = smoothstep_f32(0.5, 0.85, tm) * (1.0 - smoothstep_f32(0.93, 1.0, tm));
+            let mix_t = 0.45 * w;
+            std::array::from_fn(|k| (pc[k] + (hp[k] - pc[k]) * mix_t).clamp(0., 1.))
+        }
+    }
+}
+
 fn vnoise2(x: f64, y: f64, seed: u32) -> f64 {
     let hash2 = |ix: i32, iy: i32| -> f64 {
         let mut v = (ix as u32).wrapping_mul(0x9e3779b1)
@@ -3203,6 +3227,105 @@ mod tests {
         assert_eq!(hable[0], 0);
         assert!(hable[3] > hable[0] && hable[6] > hable[3]);
         assert_ne!(hable, aces);
+    }
+
+    #[test]
+    fn eval_tonemap_sample_matches_gpu_tone_glsl() {
+        let glsl = include_str!("gpu/tone.glsl");
+        for needle in [
+            "0.84248, 0.04233, 0.04238",
+            "0.07843, 0.87847, 0.07843",
+            "0.07922, 0.07917, 0.87914",
+            "1.19688, -0.05290, -0.05297",
+            "12.47393",
+            "16.5",
+            "15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232",
+            "hable_tm(11.2)",
+            "rgb * 1.9",
+            "2.51 * v + 0.03",
+            "2.43 * v + 0.59",
+            "smoothstep(0.5, 0.85, tm) * (1.0 - smoothstep(0.93, 1.0, tm))",
+            "0.45 * w",
+        ] {
+            assert!(glsl.contains(needle), "tone.glsl missing {needle}");
+        }
+
+        let samples: [[f32; 3]; 10] = [
+            [0.0, 0.0, 0.0],
+            [0.18, 0.18, 0.18],
+            [1.0, 1.0, 1.0],
+            [4.0, 4.0, 4.0],
+            [16.0, 16.0, 16.0],
+            [0.0, 0.18, 1.0],
+            [4.0, 0.5, 0.0],
+            [16.0, 1.0, 0.25],
+            [0.18, 1.0, 4.0],
+            [1.0, 16.0, 0.18],
+        ];
+        // Verify GPU GLSL mirror matches CPU eval_tonemap_sample within 1e-5.
+        let dot = |r: [f32; 3], c: [f32; 3]| r[0] * c[0] + r[1] * c[1] + r[2] * c[2];
+        let inset = [
+            [0.84248_f32, 0.07843, 0.07922],
+            [0.04233, 0.87847, 0.07917],
+            [0.04238, 0.07843, 0.87914],
+        ];
+        let outset = [
+            [1.19688_f32, -0.09802, -0.09903],
+            [-0.05290, 1.15190, -0.09896],
+            [-0.05297, -0.09804, 1.15107],
+        ];
+        let glsl_agx = |rgb: [f32; 3]| -> [f32; 3] {
+            let sig = inset.map(|row| {
+                let v = ((dot(row, rgb).max(1e-10).log2() + 12.47393) / 16.5).clamp(0.0, 1.0);
+                let v2 = v * v;
+                let v4 = v2 * v2;
+                15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v
+                    + 0.4298 * v2
+                    + 0.1191 * v
+                    - 0.00232
+            });
+            outset.map(|row| dot(row, sig).max(0.0).powf(2.2))
+        };
+        let glsl_hable = |x: f32| {
+            ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30
+        };
+        for rgb in samples {
+            let a_cpu = eval_tonemap_sample(ToneMode::Agx, false, rgb);
+            let a_gpu = glsl_agx(rgb);
+            let h_cpu = eval_tonemap_sample(ToneMode::Hable, false, rgb);
+            let w = glsl_hable(11.2);
+            let h_gpu = rgb.map(|c| (glsl_hable((c * 1.9).clamp(0.0, 1e15)) / w).clamp(0.0, 1.0));
+            let c_cpu = eval_tonemap_sample(ToneMode::Aces, false, rgb);
+            let c_sh = eval_tonemap_sample(ToneMode::Aces, true, rgb);
+            for k in 0..3 {
+                assert!(
+                    (a_cpu[k] - a_gpu[k]).abs() <= 1e-5,
+                    "agx mismatch {rgb:?}[{k}]: {a_cpu:?} vs {a_gpu:?}"
+                );
+                assert!(
+                    (h_cpu[k] - h_gpu[k]).abs() <= 1e-5,
+                    "hable mismatch {rgb:?}[{k}]: {h_cpu:?} vs {h_gpu:?}"
+                );
+                assert!((0.0..=1.0).contains(&c_cpu[k]) && (0.0..=1.0).contains(&c_sh[k]));
+            }
+            // Neutrals map identically with or without cine shoulder.
+            if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+                for k in 0..3 {
+                    assert!(
+                        (c_cpu[k] - c_sh[k]).abs() <= 1e-6,
+                        "neutral shoulder {rgb:?}"
+                    );
+                }
+            }
+        }
+        // Saturated bright orange shifts less toward clipped yellow with cine shoulder enabled.
+        let orange = [4.0_f32, 0.5, 0.0];
+        let pc = eval_tonemap_sample(ToneMode::Aces, false, orange);
+        let sh = eval_tonemap_sample(ToneMode::Aces, true, orange);
+        assert!(
+            sh[1] < pc[1],
+            "shoulder should preserve hue vs plain ACES: {sh:?} vs {pc:?}"
+        );
     }
     #[test]
     fn cine_lens_grade_halation_distortion_streaks_and_motion_blur() {
