@@ -187,11 +187,7 @@ fn select(row: &J, keys: &[&str], mut budget: usize) -> R<J> {
     Ok(out)
 }
 
-fn path_key(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
-    path
-}
+use crate::pal::paths::path_key;
 
 fn inputs(job: &J) -> Vec<String> {
     if job["tool"] != J::Null && job["op"] == J::Null {

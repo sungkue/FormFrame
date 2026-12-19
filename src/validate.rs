@@ -1606,7 +1606,28 @@ pub(crate) fn op_check(j: &J) -> R<()> {
     }
 }
 
+/// Validate a bundle before publishing it. The fast path avoids walking unrelated
+/// preset references for typo suggestions while the pack is still being loaded.
+pub(crate) fn preset_field(family: &str, key: &str, value: &J) -> R<()> {
+    let owner = match family {
+        "look_preset" => "op_shot",
+        "material_preset" => "material_override",
+        _ => return fail("unknown preset family"),
+    };
+    let field = resolve_ref(owner)
+        .and_then(|schema| schema.property(key))
+        .ok_or_else(|| format!("{family}: unknown field '{key}'"))?;
+    if !check_spec(value, field, false, &mut false) {
+        return fail(&format!(
+            "{family}.{key}: invalid value, got {}",
+            value.got()
+        ));
+    }
+    Ok(())
+}
+
 fn request_inner(j: &J, allow_refs: bool) -> R<()> {
+    crate::preset_pack::check()?;
     crate::ext::check_community_pro_request(j)?;
     let op = j["op"].s()?;
     let reg = crate::ext::current();
@@ -2097,10 +2118,7 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
         .chain(crate::shot::sidecars(j))
         .filter(|p| !p.starts_with('@'))
     {
-        #[cfg(windows)]
-        let key = path.to_lowercase();
-        #[cfg(not(windows))]
-        let key = path;
+        let key = crate::pal::paths::text_key(path);
         if !paths.insert(key) {
             return fail(&format!("shot: duplicate output path: {path}"));
         }
@@ -2230,6 +2248,15 @@ pub fn render_size(j: &J) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_fields_use_the_render_contract() {
+        assert!(preset_field("look_preset", "exposure", &J::Num(1.25)).is_ok());
+        assert!(preset_field("look_preset", "tonemap_mode", &st("typo")).is_err());
+        assert!(preset_field("material_preset", "roughness", &J::Num(0.4)).is_ok());
+        assert!(preset_field("material_preset", "roughness", &J::Num(-1.0)).is_err());
+        assert!(preset_field("material_preset", "unknown", &J::Bool(true)).is_err());
+    }
 
     #[test]
     fn resolved_inputs_keep_camera_roles_and_nested_file_order() -> R<()> {

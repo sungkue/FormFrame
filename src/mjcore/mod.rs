@@ -343,6 +343,8 @@ impl Program {
         result?;
         Ok(&self.ctx)
     }
+    // The standalone mjcore harness exposes frame callbacks. FormFrame only needs the final grid.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn run_frames(
         &mut self,
         seed: i32,

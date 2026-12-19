@@ -1,8 +1,9 @@
-use super::GpuCaps;
 use super::gl::{GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VERSION, Gl};
+use crate::gpu::GpuCaps;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 
+// SAFETY: these signatures match the POSIX dynamic loader with opaque pointer handles.
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -15,7 +16,7 @@ type EglSurface = *mut c_void;
 type EglContext = *mut c_void;
 type EglDevice = *mut c_void;
 
-pub(super) struct PlatformContext {
+pub(crate) struct PlatformContext {
     lib_egl: *mut c_void,
     lib_gl: *mut c_void,
     display: EglDisplay,
@@ -29,6 +30,7 @@ pub(super) struct PlatformContext {
 
 impl Drop for PlatformContext {
     fn drop(&mut self) {
+        // SAFETY: this guard owns the EGL resources and keeps the library loaded until termination.
         unsafe {
             if !self.display.is_null() {
                 (self.egl_make_current)(self.display, null_mut(), null_mut(), null_mut());
@@ -53,6 +55,7 @@ impl Drop for PlatformContext {
 unsafe fn open_any(names: &[&CStr]) -> *mut c_void {
     const RTLD_NOW: i32 = 2;
     for &n in names {
+        // SAFETY: n is a live NUL-terminated library name and RTLD_NOW is valid on Linux.
         let h = unsafe { dlopen(n.as_ptr(), RTLD_NOW) };
         if !h.is_null() {
             return h;
@@ -61,7 +64,9 @@ unsafe fn open_any(names: &[&CStr]) -> *mut c_void {
     null_mut()
 }
 
-pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String> {
+pub(crate) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String> {
+    // SAFETY: checked EGL symbols use their C signatures. Attribute arrays end in EGL_NONE,
+    // output counts match stack capacity and the context guard retains both libraries.
     unsafe {
         let lib_egl = open_any(&[c"libEGL.so.1", c"libEGL.so"]);
         if lib_egl.is_null() {

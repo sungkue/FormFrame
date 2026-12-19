@@ -223,14 +223,17 @@ fn edits_default_to_quality_encoding() {
     let tmp = TempDir::new("thin_w3_r2_10_quality");
     let d = tmp.path();
     edit_inputs(&f, d);
-    let exe = Path::new(common::bin());
-    let default = run_with(exe, &f, d, &edit_job("default.mp4", ""));
-    let quality = run_with(
-        exe,
-        &f,
-        d,
-        &edit_job("quality.mp4", r#","encoding_profile":"quality""#),
-    );
+    // Other edits on the shared daemon can change the idle permits between
+    // encodes. Compare profiles with the same FFmpeg and the same worker pool.
+    let daemon = common::TestDaemon::configured(None, None, &[("FORMFRAME_FFMPEG", f.as_os_str())]);
+    let encode = |name, extra| {
+        let out = daemon.submit(&edit_job(name, extra), Some(d));
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        parse_json(text)
+    };
+    let default = encode("default.mp4", "");
+    let quality = encode("quality.mp4", r#","encoding_profile":"quality""#);
     let a = default.get("result");
     let b = quality.get("result");
     assert_eq!(a.get("encoder").as_str(), "mpeg4");

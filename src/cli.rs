@@ -371,6 +371,7 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
 const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). Static GLB + camera motion, installed RTX or experimental Apple Silicon Metal Path runtime. Check package files with formframe path --runtime. AI agents: run formframe guide for automatic setup steps before asking the user.\n";
 
 fn entry() -> R<()> {
+    crate::preset_pack::check()?;
     const MAX_WORKERS: usize = 256;
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|s| s == "shot")

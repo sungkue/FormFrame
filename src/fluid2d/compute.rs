@@ -188,7 +188,8 @@ fn integrate(
         }
         let mut bands = vec![[0f32; 4]; g * g];
         gl.bind_buffer(SSBO, state.buffers[5]);
-        // f32 admits all bit patterns; this slice covers only initialized contiguous storage.
+        // SAFETY: bands is exclusively borrowed, each [f32; 4] occupies 16 initialized
+        // bytes without padding, and all f32 bit patterns are valid.
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(bands.as_mut_ptr().cast::<u8>(), bands.len() * 16)
         };

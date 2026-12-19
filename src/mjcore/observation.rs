@@ -162,7 +162,7 @@ impl<'a> Propagator<'a> {
                 if rx > mx || ry > my || rz > mz {
                     continue;
                 }
-                crate::check()?;
+                super::check()?;
                 for z in 0..=mz - rz {
                     for y in 0..=my - ry {
                         for x in 0..=mx - rx {
@@ -215,7 +215,7 @@ impl<'a> Propagator<'a> {
             let list = &self.dependents[c * n + i];
             work += list.len();
             if work >= 65536 {
-                crate::check()?;
+                super::check()?;
                 work = 0;
             }
             for &dest in list {
@@ -258,7 +258,7 @@ impl<'a> Propagator<'a> {
                 for &(id, [xmax, ymax, zmax], shifts) in &candidates[c] {
                     work += shifts.len();
                     if work >= 65536 {
-                        crate::check()?;
+                        super::check()?;
                         work = 0;
                     }
                     for &[dx, dy, dz] in shifts {

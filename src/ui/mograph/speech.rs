@@ -213,7 +213,8 @@ impl Energy {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(crate::media::launch_error)?;
         let result = crate::system::encoder(&child)
             .and_then(|_| Self::measure(BufReader::new(child.stdout.take().unwrap())));
         if result.is_err() {
@@ -222,7 +223,7 @@ impl Energy {
         let status = child.wait()?;
         let energy = result?;
         if !status.success() {
-            return fail("ffmpeg audio decode failed");
+            return crate::fail_hint("ffmpeg audio decode failed", crate::media::FF_HINT);
         }
         Ok(energy)
     }

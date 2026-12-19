@@ -21,7 +21,11 @@ static SCHEMA: OnceLock<Arc<J>> = OnceLock::new();
 
 pub(crate) fn core_schema() -> &'static Arc<J> {
     SCHEMA.get_or_init(|| {
-        Arc::new(parse(WIRE.as_bytes()).expect("embedded job.schema.json must parse"))
+        let mut schema = parse(WIRE.as_bytes()).expect("embedded job.schema.json must parse");
+        for family in ["look_preset", "material_preset"] {
+            schema["$defs"][family] = find_facet(family).expect("preset schema").to_j();
+        }
+        Arc::new(schema)
     })
 }
 
@@ -55,8 +59,13 @@ fn input_subset(key: &str) -> Option<J> {
 /// `tool describe --json`: the embedded file as is, or the merged schema when extensions are registered.
 pub fn full_schema_json() -> String {
     match crate::ext::current() {
-        None => WIRE.to_owned(),
-        Some(_) => crate::ext::job_schema().dump(),
+        None if ["look_preset", "material_preset"]
+            .iter()
+            .all(|key| crate::preset_pack::names(key).is_empty()) =>
+        {
+            WIRE.to_owned()
+        }
+        _ => crate::ext::job_schema().dump(),
     }
 }
 
@@ -75,6 +84,7 @@ fn domain_op_names() -> BTreeMap<&'static str, Vec<&'static str>> {
         .collect();
     if let Some(reg) = crate::ext::current() {
         for spec in reg.op_specs() {
+            groups.entry(spec.domain).or_default();
             for (&id, names) in &mut groups {
                 if id != spec.domain {
                     names.retain(|&op| op != spec.op);
@@ -87,10 +97,41 @@ fn domain_op_names() -> BTreeMap<&'static str, Vec<&'static str>> {
     groups
 }
 
-fn domain_of(op: &crate::ops::Op) -> Option<&'static DomainSpec> {
+fn extension_domain(id: &'static str) -> DomainSpec {
+    DomainSpec {
+        id,
+        title: id,
+        summary: "Registered extension operations",
+        doc: "",
+        invariants: &[],
+        workflows: &[],
+    }
+}
+
+// Keep the core wire order, then list extension domains in stable key order.
+fn discovery_domains(
+    groups: &BTreeMap<&'static str, Vec<&'static str>>,
+) -> impl Iterator<Item = DomainSpec> {
+    DOMAINS.iter().copied().chain(
+        groups
+            .keys()
+            .copied()
+            .filter(|id| find_domain(id).is_none())
+            .map(extension_domain),
+    )
+}
+
+fn domain_of(op: &crate::ops::Op) -> Option<DomainSpec> {
     match op {
-        crate::ops::Op::Builtin(def) => find_domain(def.domain),
-        crate::ops::Op::Ext(h) => find_domain(h.spec().domain),
+        crate::ops::Op::Builtin(def) => find_domain(def.domain).copied(),
+        crate::ops::Op::Ext(h) => {
+            let id = h.spec().domain;
+            Some(
+                find_domain(id)
+                    .copied()
+                    .unwrap_or_else(|| extension_domain(id)),
+            )
+        }
     }
 }
 
@@ -481,7 +522,7 @@ impl Measurement {
 pub fn index() -> R<J> {
     let groups = domain_op_names();
     let total_ops = groups.values().map(Vec::len).sum::<usize>();
-    let domains = DOMAINS.iter().map(|d| {
+    let domains = discovery_domains(&groups).map(|d| {
         obj([
             ("id", st(d.id)),
             ("ops", arr(groups[d.id].iter().copied().map(st))),
@@ -912,8 +953,9 @@ mod preset_tests {
 
 /// L2 discovery: medium-resolution domain card synchronized directly with schema metadata.
 pub fn domain(id: &str) -> R<J> {
-    let Some(spec) = find_domain(id) else {
-        let valid: Vec<&str> = DOMAINS.iter().map(|d| d.id).collect();
+    let groups = domain_op_names();
+    let Some(spec) = discovery_domains(&groups).find(|d| d.id == id) else {
+        let valid: Vec<&str> = discovery_domains(&groups).map(|d| d.id).collect();
         let mut msg = format!("unknown domain '{id}'; valid domains: {}", valid.join(", "));
         if let Some(sugg) = suggest_closest(id, valid) {
             msg.push_str(&format!("; did you mean '{sugg}'?"));
@@ -922,7 +964,6 @@ pub fn domain(id: &str) -> R<J> {
     };
     let s = crate::ext::job_schema();
     let defs = &s["$defs"];
-    let groups = domain_op_names();
     let ops = &groups[spec.id];
     // A set of fields several ops take (the look fields of the lookdev ops) prints once, with the
     // ops that take it, when that is shorter than repeating it under each op.
@@ -1163,7 +1204,7 @@ fn gap_walk(n: &J, at: &str, defs: &BTreeMap<String, J>, gaps: &mut Vec<String>)
 fn request_schema<'a>(
     op: &str,
     all_defs: &'a BTreeMap<String, J>,
-) -> R<(&'a J, Option<&'static DomainSpec>)> {
+) -> R<(&'a J, Option<DomainSpec>)> {
     crate::ext::check_addin(op, None)?;
     let found = crate::ops::lookup(op);
     let Some(raw_op) = found.as_ref().and(all_defs.get(&format!("op_{op}"))) else {
@@ -2064,8 +2105,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
         query.iter().filter(|w| t.contains(w.as_str())).count()
     };
     let groups = domain_op_names();
-    let mut ops: Vec<&str> = DOMAINS
-        .iter()
+    let mut ops: Vec<&str> = discovery_domains(&groups)
         .flat_map(|d| groups[d.id].iter().copied())
         .collect();
     if let Some(op) = only_op {
@@ -2331,14 +2371,15 @@ fn doc_of<'a>(op: &str, domain_doc: &'a str, fields: Option<&[String]>) -> J {
 
 /// Tree-shaken JSON Schema slice covering all ops in a domain.
 pub fn describe_domain(id: &str, with_result: bool) -> R<J> {
-    let Some(spec) = find_domain(id) else {
+    let groups = domain_op_names();
+    let Some(spec) = discovery_domains(&groups).find(|d| d.id == id) else {
         return domain(id); // reuse exact error formatting
     };
     let s = crate::ext::job_schema();
     let all_defs = s["$defs"].obj()?;
     let mut root_keys = Vec::new();
     let mut op_refs = Vec::new();
-    for &op in &domain_op_names()[spec.id] {
+    for &op in &groups[spec.id] {
         let ok = format!("op_{op}");
         op_refs.push(obj([("$ref", st(&format!("#/$defs/{ok}")))]));
         root_keys.push(ok);

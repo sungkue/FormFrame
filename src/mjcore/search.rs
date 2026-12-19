@@ -139,7 +139,7 @@ fn children(
             let mask = rule.input[anchor];
             for y in 0..=h - rh {
                 if y % 64 == 0 {
-                    crate::check()?;
+                    super::check()?;
                 }
                 for x in 0..=w - rw {
                     if mask & (1u32 << state[y * w + x + offset]) == 0 {
@@ -161,7 +161,7 @@ fn children(
     let mut tiles = Vec::new();
     let mut counts = vec![0i32; state.len()];
     for y in 0..h {
-        crate::check()?;
+        super::check()?;
         for x in 0..w {
             for rule in rules {
                 let tile = Tile { rule, x, y };
@@ -181,7 +181,7 @@ fn children(
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut start = 0;
     loop {
-        crate::check()?;
+        super::check()?;
         let mut peak = 0;
         let mut at = 0;
         for (i, &n) in counts.iter().enumerate() {
@@ -282,7 +282,7 @@ pub(crate) fn run(
         let Some(parent) = queue.pop() else {
             break;
         };
-        crate::check()?;
+        super::check()?;
         let depth = db[parent].depth + 1;
         let state = db[parent].state.clone();
         let mut goal = None;
@@ -295,7 +295,7 @@ pub(crate) fn run(
                 }
                 return Ok(false);
             }
-            crate::check()?;
+            super::check()?;
             let back = observation::backward_pointwise(&b, child);
             if back < 0 {
                 return Ok(false);

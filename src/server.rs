@@ -1,55 +1,14 @@
 use super::*;
 use crate::jobs::{Lane, PerLane};
-#[cfg(any(unix, test))]
+use crate::pal::ipc::{self, connect, lock_file};
+#[cfg(test)]
 use std::fs;
-#[cfg(windows)]
-use std::{
-    ffi::c_void,
-    fs::{File, OpenOptions},
-    os::windows::io::{AsRawHandle, FromRawHandle},
-};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::SystemTime,
 };
-#[cfg(windows)]
-const PIPE: &str = r"\\.\pipe\formframe-v1";
-#[cfg(windows)]
-#[repr(C)]
-struct Security {
-    length: u32,
-    descriptor: *mut c_void,
-    inherit: i32,
-}
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateNamedPipeW(
-        name: *const u16,
-        open: u32,
-        mode: u32,
-        count: u32,
-        out: u32,
-        input: u32,
-        timeout: u32,
-        sec: *mut Security,
-    ) -> *mut c_void;
-    fn ConnectNamedPipe(pipe: *mut c_void, ov: *mut c_void) -> i32;
-    fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32;
-    fn LocalFree(p: *mut c_void) -> *mut c_void;
-}
-#[cfg(windows)]
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        s: *const u16,
-        version: u32,
-        out: *mut *mut c_void,
-        len: *mut u32,
-    ) -> i32;
-}
 /// Compatible clients share one endpoint; another edition, version or schema gets its own.
 fn endpoint_id(name: Option<&str>, namespace: &str, identity: u64) -> R<String> {
     // Only test harnesses get private engines. Legacy pipe names are aliases.
@@ -71,85 +30,9 @@ pub fn pipe_name(name: Option<&str>) -> R<String> {
     }
     let namespace = std::env::var("FORMFRAME_TEST_NAMESPACE").unwrap_or_default();
     let id = endpoint_id(name, &namespace, identity())?;
-    #[cfg(windows)]
-    return Ok(format!("{PIPE}.{id}"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        let uid = unsafe { geteuid() };
-        let dir = PathBuf::from(format!("/tmp/ff-{uid}"));
-        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e.into());
-        }
-        let meta = dir.symlink_metadata()?;
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-            return fail("unsafe FormFrame socket directory");
-        }
-        Ok(dir
-            .join(format!("{id}.sock"))
-            .to_string_lossy()
-            .into_owned())
-    }
+    ipc::endpoint(&id)
 }
 
-fn lock_file(name: &str, kind: &str) -> R<std::fs::File> {
-    #[cfg(windows)]
-    let path = std::env::temp_dir().join(format!("formframe{}.{}", &name[PIPE.len()..], kind));
-    #[cfg(unix)]
-    let path = Path::new(name).with_extension(kind);
-    Ok(std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?)
-}
-
-#[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-#[cfg(windows)]
-fn pipe(name: &str, first: bool) -> R<File> {
-    unsafe {
-        let mut descriptor = std::ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide("D:P(A;;GA;;;OW)").as_ptr(),
-            1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut sec = Security {
-            length: std::mem::size_of::<Security>() as u32,
-            descriptor,
-            inherit: 0,
-        };
-        let h = CreateNamedPipeW(
-            wide(name).as_ptr(),
-            3 | if first { 0x80000 } else { 0 },
-            8,
-            255,
-            65536,
-            65536,
-            10000,
-            &mut sec,
-        );
-        let err = std::io::Error::last_os_error();
-        LocalFree(descriptor);
-        if h as isize == -1 {
-            return Err(format!("local motion pipe: {err}").into());
-        }
-        Ok(File::from_raw_handle(h))
-    }
-}
 pub(crate) const MAX_IPC_BYTES: usize = 8 << 20;
 
 fn read_frame<T: Read>(f: &mut T) -> R<J> {
@@ -172,42 +55,6 @@ fn write_frame<T: Write>(f: &mut T, j: &J) -> R<()> {
     f.write_all(s.as_bytes())?;
     Ok(())
 }
-#[cfg(windows)]
-fn connect(name: &str) -> R<Option<File>> {
-    for retry in 0..=64 {
-        match OpenOptions::new().read(true).write(true).open(name) {
-            Ok(f) => return Ok(Some(f)),
-            Err(e) if e.raw_os_error() == Some(2) => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(5) && retry < 16 => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    crate::contract_types::backoff_ms(retry),
-                ));
-            }
-            Err(e) if e.raw_os_error() == Some(231) => {
-                if unsafe { WaitNamedPipeW(wide(name).as_ptr(), 30000) } == 0 {
-                    return fail("worker pipe busy or offline");
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    fail("worker pipe busy")
-}
-#[cfg(unix)]
-fn connect(name: &str) -> R<Option<std::os::unix::net::UnixStream>> {
-    use std::io::ErrorKind;
-    loop {
-        match std::os::unix::net::UnixStream::connect(name) {
-            Ok(s) => return Ok(Some(s)),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                return Ok(None);
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 // Do not silently run a Pro or different-schema job on an incompatible engine.
 fn schema_fingerprint() -> u64 {
     // Additive fields can change while the public schema major stays the same.
@@ -227,6 +74,7 @@ fn identity() -> u64 {
         )
         .as_bytes(),
     ) ^ schema_fingerprint()
+        ^ crate::preset_pack::identity()
         ^ crate::ext::current().map_or(0, |r| r.op_identity())
 }
 
@@ -1099,28 +947,7 @@ pub fn serve(
     suffix: Option<&str>,
 ) -> R<()> {
     let name = pipe_name(suffix)?;
-    #[cfg(windows)]
-    let mut next = pipe(&name, true)?;
-    #[cfg(unix)]
-    let owner = lock_file(&name, "owner")?;
-    #[cfg(unix)]
-    owner
-        .try_lock()
-        .map_err(|e| format!("daemon already running or unavailable: {e}"))?;
-    #[cfg(unix)]
-    let listener = {
-        use std::os::unix::{
-            fs::PermissionsExt,
-            net::{UnixListener, UnixStream},
-        };
-        if UnixStream::connect(&name).is_ok() {
-            return fail("local motion pipe: already in use");
-        }
-        let _ = fs::remove_file(&name);
-        let l = UnixListener::bind(&name).map_err(|e| format!("local motion pipe: {e}"))?;
-        fs::set_permissions(&name, fs::Permissions::from_mode(0o600))?;
-        l
-    };
+    let mut listener = ipc::Listener::bind(&name)?;
     let sync_warn_s = std::env::var("FORMFRAME_SYNC_WARN_S")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
@@ -1163,22 +990,11 @@ pub fn serve(
             .spawn(|| {
                 let _ = crate::gpu::probe();
                 crate::media::resolve_optimal_h264_encoder();
-                #[cfg(windows)]
                 system::warm_gpu_counter();
             });
     }
-    #[cfg(windows)]
     loop {
-        let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
-        let error = std::io::Error::last_os_error();
-        let fresh = pipe(&name, false)?;
-        let client = std::mem::replace(&mut next, fresh);
-        if ok == 0 && error.raw_os_error() != Some(535) {
-            if error.raw_os_error() == Some(232) {
-                continue;
-            }
-            return Err(error.into());
-        }
+        let client = listener.accept()?;
         // the request is not read yet: every connection counts in one lane
         let permit = connections.take(Lane::Heavy)?;
         let runtime = runtime.clone();
@@ -1197,32 +1013,6 @@ pub fn serve(
                 finished.undelivered();
             }
         })?;
-    }
-    #[cfg(unix)]
-    {
-        for incoming in listener.incoming() {
-            let mut client = match incoming {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let permit = connections.take(Lane::Heavy)?;
-            let runtime = runtime.clone();
-            std::thread::Builder::new().spawn(move || {
-                let _permit = permit;
-                let (res, finished) = match read_request(&mut client) {
-                    Ok(job) => reply(&job, &runtime, sync_warn_s),
-                    Err(e) => (obj([("error", st(&e.to_string()))]), None),
-                };
-                if let Err(e) = write_frame(&mut client, &res)
-                    && write_frame(&mut client, &obj([("error", st(&e.to_string()))])).is_err()
-                    && let Some(finished) = finished
-                {
-                    // the client left (timeout, kill): job-list and job-status keep the reply
-                    finished.undelivered();
-                }
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -1377,7 +1167,7 @@ mod tests {
         for name in ["alpha-1_B", &"x".repeat(48)] {
             assert!(pipe_name(Some(name)).is_ok());
         }
-        assert!(pipe_name(Some(&"x".repeat(48))).unwrap().len() < 104);
+        ipc::check_socket_path(&pipe_name(Some(&"x".repeat(48))).unwrap()).unwrap();
     }
     #[test]
     fn incompatible_editions_get_their_own_default_endpoint() -> R<()> {
@@ -1402,7 +1192,7 @@ mod tests {
             u32::MAX,
             endpoint_id(None, "", u64::MAX)?
         );
-        assert!(path.len() < 104, "{path}");
+        ipc::check_socket_path(&path)?;
         Ok(())
     }
     #[test]

@@ -6,7 +6,11 @@ use std::{
 };
 
 fn pipe<T>(cmd: &mut Command, read: impl FnOnce(BufReader<ChildStdout>) -> R<T>) -> R<T> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(crate::media::launch_error)?;
     let result = system::encoder(&child).and_then(|_| {
         read(BufReader::new(
             child.stdout.take().ok_or("missing media pipe")?,
@@ -18,10 +22,13 @@ fn pipe<T>(cmd: &mut Command, read: impl FnOnce(BufReader<ChildStdout>) -> R<T>)
     let status = child.wait()?;
     let measured = result?;
     if !status.success() {
-        return fail(&format!(
-            "{} failed to decode input",
-            cmd.get_program().to_string_lossy()
-        ));
+        return crate::fail_hint(
+            format!(
+                "{} failed to decode input",
+                cmd.get_program().to_string_lossy()
+            ),
+            crate::media::FF_HINT,
+        );
     }
     Ok(measured)
 }
@@ -109,7 +116,7 @@ fn level(text: &str) -> R<J> {
 }
 
 fn sound(path: &Path, channels: usize) -> R<J> {
-    let out = system::child_output(decode(path).args([
+    let out = crate::media::child_output(decode(path).args([
         "-map",
         "0:a:0",
         "-af",
@@ -265,17 +272,17 @@ pub(super) fn report(args: &[String]) -> R<J> {
             .arg(&path);
         cmd
     };
-    let out = system::child_output(probe().args([
+    let out = crate::media::child_output(probe().args([
         "-show_entries",
         "stream=index,codec_type,width,height,time_base,duration,channels",
         "-of",
         "json",
     ]))?;
     if !out.status.success() {
-        return fail(&format!(
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        return crate::fail_hint(
+            format!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr)),
+            crate::media::FF_HINT,
+        );
     }
     let info = parse(&out.stdout)?;
     let video = video::stream(&info, "video").ok_or("no video stream")?;

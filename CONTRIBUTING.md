@@ -4,7 +4,7 @@ Thank you for your interest in contributing to FormFrame!
 
 ## Core Engineering Principles
 
-1. **Zero external `crates.io` crates**: Keep `Cargo.toml` free of external `crates.io` dependencies (`std`, minimal OS FFI for Win32 / macOS CoreText·CoreGraphics / POSIX libc, and the in-tree zero-dep path crate `mjcore` only). Small binary size, instant offline builds, and zero supply-chain drift are core features.
+1. **Zero external `crates.io` crates**: Keep `Cargo.toml` free of external `crates.io` dependencies (`std`, minimal OS FFI for Win32 / macOS CoreText·CoreGraphics / POSIX libc, and the in-tree module `mjcore` only). Small binary size, instant offline builds, and zero supply-chain drift are core features.
 2. **Auto GPU-first with deterministic CPU fallback**: Default `--renderer auto` probes zero-crate dynamic OpenGL 3.3+ (`WGL` on Windows, `EGL` on Linux) first and falls back cleanly to CPU without error; explicit `--renderer cpu` uses 0 bytes VRAM and provides bit-deterministic rendering. New features must preserve CPU fallback parity except explicitly GPU-only features (such as `custom_shader`).
 3. **JSON-first & Schema-verified**: Every operation and option is declared in `job.schema.json` (exposed via `formframe tool describe --json`). The schema is the single place for a field's range, default and meaning. Use `formframe tool describe --op shot --fields camera.pos,fps --json` to verify units and types.
 4. **Atomic outputs**: Never silently overwrite existing output files; fail cleanly or require a new path / batch `version`.

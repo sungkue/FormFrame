@@ -118,7 +118,8 @@ impl Texture {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(crate::media::launch_error)?;
         let result = (|| -> R<Vec<u8>> {
             crate::system::encoder(&child)?;
             let mut input = child.stdin.take().ok_or("texture input pipe")?;
@@ -139,8 +140,9 @@ impl Texture {
         let status = child.wait()?;
         let pam = result?;
         if !status.success() {
-            return fail(
+            return crate::fail_hint(
                 "material image decoding failed; check image encoding or the working-memory budget",
+                crate::media::FF_HINT,
             );
         }
         let end = pam

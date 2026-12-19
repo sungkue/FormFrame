@@ -44,6 +44,7 @@ impl DomainId {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct DomainSpec {
     pub id: &'static str,
     pub title: &'static str,
@@ -1550,7 +1551,34 @@ pub fn find_op(name: &str) -> Option<&'static OpSpec> {
 
 pub fn find_facet(name: &str) -> Option<&'static SchemaSpec> {
     let i = FACETS.binary_search_by_key(&name, |f| f.name).ok()?;
-    Some(&FACETS[i].schema)
+    let schema = &FACETS[i].schema;
+    // Keep the compiled contract and its borrowed enum slices valid for the process
+    // lifetime, including for callers that hold onto an earlier facet reference.
+    use std::sync::OnceLock;
+    static LOOK: OnceLock<SchemaSpec> = OnceLock::new();
+    static MATERIAL: OnceLock<SchemaSpec> = OnceLock::new();
+    static LOOK_NAMES: OnceLock<Vec<ConstVal>> = OnceLock::new();
+    static MATERIAL_NAMES: OnceLock<Vec<ConstVal>> = OnceLock::new();
+    let (facet, values) = match name {
+        "look_preset" => (&LOOK, &LOOK_NAMES),
+        "material_preset" => (&MATERIAL, &MATERIAL_NAMES),
+        _ => return Some(schema),
+    };
+    Some(facet.get_or_init(|| {
+        let extra = crate::preset_pack::names(name);
+        if extra.is_empty() {
+            return *schema;
+        }
+        let combined = values.get_or_init(|| {
+            let mut all = schema.enum_vals.expect("preset enum").to_vec();
+            all.extend(extra.into_iter().map(ConstVal::Str));
+            all
+        });
+        SchemaSpec {
+            enum_vals: Some(combined),
+            ..*schema
+        }
+    }))
 }
 
 pub fn find_domain(id: &str) -> Option<&'static DomainSpec> {

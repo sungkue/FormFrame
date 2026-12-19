@@ -24,8 +24,8 @@ fn frontage(count: usize, seed: u32) -> R<Vec<u8>> {
         <rule in="S/S" out="*/W"/>
       </all>
     </sequence>"#;
-    let assets = mjcore::Assets::new(std::path::Path::new("."));
-    let mut program = mjcore::Program::load(PLAN, [10, count, 1], &assets)?;
+    let assets = crate::mjcore::Assets::new(std::path::Path::new("."));
+    let mut program = crate::mjcore::Program::load(PLAN, [10, count, 1], &assets)?;
     // Each repair pass settles one more row, so six lots need at most five.
     // Mix before the signed RNG takes abs, which otherwise aliases ±seed.
     let mixed = (seed ^ (seed >> 16)).wrapping_mul(0x7feb352d);

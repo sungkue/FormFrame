@@ -92,10 +92,7 @@ impl CustomUniformVal {
 /// `material_overrides[].preset` name -> `description` and the override `fields` it stands for.
 pub(crate) fn material_presets() -> &'static J {
     static PRESETS: std::sync::OnceLock<J> = std::sync::OnceLock::new();
-    PRESETS.get_or_init(|| {
-        parse(include_bytes!("material_presets.json"))
-            .expect("embedded material_presets.json must parse")
-    })
+    PRESETS.get_or_init(|| crate::preset_pack::merged("material_preset"))
 }
 pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
     let mut chars = name.chars();
@@ -651,6 +648,7 @@ impl Finish {
     fn update(&mut self, j: &J) -> R<()> {
         if j["preset"] != J::Null {
             // A preset is a set of ordinary override fields; the rule's own fields merge over them.
+            crate::preset_pack::check()?;
             let preset = &material_presets()[j["preset"].s()?];
             if *preset == J::Null {
                 return fail("unknown material preset; run: formframe tool preset material");

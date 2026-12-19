@@ -51,13 +51,13 @@
 - `src/ops.rs` — Thin dispatch/lookup shim over `crate::spec::OPS` (`ops::lookup` resolves a name to a built-in `OpSpec` row or a registered extension op for dispatch, validation, discovery, and batch planning), plus top-level path fields and manifest relative-path resolution.
 - `src/validate.rs` + `src/bind.rs` — Precompiled zero-parse schema-driven request validation (`additionalProperties: false` directly from `src/spec/` without parsing `job.schema.json` at runtime) and preflight input checks / typed binding helpers.
 - [Server](../src/server.rs) handles shared IPC, concurrent jobs, per-path model loading and LRU eviction. Idle expiry is opt-in. The startup lock only covers cold starts.
-- `src/autostart.rs` — Detached daemon spawning + readiness synchronization (`CreateProcessW` + Win32 Event on Windows; `setsid` + marker file on Unix/macOS).
+- `src/pal/autostart.rs` — Detached daemon spawning + readiness synchronization (`CreateProcessW` + Win32 Event on Windows; `setsid` + marker file on Unix/macOS).
 - `src/jobs.rs` — Non-blocking async job queue, `job-wait` (`any: true`), cancellation cleanup, bounded history (`1,024..=4,096`).
 - `src/batch.rs` + `src/batch/sha256.rs` — DAG-parallel batch execution, `@step_id` substitution, `only_if_pass`, atomic receipts, and zero-dep pure-Rust NIST SHA-256 content hashing.
 
 ### B. Procedural Modeling, Mesh Processing & Assembly
 - `src/modeler/` — Built-in `make-model` procedural modeler: `.mm` script interpreter, CSG booleans, built-in generators (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`), automatic UV atlas packing, embedded surface/foliage credits (`src/modeler/surfaces/SOURCES.md`), and 4-view preview PNG (`formframe make-model spec`).
-- `mjcore/` — In-tree zero-dependency path crate (`mjcore v0.1.0`, `publish = false`, `AGPL-3.0-or-later`, MIT MarkovJunior attribution in `mjcore/LICENSE-MarkovJunior`) powering native `layout: "rules"` spatial rules.
+- `src/mjcore/` — In-tree interpreter shared with the standalone harness in `mjcore/` (`AGPL-3.0-or-later`, MIT MarkovJunior attribution in `src/mjcore/LICENSE-MarkovJunior`) powering native `layout: "rules"` spatial rules.
 - `src/model.rs`, `src/buffers.rs`, `src/surface.rs`, `src/assemble.rs` — glTF 2.0 / GLB loader & packer, BVH/surface helpers, rigid bone attachment, and weight-transfer apparel skinning.
 - `src/inspect.rs` — `inspect` reporting on a `Model` (full, lightweight, compact and header-only fast path), including the rig map and mesh health summaries.
 - `src/img_decode.rs` — Image decoding for glTF textures, including JPEG.
@@ -78,13 +78,13 @@
 - `src/environment.rs` — Log-polar procedural `terrain` heightfield builder with baked long-range sun shadows, and seeded `instances` scatter/transform loader.
 - `src/shell.rs` — Shell texture diagnostics, exports and renderer selection.
 - `src/gpu/mod.rs` — GPU backend selection and capabilities.
-- `src/gpu/wgl.rs` — Windows OpenGL context and capability probing.
-- `src/gpu/egl.rs` — Linux EGL context and capability probing.
-- `src/gpu/stub.rs` — Unsupported-platform GPU backend.
+- `src/pal/wgl.rs` — Windows OpenGL context and capability probing.
+- `src/pal/egl.rs` — Linux EGL context and capability probing.
+- `src/pal/stub.rs` — Unsupported-platform GPU backend.
 - `src/gpu/pipeline.rs` — OpenGL rendering pipeline and resources; `render_frame_inner` builds one `FrameCtx` per frame and calls the passes in order.
 - `src/gpu/pipeline/{lighting,geometry,overlay,post,readback}.rs` — One function per render pass: shadow and local-light setup, backdrop / opaque / blend geometry, extension, fluid, ghost and VFX overlays, resolve and post chain, PBO readback.
 - `src/gpu/shaders.rs` — OpenGL shader sources.
-- `src/gpu/gl.rs` — OpenGL types, constants and dynamically loaded functions.
+- `src/pal/gl.rs` — OpenGL types, constants and dynamically loaded functions.
 - `src/gpu/shell.rs` — GPU shell rendering.
 - `src/gpu/resident_cache.rs`, `src/gpu/shader_cache.rs`, `src/gpu/volumetric_upscale.rs` — GPU asset residency, GLSL program caching and depth-aware volumetric upsampling.
 - `src/shot_beats.rs`, `src/shot_world.rs`, `src/shot/frame_probe.rs` — Actor beat timelines (IK and look goals), world continuity (material keys, proximity triggers, state in/out), `probe_json` per-frame JSONL diagnostics and the first-frame `result.probe` verdict (`intent_allow` exempts codes).
@@ -115,7 +115,38 @@ A separate binary depends on the public `formframe` library, fills `ExtensionReg
 
 The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GPU shots. The [renderer selector](../src/shot/renderer.rs) controls how long a job waits and when it falls back to CPU. Explicit `gpu`, `custom_shader` and `screen_shaders` require a usable GPU. A `shot` records `renderer_fallback` when applicable. Inspect `formframe tool describe --op shot --fields renderer --json`.
 
+#### Extension boundaries
+
+**Zone A** exposes Rust hooks through `formframe::ext`. Compare `formframe::EXT_API_VERSION` (1) at build time. This version describes the source API. Rust dynamic-library ABI compatibility is outside its scope. Registered operators appear in `tool index --json`, including operators in extension-defined domains.
+
+**Zone B** runs optional tools in separate processes. Set paths in the environment that starts the daemon. A running daemon retains its launch environment. Check the JSON error and hint for setup or compatibility failures.
+
+| Worker | Configuration |
+| --- | --- |
+| FFmpeg / FFprobe | `FORMFRAME_FFMPEG` and `FORMFRAME_FFPROBE` select executables. The probe override takes priority over the sibling lookup. Check both with `-version`. |
+| Path tracing | `FORMFRAME_PATH_DIR` selects the worker directory. Check `formframe path --runtime`. |
+| NeDO | `FORMFRAME_NEDO_HOME` selects the NeDO installation with its Python environment. |
+| Instant Meshes | Job `tool_path` takes priority over `FORMFRAME_INSTANT_MESHES`, then the installation default. |
+
+**Zone C** loads data without recompiling. Set `FORMFRAME_PRESETS_DIR` to an absolute directory containing regular JSON files (up to 4 MiB each). Files are read in filename order, once per process, without descending into subdirectories or following symlinks. For example, save this as `studio.json`.
+
+```json
+{
+  "look_preset": {
+    "warm_studio": {"description": "Bright studio", "defaults": {"exposure": 1.25, "lighting": "studio"}}
+  },
+  "material_preset": {
+    "brushed_metal": {"fields": {"metallic": 0.9, "roughness": 0.35}}
+  }
+}
+```
+
+Inspect with `formframe tool preset look warm_studio --json` and `formframe tool preset material brushed_metal --json`. Use `"look_preset":"warm_studio"` and `"material_overrides":[{"match":"*","preset":"brushed_metal"}]` in a shot. Explicit job values win. Either family may be omitted. Names must be unique within their family, including built-ins, with 1 to 96 ASCII letters, digits, underscores or hyphens. The optional description is text. The [field allowlist](../src/preset_pack.rs) limits packs to declarative film and material parameters, including built-in shader names. The compiled shot and material schemas validate the values. Scripts, shader source, job inputs and recursive preset references are excluded. An invalid file rejects the whole pack.
+
+Start a new CLI process after editing files. The merged pack content participates in daemon identity. Batch and frame reuse hash referenced definitions in sorted order with SHA-256. Whitespace, JSON object key order and unrelated presets do not change the job signature.
+
 ### E. System & Scheduling Layer
+- `src/pal/` owns native IPC, launch, resource limits, spool files, glyph rasterization, digest acceleration, path comparisons, sidecar platform selection and GL context bindings. Unix socket paths must fit in 103 bytes plus NUL. Windows job assignment error 5 leaves worker limits active and reports the missing job cap in `metrics.warnings`. The fallback text renderer warns when non-ASCII chapters require unavailable glyphs.
 - `src/media.rs` — FFmpeg and FFprobe selection, encoder discovery, H.264 policy and the filter file flag.
 - `src/sound/` — Native audio synthesis and mixing. Inspect `formframe tool index --op sound --with-result --json` for the job interface.
 - `src/parallel.rs` — Elastic work-stealing pool (`enter_job`, fair-share permits, mid-pass `should_yield_worker`) + ordered parallel map.
@@ -163,7 +194,7 @@ The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GP
 
 ### Dependencies and test boundaries
 
-The Rust package has zero external `crates.io` dependencies; its only Cargo dependency is the in-tree zero-dependency path crate `mjcore = { path = "mjcore" }` (`mjcore v0.1.0`, `publish = false`, `layout: "rules"`), keeping builds 100% `--offline`. Built-in procedural modeling (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`) lives in `src/modeler/`; `src/bin/ff-path.rs` exports scenes for the optional isolated `pathtrace` runtime. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. External runtime tools run strictly as isolated user-installed OS subprocesses: FFmpeg/FFprobe (`PATH` or `FORMFRAME_FFMPEG`), optional [Instant Meshes](../src/retopo.rs) (`retopo` `mode: "instant_meshes"`, `tool_path` or `<root>/tools/instant_meshes/Instant Meshes[.exe]`), optional NeDO CUDA cloth worker (`FORMFRAME_NEDO_HOME` / `~/.formframe/nedo-home.txt`), and optional `pathtrace` OptiX/Metal worker (`FORMFRAME_PATH_DIR`). The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
+The Rust package has zero Cargo dependencies and builds 100% `--offline`. The `layout: "rules"` interpreter is a source module. Built-in procedural modeling (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`) lives in `src/modeler/`; `src/bin/ff-path.rs` exports scenes for the optional isolated `pathtrace` runtime. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. External runtime tools run strictly as isolated user-installed OS subprocesses: FFmpeg/FFprobe (`PATH` or `FORMFRAME_FFMPEG`), optional [Instant Meshes](../src/retopo.rs) (`retopo` `mode: "instant_meshes"`, `tool_path` or `<root>/tools/instant_meshes/Instant Meshes[.exe]`), optional NeDO CUDA cloth worker (`FORMFRAME_NEDO_HOME` / `~/.formframe/nedo-home.txt`), and optional `pathtrace` OptiX/Metal worker (`FORMFRAME_PATH_DIR`). The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
 
 The schema defines the accepted job fields. Operation metadata describes what runs. The effective operation list supplies the index, domain cards, search, domain schemas and template list. Preserve the existing domain IDs and payload limits. When adding a domain, compare names and coverage against the schema. A count alone misses a duplicate paired with an omission.
 

@@ -1,5 +1,5 @@
-use super::GpuCaps;
 use super::gl::{GL_MAX_COLOR_ATTACHMENTS, GL_MAX_TEXTURE_SIZE, GL_RENDERER, GL_VERSION, Gl};
+use crate::gpu::GpuCaps;
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 
@@ -39,6 +39,7 @@ struct PixelFormatDescriptor {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: Win32 system ABI with pointer-sized handles and borrowed C arguments.
 unsafe extern "system" {
     fn LoadLibraryA(name: *const c_char) -> Hmodule;
     fn FreeLibrary(module: Hmodule) -> i32;
@@ -46,6 +47,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "user32")]
+// SAFETY: Win32 system ABI with pointer-sized handles and borrowed C arguments.
 unsafe extern "system" {
     fn CreateWindowExA(
         ex_style: u32,
@@ -67,12 +69,13 @@ unsafe extern "system" {
 }
 
 #[link(name = "gdi32")]
+// SAFETY: Win32 system ABI with pointer-sized handles and borrowed C arguments.
 unsafe extern "system" {
     fn ChoosePixelFormat(hdc: Hdc, ppfd: *const PixelFormatDescriptor) -> i32;
     fn SetPixelFormat(hdc: Hdc, format: i32, ppfd: *const PixelFormatDescriptor) -> i32;
 }
 
-pub(super) struct PlatformContext {
+pub(crate) struct PlatformContext {
     opengl32: Hmodule,
     hwnd: Hwnd,
     hdc: Hdc,
@@ -83,6 +86,7 @@ pub(super) struct PlatformContext {
 
 impl Drop for PlatformContext {
     fn drop(&mut self) {
+        // SAFETY: this thread owns the HGLRC, DC and window. Release them before unloading WGL.
         unsafe {
             (self.wgl_make_current)(null_mut(), null_mut());
             if !self.hglrc.is_null() {
@@ -101,7 +105,14 @@ impl Drop for PlatformContext {
     }
 }
 
-pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String> {
+// Some WGL drivers return small integers or -1 for unsupported procedures.
+fn invalid_wgl_proc(p: *const c_void) -> bool {
+    matches!(p as usize, 0..=3 | usize::MAX)
+}
+
+pub(crate) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String> {
+    // SAFETY: symbol names are NUL-terminated and checked addresses match WGL system signatures.
+    // Successful handles transfer to the thread-local guard, keeping the DLL loaded for GL calls.
     unsafe {
         let opengl32 = LoadLibraryA(c"opengl32.dll".as_ptr());
         if opengl32.is_null() {
@@ -216,7 +227,7 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
         }
 
         let create_attribs_ptr = wgl_get_proc_address(c"wglCreateContextAttribsARB".as_ptr());
-        if create_attribs_ptr.is_null() {
+        if invalid_wgl_proc(create_attribs_ptr) {
             wgl_make_current(null_mut(), null_mut());
             wgl_delete_context(dummy);
             ReleaseDC(hwnd, hdc);
@@ -276,8 +287,7 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
                 return null();
             };
             let p = wgl_get_proc_address(c.as_ptr());
-            let bad = p.is_null() || matches!(p as usize, 1..=3) || p as isize == -1;
-            if bad {
+            if invalid_wgl_proc(p) {
                 GetProcAddress(opengl32, c.as_ptr())
             } else {
                 p
@@ -310,5 +320,18 @@ pub(super) fn create_context() -> Result<(Gl, GpuCaps, PlatformContext), String>
             depth_mode: gl.depth_mode(),
         };
         Ok((gl, caps, guard))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_wgl_failure_sentinels_before_casting() {
+        for address in [0, 1, 2, 3, usize::MAX] {
+            assert!(invalid_wgl_proc(std::ptr::without_provenance(address)));
+        }
+        assert!(!invalid_wgl_proc(create_context as *const c_void));
     }
 }

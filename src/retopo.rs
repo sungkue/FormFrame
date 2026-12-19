@@ -1275,12 +1275,6 @@ fn pack_uniform_uv_atlas(items: &mut [(&mut Geometry, M)]) {
 // Instant Meshes does the remesh; skin weights and attributes move to the nearest source vertex.
 fn instant_meshes(g: &mut Geometry, j: &J, target: usize, dst: &Path) -> R<()> {
     let path = tool_path(j)?;
-    if !path.is_file() {
-        return fail(&format!(
-            "install Instant Meshes at {} or set tool_path",
-            path.display()
-        ));
-    }
     let mut objfile = crate::Output::staged(dst.with_extension("input.obj").as_path(), "obj")?;
     {
         let mut w = std::io::BufWriter::new(&mut objfile.file);
@@ -1307,12 +1301,22 @@ fn instant_meshes(g: &mut Geometry, j: &J, target: usize, dst: &Path) -> R<()> {
             .arg(&remeshed.tmp)
             .arg(&objfile.tmp)
             .stdin(Stdio::null()),
-    )?;
+    )
+    .or_else(|e| {
+        if e.is::<std::io::Error>() {
+            crate::fail_hint(format!("Instant Meshes launch failed: {e}"), INSTANT_HINT)
+        } else {
+            Err(e)
+        }
+    })?;
     if !result.status.success() {
-        return fail(&format!(
-            "Instant Meshes failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        ));
+        return crate::fail_hint(
+            format!(
+                "Instant Meshes failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ),
+            INSTANT_HINT,
+        );
     }
     let (p, f) = read_obj(&std::fs::read_to_string(&remeshed.tmp)?)?;
     if f.is_empty() {
@@ -1459,8 +1463,12 @@ pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
     doc["bufferViews"] = J::Arr(views);
     Ok(bytes)
 }
+const INSTANT_HINT: &str = "Set tool_path or FORMFRAME_INSTANT_MESHES to a compatible Instant Meshes executable and verify tool_args.";
+
 pub fn tool_path(j: &J) -> R<PathBuf> {
-    Ok(if let Ok(p) = j["tool_path"].s() {
+    let path = if let Ok(p) = j["tool_path"].s() {
+        PathBuf::from(p)
+    } else if let Some(p) = std::env::var_os("FORMFRAME_INSTANT_MESHES") {
         PathBuf::from(p)
     } else {
         // `<root>/bin/formframe` installs and `<root>/target/<profile>/formframe` builds share `<root>/tools`
@@ -1474,13 +1482,33 @@ pub fn tool_path(j: &J) -> R<PathBuf> {
         } else {
             base
         };
-        root.join("tools").join(if cfg!(windows) {
-            "instant_meshes/Instant Meshes.exe"
-        } else {
-            "instant_meshes/Instant Meshes"
-        })
-    })
+        root.join("tools/instant_meshes")
+            .join(format!("Instant Meshes{}", std::env::consts::EXE_SUFFIX))
+    };
+    if !path.is_file() {
+        return crate::fail_hint(
+            format!(
+                "install Instant Meshes at {} or set tool_path",
+                path.display()
+            ),
+            INSTANT_HINT,
+        );
+    }
+    Ok(path)
 }
+
+#[test]
+fn missing_explicit_tool_never_falls_back() {
+    let job = crate::json::obj([("tool_path", crate::json::st(""))]);
+    let err = tool_path(&job).unwrap_err();
+    assert!(
+        err.downcast_ref::<crate::HintError>()
+            .unwrap()
+            .hint
+            .contains("FORMFRAME_INSTANT_MESHES")
+    );
+}
+
 fn mesh_bone_axes(m: &Model, mesh: &Mesh, ws: &[crate::math::M]) -> BTreeMap<usize, V> {
     let mut children = vec![Vec::<usize>::new(); m.names.len()];
     for (idx, p) in m.parent.iter().enumerate() {

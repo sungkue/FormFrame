@@ -19,6 +19,7 @@ pub(super) fn upload_env_mips(gl: &Gl, shot: &mut ActiveShot, input: &GpuFrameIn
         {
             gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
             for (lvl, (lw, lh, px)) in levels.iter().enumerate() {
+                // SAFETY: Each mip supplies lw * lh tightly packed RGB float triples for the duration of upload.
                 unsafe {
                     gl.tex_image_2d(
                         GL_TEXTURE_2D,

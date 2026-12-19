@@ -58,8 +58,8 @@ impl DepositField {
                 <rule in="B" out="W" values="W" sum="1..6" p="0.5"/>
             </convolution>
         </sequence>"#;
-        let assets = mjcore::Assets::new(Path::new("."));
-        let mut program = mjcore::Program::load(xml, [Self::N; 3], &assets)?;
+        let assets = crate::mjcore::Assets::new(Path::new("."));
+        let mut program = crate::mjcore::Program::load(xml, [Self::N; 3], &assets)?;
         Ok(Self(program.run(seed, 5, false)?.grid.state.clone()))
     }
 

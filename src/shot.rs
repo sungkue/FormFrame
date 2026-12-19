@@ -3700,8 +3700,9 @@ impl Movie {
         crate::system::check_canceled()?;
         // a stale cached hardware encoder must not fail every later run
         crate::media::invalidate_encoder_cache(self.profile);
-        fail(
+        crate::fail_hint(
             "shot encoding failed; check codec and audio availability (encoder cache cleared, retry re-probes)",
+            crate::media::FF_HINT,
         )
     }
     fn open(
@@ -3789,7 +3790,8 @@ impl Movie {
             .args(["-threads", "1", "-pix_fmt", "yuv420p", "-f", "mp4", "-y"])
             .arg(&out.tmp)
             .stdin(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(crate::media::launch_error)?;
         let mut movie = Self {
             child,
             out: Some(out),

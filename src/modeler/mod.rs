@@ -433,34 +433,7 @@ fn preview_path_from_job(job: &J) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Compare existing inputs and not-yet-created outputs through the nearest existing ancestor.
-fn path_key(p: &std::path::Path) -> R<std::path::PathBuf> {
-    let absolute = std::path::absolute(p)?;
-    // Canonicalizing a Windows named pipe connects to the sole script reader's endpoint.
-    #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = absolute.components().next()
-        && let std::path::Prefix::DeviceNS(name) | std::path::Prefix::Verbatim(name) = prefix.kind()
-        && name.eq_ignore_ascii_case("pipe")
-    {
-        return Ok(absolute);
-    }
-    for base in absolute.ancestors() {
-        if let Ok(mut key) = base.canonicalize() {
-            for part in absolute.strip_prefix(base)?.components() {
-                if part == std::path::Component::ParentDir {
-                    key.pop();
-                } else {
-                    key.push(part);
-                }
-            }
-            #[cfg(windows)]
-            let key = std::path::PathBuf::from(key.to_string_lossy().to_lowercase());
-            return Ok(key);
-        }
-    }
-    Ok(absolute)
-}
-
+use crate::pal::paths::canonical_key as path_key;
 pub(crate) fn check_outputs(job: &J) -> R<()> {
     check_outputs_with_report(job, None)
 }

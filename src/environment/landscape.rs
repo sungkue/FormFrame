@@ -28,8 +28,8 @@ pub(super) struct Landscape {
 impl Landscape {
     pub(super) fn build(seed: f64) -> Result<Self, String> {
         let mut rng = SplitMix::new(seed.to_bits());
-        let assets = mjcore::Assets::new(std::path::Path::new("."));
-        let mut program = mjcore::Program::load(DRAINAGE, [N, N, 1], &assets)?;
+        let assets = crate::mjcore::Assets::new(std::path::Path::new("."));
+        let mut program = crate::mjcore::Program::load(DRAINAGE, [N, N, 1], &assets)?;
         let channels = &program.run(rng.next_u64() as i32, 384, false)?.grid.state;
         let warp = 150. * rng.f64() + 1.;
         Ok(Self::banks(channels, warp))
@@ -167,8 +167,8 @@ fn watershed_is_seeded_and_open() {
 
 #[test]
 fn tributaries_branch_without_joining_neighbouring_basins() {
-    let assets = mjcore::Assets::new(std::path::Path::new("."));
-    let mut p = mjcore::Program::load(DRAINAGE, [N, N, 1], &assets).unwrap();
+    let assets = crate::mjcore::Assets::new(std::path::Path::new("."));
+    let mut p = crate::mjcore::Program::load(DRAINAGE, [N, N, 1], &assets).unwrap();
     for seed in 0..64 {
         let g = &p.run(seed, 384, false).unwrap().grid.state;
         let banks = Landscape::banks(g, seed as f64);

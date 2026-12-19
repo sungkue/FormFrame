@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-FormFrame is written in pure Rust with **zero external `crates.io` dependencies** (its sole Cargo dependency is the in-tree zero-dependency path crate `mjcore = { path = "mjcore" }`, enabling 100% `--offline` builds) and is dual-licensed under the [GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE) and a [Commercial License](LICENSE-COMMERCIAL.md). Generated outputs (3D meshes/GLB, baked textures, rendered images/videos, motion & camera tracks) are not covered by AGPL-3.0 (see [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)), and external contributions are governed by [`CLA.md`](CLA.md).
+FormFrame is written in pure Rust with **zero external `crates.io` dependencies** (the `mjcore` interpreter is compiled as a source module, enabling 100% `--offline` builds) and is dual-licensed under the [GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE) and a [Commercial License](LICENSE-COMMERCIAL.md). Generated outputs (3D meshes/GLB, baked textures, rendered images/videos, motion & camera tracks) are not covered by AGPL-3.0 (see [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)), and external contributions are governed by [`CLA.md`](CLA.md).
 
 ## Subprocess Isolation Boundary & External Runtime Tools (Not Bundled)
 
@@ -15,7 +15,7 @@ The legacy `src/forma.rs`, `op: "forma"`, and bundled GPL-3.0 binary `tools/form
 
 ## In-Tree Procedural Rules & Surface Assets
 
-- **`mjcore` (in-tree path crate, `mjcore/Cargo.toml`, `publish = false`, `AGPL-3.0-or-later`)**: Zero-dependency procedural spatial-rule engine (`layout: "rules"`) adapted from MIT-licensed **MarkovJunior** (Copyright (c) 2022 Maxim Gumin). Full MIT license text is retained in [`mjcore/LICENSE-MarkovJunior`](mjcore/LICENSE-MarkovJunior).
+- **`mjcore` (in-tree module, `src/mjcore/`, `AGPL-3.0-or-later`)**: Zero-dependency procedural spatial-rule engine (`layout: "rules"`) adapted from MIT-licensed **MarkovJunior** (Copyright (c) 2022 Maxim Gumin). Full MIT license text is retained in [`src/mjcore/LICENSE-MarkovJunior`](src/mjcore/LICENSE-MarkovJunior).
 - **Embedded Surface Maps & Foliage Profiles (`src/modeler/surfaces/SOURCES.md`)**:
   - **Poly Haven (CC0)**: `dark_wood`, `concrete_wall_007`, `grey_roof_tiles`, `metal_plate_02`, `japanese_cedar_bark` (including resampled `cedar_height.raw`), `white_plaster_02`, and `rock_boulder_cracked`.
   - **Eli Willard / Iowa Forestry Media Library (CC-BY 4.0)**: Leaf blade silhouette profiles derived from *Quercus robur* (`Scan01_Back`) and *Celtis occidentalis* (`front_01`). Retain the attribution in [`src/modeler/surfaces/SOURCES.md`](src/modeler/surfaces/SOURCES.md) when redistributing the profiles or generated foliage.

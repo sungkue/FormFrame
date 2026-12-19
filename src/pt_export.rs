@@ -968,13 +968,16 @@ fn path_overrides_validate_types_and_ranges() {
     }
 }
 
+const PATH_HINT: &str = "Set FORMFRAME_PATH_DIR to a complete worker package matching this CLI and check its Python environment with formframe guide.";
+
 // Resolve from the executable, never from the untrusted scene or working directory.
 fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = override_dir {
         if dir.is_empty() {
-            return fail(
+            return crate::fail_hint(
                 "FORMFRAME_PATH_DIR is empty. Unset it or select a complete Path runtime.",
+                PATH_HINT,
             );
         }
         dirs.push(std::path::PathBuf::from(dir));
@@ -997,11 +1000,6 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
             }
         }
     }
-    let platform = if cfg!(target_os = "macos") {
-        ["ff-path", "worker-metal", "path.metal"]
-    } else {
-        ["ff-path.exe", "worker.exe", "device.ptx"]
-    };
     let mut problems = Vec::new();
     for dir in dirs {
         let missing: Vec<_> = [
@@ -1015,7 +1013,7 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
             "workspace.py",
         ]
         .into_iter()
-        .chain(platform)
+        .chain(crate::pal::sidecar::PATH_FILES)
         .filter(|name| !dir.join(name).is_file())
         .collect();
         if missing.is_empty() {
@@ -1023,10 +1021,13 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
         }
         problems.push(format!("{} missing {}", dir.display(), missing.join(", ")));
     }
-    fail(&format!(
-        "path: no complete worker package. {}. Set FORMFRAME_PATH_DIR to a matching runtime or run formframe guide.",
-        problems.join(". ")
-    ))
+    crate::fail_hint(
+        format!(
+            "path: no complete worker package. {}. Set FORMFRAME_PATH_DIR to a matching runtime or run formframe guide.",
+            problems.join(". ")
+        ),
+        PATH_HINT,
+    )
 }
 
 #[test]
@@ -1035,6 +1036,12 @@ fn explicit_path_runtime_never_falls_back() {
     let absent = bin.join(format!("ff-absent-{}", std::process::id()));
     let err = path_runtime(&bin, Some(absent.into_os_string())).unwrap_err();
     assert!(err.to_string().contains("render.py"));
+    assert!(
+        err.downcast_ref::<crate::HintError>()
+            .unwrap()
+            .hint
+            .contains("FORMFRAME_PATH_DIR")
+    );
     assert!(path_runtime(&bin, Some("".into())).is_err());
 }
 
@@ -1077,23 +1084,19 @@ pub(crate) fn command(args: &[String]) -> R<()> {
         return Ok(());
     }
     let script = dir.join("render.py");
-    #[cfg(target_os = "macos")]
-    let python = {
-        let venv = dir.join(".venv/bin/python3");
-        if venv.is_file() {
-            venv
-        } else {
-            "python3".into()
-        }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let python = "python";
-    let status = std::process::Command::new(python)
+    let status = crate::pal::sidecar::path_python(&dir)
         .arg(script)
         .args(args)
-        .status()?;
-    if !status.success() {
-        return fail("path rendering failed; no preview substituted");
+        .status();
+    match status {
+        Ok(s) if s.success() => (),
+        Ok(s) => {
+            return crate::fail_hint(
+                format!("path rendering failed; no preview substituted ({s})"),
+                PATH_HINT,
+            );
+        }
+        Err(e) => return crate::fail_hint(format!("path Python launch failed: {e}"), PATH_HINT),
     }
     Ok(())
 }

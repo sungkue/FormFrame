@@ -805,6 +805,7 @@ impl Targets {
     ) -> GLuint {
         let t = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, t);
+        // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
         unsafe { gl.tex_image_2d(GL_TEXTURE_2D, 0, internal, w, h, format, ty, null()) };
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
@@ -1015,6 +1016,7 @@ impl Targets {
         let fbo = gl.gen_framebuffer();
         let tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, tex);
+        // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
         unsafe {
             gl.tex_image_3d(
                 GL_TEXTURE_2D_ARRAY,
@@ -1491,6 +1493,7 @@ impl WorkerState {
     fn upload_rgba_tex(gl: &Gl, w: usize, h: usize, rgba: &[u8], wrap: [usize; 2]) -> GLuint {
         let tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, tex);
+        // SAFETY: The decoded RGBA8 slice contains four bytes per pixel and lives through the upload.
         unsafe {
             gl.tex_image_2d(
                 GL_TEXTURE_2D,
@@ -1697,6 +1700,7 @@ impl WorkerState {
         let data = generate_cloud_noise_3d();
         let tex = self.gl.gen_texture();
         self.gl.bind_texture(GL_TEXTURE_3D, tex);
+        // SAFETY: The noise generator fills every voxel with four bytes in the requested cubic volume.
         unsafe {
             self.gl.tex_image_3d(
                 GL_TEXTURE_3D,
@@ -1929,6 +1933,7 @@ impl WorkerState {
         let backdrop_tex = if let Some((bw, bh, ref data)) = setup.film.backdrop_rgba {
             let t = self.gl.gen_texture();
             self.gl.bind_texture(GL_TEXTURE_2D, t);
+            // SAFETY: The backdrop holds bw * bh contiguous RGB float triples and remains live through upload.
             unsafe {
                 self.gl.tex_image_2d(
                     GL_TEXTURE_2D,

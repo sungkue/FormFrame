@@ -5,9 +5,7 @@ use std::{borrow::Cow, sync::OnceLock};
 /// `shot_defaults` (filled the same way, only when `op` is `shot`).
 pub(crate) fn look_presets() -> &'static J {
     static PRESETS: OnceLock<J> = OnceLock::new();
-    PRESETS.get_or_init(|| {
-        parse(include_bytes!("look_presets.json")).expect("embedded look_presets.json must parse")
-    })
+    PRESETS.get_or_init(|| crate::preset_pack::merged("look_preset"))
 }
 
 pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
@@ -20,6 +18,7 @@ pub(crate) fn fill_look_preset(j: &mut Cow<'_, J>) -> R<()> {
     if j["look_preset"] == J::Null {
         return Ok(());
     }
+    crate::preset_pack::check()?;
     let preset = &look_presets()[j["look_preset"].s()?];
     if *preset == J::Null {
         return fail("unknown look_preset; check tool describe");

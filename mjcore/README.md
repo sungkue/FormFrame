@@ -1,6 +1,6 @@
 # mjcore
 
-Native Rust interpreter for the procedural rules from [MarkovJunior](https://github.com/mxgmn/MarkovJunior/tree/42aaf24bcf54ae164fba49c0a59348297904a676), adapted from the MIT-licensed original by Maxim Gumin. Keep LICENSE-MarkovJunior with distributions. The FormFrame integration, including the image decoder adapted from FormFrame, follows the parent project license. No third-party Rust crates or CLR are required. Upstream models and art are not bundled. Check the attributions in the original repository for individual examples.
+Native Rust interpreter for the procedural rules from [MarkovJunior](https://github.com/mxgmn/MarkovJunior/tree/42aaf24bcf54ae164fba49c0a59348297904a676), adapted from the MIT-licensed original by Maxim Gumin. Keep [LICENSE-MarkovJunior](../src/mjcore/LICENSE-MarkovJunior) with distributions. The FormFrame integration, including the image decoder adapted from FormFrame, follows the parent project license. No third-party Rust crates or CLR are required. Upstream models and art are not bundled. Check the attributions in the original repository for individual examples.
 
 ## Use
 

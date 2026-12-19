@@ -98,6 +98,7 @@ pub(super) fn fluid_pass(f: &FrameCtx, progs: &mut Programs) -> R<()> {
             } else {
                 (GL_RG32F, GL_RG, fl.gas_rg.as_ptr().cast())
             };
+            // SAFETY: The length checks above guarantee gas_n squared RG or RGBA float vectors.
             unsafe {
                 gl.tex_image_2d(
                     GL_TEXTURE_2D,

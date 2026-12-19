@@ -16,8 +16,8 @@ pub(super) struct Forest(Vec<u8>);
 impl Forest {
     pub(super) fn build(seed: f64) -> Result<Self, String> {
         let mut rng = super::SplitMix::new(seed.to_bits() ^ 0x4341_4e4f_5059);
-        let assets = mjcore::Assets::new(std::path::Path::new("."));
-        let mut program = mjcore::Program::load(STANDS, [SIDE, SIDE, 1], &assets)?;
+        let assets = crate::mjcore::Assets::new(std::path::Path::new("."));
+        let mut program = crate::mjcore::Program::load(STANDS, [SIDE, SIDE, 1], &assets)?;
         let ctx = program.run(rng.next_u64() as i32, 8, false)?;
         Ok(Self(ctx.grid.state.clone()))
     }

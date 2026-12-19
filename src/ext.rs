@@ -23,6 +23,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+/// Source compatibility level of the statically linked Rust hooks.
+/// Increment on breaking changes. Independent of the JSON schema version.
+pub const EXT_API_VERSION: u32 = 1;
+
 /// Contact for availability and module licensing.
 pub const PRO_PURCHASE: &str = "skue1004@gmail.com (FormFrame commercial license inquiry)";
 /// How a bought key is installed; the command exists only in the FormFrame Pro build.
@@ -156,6 +160,7 @@ pub struct PresetSpec {
 #[derive(Clone, Debug)]
 pub struct CustomOpSpec {
     pub op: &'static str,
+    /// A core domain id or a new domain listed after core domains in tool index.
     pub domain: &'static str,
     pub summary: &'static str,
     pub schema: J,

@@ -1217,7 +1217,8 @@ fn compare(
         .arg(&temp.tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(crate::media::launch_error)?;
     if let Err(e) = crate::system::encoder(&enc) {
         let _ = enc.kill();
         let _ = enc.wait();
@@ -1419,7 +1420,7 @@ fn compare(
     );
     let frames = encode?;
     if !status.success() {
-        return fail(&format!("ffmpeg exit {status}"));
+        return crate::fail_hint(format!("ffmpeg exit {status}"), crate::media::FF_HINT);
     }
     temp.finish()?;
     Ok(obj([

@@ -387,7 +387,7 @@ pub struct Gl {
     clip_control: Option<unsafe extern "system" fn(GLenum, GLenum)>,
     uniform_cache: RefCell<HashMap<(GLuint, &'static str), GLint>>,
     dyn_uniform_cache: RefCell<HashMap<(GLuint, String), GLint>>,
-    shader_cache: RefCell<super::shader_cache::ShaderCache>,
+    shader_cache: RefCell<crate::gpu::shader_cache::ShaderCache>,
 }
 
 impl Gl {
@@ -404,6 +404,7 @@ impl Gl {
             if ptr.is_null() {
                 return Err(format!("missing OpenGL symbol: {name}"));
             }
+            // SAFETY: The resolver contract gives a non-null function pointer with the exact ABI of T.
             Ok(unsafe { std::mem::transmute_copy(&ptr) })
         }
         unsafe fn opt_sym<T: Copy>(
@@ -411,8 +412,10 @@ impl Gl {
             name: &str,
         ) -> Option<T> {
             let ptr = get_proc(name);
+            // SAFETY: Only non-null addresses are cast to the matching function type supplied by the loader.
             (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy(&ptr) })
         }
+        // SAFETY: Each symbol is paired with its GL prototype and resolved for the current context.
         let mut gl = unsafe {
             Self {
                 get_error: sym(&mut get_proc, "glGetError")?,
@@ -517,15 +520,17 @@ impl Gl {
                 clip_control: opt_sym(&mut get_proc, "glClipControl"),
                 uniform_cache: RefCell::new(HashMap::new()),
                 dyn_uniform_cache: RefCell::new(HashMap::new()),
-                shader_cache: RefCell::new(super::shader_cache::ShaderCache::default()),
+                shader_cache: RefCell::new(crate::gpu::shader_cache::ShaderCache::default()),
             }
         };
         let mut has_ext = false;
         let mut has_anisotropy = false;
         if let Some(f) = gl.get_stringi {
             for i in 0..gl.get_integer(GL_NUM_EXTENSIONS).max(0) as GLuint {
+                // SAFETY: The index is below GL_NUM_EXTENSIONS and getStringi was resolved.
                 let p = unsafe { f(GL_EXTENSIONS, i) };
                 if !p.is_null() {
+                    // SAFETY: GL owns the non-null NUL-terminated extension string for this context.
                     match unsafe { CStr::from_ptr(p.cast()) }.to_bytes() {
                         b"GL_ARB_clip_control" => has_ext = true,
                         b"GL_EXT_texture_filter_anisotropic"
@@ -581,12 +586,14 @@ impl Gl {
             } else {
                 GL_NEGATIVE_ONE_TO_ONE
             };
+            // SAFETY: Clip control support was checked during load and both arguments are GL enums.
             unsafe { f(GL_LOWER_LEFT, depth) };
         }
     }
 
     /// Copy the currently bound read framebuffer to level zero of the bound 2D texture.
     pub fn copy_frame(&self, internal: GLenum, width: usize, height: usize) {
+        // SAFETY: The bound framebuffer and destination texture are GL objects. No client pointer is read.
         unsafe {
             (self.copy_tex_image_2d)(
                 GL_TEXTURE_2D,
@@ -601,14 +608,17 @@ impl Gl {
         }
     }
     pub fn get_error(&self) -> GLenum {
+        // SAFETY: Current context supplies get_error with the loaded system ABI and by-value arguments.
         unsafe { (self.get_error)() }
     }
     pub fn get_integer(&self, pname: GLenum) -> GLint {
         let mut val = 0;
+        // SAFETY: Scalar state queries used here write one GLint into val.
         unsafe { (self.get_integerv)(pname, &mut val) };
         val
     }
     pub fn get_string(&self, pname: GLenum) -> String {
+        // SAFETY: GL returns null or a context-owned NUL-terminated string copied before context teardown.
         unsafe {
             let p = (self.get_string)(pname);
             if p.is_null() {
@@ -619,62 +629,81 @@ impl Gl {
         }
     }
     pub fn flush(&self) {
+        // SAFETY: Current context supplies flush with the loaded system ABI and by-value arguments.
         unsafe { (self.flush)() };
     }
     pub fn finish(&self) {
+        // SAFETY: Current context supplies finish with the loaded system ABI and by-value arguments.
         unsafe { (self.finish)() };
     }
     pub fn viewport(&self, x: i32, y: i32, w: i32, h: i32) {
+        // SAFETY: Current context supplies viewport with the loaded system ABI and by-value arguments.
         unsafe { (self.viewport)(x, y, w, h) };
     }
     pub fn enable(&self, cap: GLenum) {
+        // SAFETY: Current context supplies enable with the loaded system ABI and by-value arguments.
         unsafe { (self.enable)(cap) };
     }
     pub fn disable(&self, cap: GLenum) {
+        // SAFETY: Current context supplies disable with the loaded system ABI and by-value arguments.
         unsafe { (self.disable)(cap) };
     }
     pub fn depth_func(&self, func: GLenum) {
+        // SAFETY: Current context supplies depth_func with the loaded system ABI and by-value arguments.
         unsafe { (self.depth_func)(func) };
     }
     pub fn depth_mask(&self, write: bool) {
+        // SAFETY: Current context supplies depth_mask with the loaded system ABI and by-value arguments.
         unsafe { (self.depth_mask)(u8::from(write)) };
     }
     pub fn blend_func_separate(&self, srgb: GLenum, drgb: GLenum, sa: GLenum, da: GLenum) {
+        // SAFETY: Current context supplies blend_func_separate with the loaded system ABI and by-value arguments.
         unsafe { (self.blend_func_separate)(srgb, drgb, sa, da) };
     }
     pub fn blend_equation(&self, mode: GLenum) {
+        // SAFETY: Current context supplies blend_equation with the loaded system ABI and by-value arguments.
         unsafe { (self.blend_equation)(mode) };
     }
     pub fn cull_face(&self, mode: GLenum) {
+        // SAFETY: Current context supplies cull_face with the loaded system ABI and by-value arguments.
         unsafe { (self.cull_face)(mode) };
     }
     pub fn front_face(&self, mode: GLenum) {
+        // SAFETY: Current context supplies front_face with the loaded system ABI and by-value arguments.
         unsafe { (self.front_face)(mode) };
     }
     pub fn color_mask(&self, r: bool, g: bool, b: bool, a: bool) {
+        // SAFETY: Current context supplies color_mask with the loaded system ABI and by-value arguments.
         unsafe { (self.color_mask)(u8::from(r), u8::from(g), u8::from(b), u8::from(a)) };
     }
     pub fn pixel_store_i(&self, pname: GLenum, param: GLint) {
+        // SAFETY: Current context supplies pixel_store_i with the loaded system ABI and by-value arguments.
         unsafe { (self.pixel_store_i)(pname, param) };
     }
     pub fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
+        // SAFETY: Current context supplies clear_color with the loaded system ABI and by-value arguments.
         unsafe { (self.clear_color)(r, g, b, a) };
     }
     pub fn clear_depth(&self, depth: f64) {
+        // SAFETY: Current context supplies clear_depth with the loaded system ABI and by-value arguments.
         unsafe { (self.clear_depth)(depth) };
     }
     pub fn clear(&self, mask: GLbitfield) {
+        // SAFETY: Current context supplies clear with the loaded system ABI and by-value arguments.
         unsafe { (self.clear)(mask) };
     }
     pub fn draw_arrays(&self, mode: GLenum, first: GLint, count: GLsizei) {
+        // SAFETY: Current context supplies draw_arrays with the loaded system ABI and by-value arguments.
         unsafe { (self.draw_arrays)(mode, first, count) };
     }
     pub fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
+        // SAFETY: With an element buffer bound, null denotes the first index, not client memory.
         unsafe { (self.draw_elements)(mode, count, GL_UNSIGNED_INT, null()) };
     }
     /// Draws `range` of the bound index buffer, counted in indices.
     pub fn draw_elements_range_u32(&self, mode: GLenum, range: std::ops::Range<usize>) {
         let offset = (range.start * 4) as *const c_void;
+        // SAFETY: The byte offset addresses the bound element buffer in the core profile.
         unsafe { (self.draw_elements)(mode, range.len() as GLsizei, GL_UNSIGNED_INT, offset) };
     }
     pub fn draw_elements_instanced_u32(
@@ -683,31 +712,38 @@ impl Gl {
         count: GLsizei,
         instance_count: GLsizei,
     ) {
+        // SAFETY: Null is byte offset zero in the bound element buffer for all instances.
         unsafe {
             (self.draw_elements_instanced)(mode, count, GL_UNSIGNED_INT, null(), instance_count)
         };
     }
     pub fn draw_buffers(&self, bufs: &[GLenum]) {
+        // SAFETY: GL reads exactly the borrowed slice length of GLenum entries.
         unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
 
     pub fn gen_query(&self) -> GLuint {
         let mut id = 0;
+        // SAFETY: A count of one writes a single object name to the live GLuint.
         unsafe { (self.gen_queries)(1, &mut id) };
         id
     }
     pub fn delete_query(&self, id: GLuint) {
+        // SAFETY: A count of one reads only the borrowed object name.
         unsafe { (self.delete_queries)(1, &id) };
     }
     pub fn begin_query(&self, target: GLenum, id: GLuint) {
+        // SAFETY: Current context supplies begin_query with the loaded system ABI and by-value arguments.
         unsafe { (self.begin_query)(target, id) };
     }
     pub fn end_query(&self, target: GLenum) {
+        // SAFETY: Current context supplies end_query with the loaded system ABI and by-value arguments.
         unsafe { (self.end_query)(target) };
     }
     /// `GL_QUERY_RESULT` of an ended query; waits until the GPU has it.
     pub fn query_result(&self, id: GLuint) -> GLuint {
         let mut val = 0;
+        // SAFETY: GL_QUERY_RESULT writes one GLuint into the live local.
         unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT, &mut val) };
         val
     }
@@ -715,32 +751,39 @@ impl Gl {
     /// shortcut: 32-bit, so a `GL_TIME_ELAPSED` result tops out at 4.29 s; load glGetQueryObjectui64v if one pass can run longer.
     pub fn query_result_if_ready(&self, id: GLuint) -> Option<GLuint> {
         let mut ready = 0;
+        // SAFETY: GL_QUERY_RESULT_AVAILABLE writes one GLuint into the live local.
         unsafe { (self.get_query_object_uiv)(id, GL_QUERY_RESULT_AVAILABLE, &mut ready) };
         (ready != 0).then(|| self.query_result(id))
     }
 
     pub fn gen_buffer(&self) -> GLuint {
         let mut id = 0;
+        // SAFETY: A count of one writes a single object name to the live GLuint.
         unsafe { (self.gen_buffers)(1, &mut id) };
         id
     }
     pub fn delete_buffer(&self, id: GLuint) {
         if id != 0 {
+            // SAFETY: A count of one reads only the borrowed object name.
             unsafe { (self.delete_buffers)(1, &id) };
         }
     }
     pub fn bind_buffer(&self, target: GLenum, id: GLuint) {
+        // SAFETY: Current context supplies bind_buffer with the loaded system ABI and by-value arguments.
         unsafe { (self.bind_buffer)(target, id) };
     }
     pub fn buffer_data_empty(&self, target: GLenum, size: usize, usage: GLenum) {
+        // SAFETY: A null data pointer requests allocation without a client memory read.
         unsafe { (self.buffer_data)(target, size as GLsizeiptr, null(), usage) };
     }
     pub fn buffer_data_slice<T>(&self, target: GLenum, data: &[T], usage: GLenum) {
         let bytes = std::mem::size_of_val(data);
+        // SAFETY: The byte count covers exactly the slice storage, copied synchronously by GL.
         unsafe { (self.buffer_data)(target, bytes as GLsizeiptr, data.as_ptr().cast(), usage) };
     }
     pub fn buffer_sub_data_slice<T>(&self, target: GLenum, offset: usize, data: &[T]) {
         let bytes = std::mem::size_of_val(data);
+        // SAFETY: The byte count comes from the borrowed slice and GL copies it before returning.
         unsafe {
             (self.buffer_sub_data)(
                 target,
@@ -751,6 +794,7 @@ impl Gl {
         };
     }
     pub fn get_buffer_sub_data(&self, target: GLenum, offset: usize, dst: &mut [u8]) {
+        // SAFETY: The write length is bounded by the exclusively borrowed destination slice.
         unsafe {
             (self.get_buffer_sub_data)(
                 target,
@@ -763,18 +807,22 @@ impl Gl {
 
     pub fn gen_vao(&self) -> GLuint {
         let mut id = 0;
+        // SAFETY: A count of one writes a single object name to the live GLuint.
         unsafe { (self.gen_vertex_arrays)(1, &mut id) };
         id
     }
     pub fn delete_vao(&self, id: GLuint) {
         if id != 0 {
+            // SAFETY: A count of one reads only the borrowed object name.
             unsafe { (self.delete_vertex_arrays)(1, &id) };
         }
     }
     pub fn bind_vao(&self, id: GLuint) {
+        // SAFETY: Current context supplies bind_vertex_array with the loaded system ABI and by-value arguments.
         unsafe { (self.bind_vertex_array)(id) };
     }
     pub fn vertex_attrib_f32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
+        // SAFETY: The core profile interprets the pointer as a byte offset in the bound vertex buffer.
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
             (self.vertex_attrib_pointer)(
@@ -788,6 +836,7 @@ impl Gl {
         }
     }
     pub fn vertex_attrib_u32(&self, idx: GLuint, size: GLint, stride: GLsizei, offset: usize) {
+        // SAFETY: The integer attribute offset refers to the bound vertex buffer, not client memory.
         unsafe {
             (self.enable_vertex_attrib_array)(idx);
             (self.vertex_attrib_i_pointer)(
@@ -800,15 +849,17 @@ impl Gl {
         }
     }
     pub fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
+        // SAFETY: Current context supplies vertex_attrib_4f with the loaded system ABI and by-value arguments.
         unsafe { (self.vertex_attrib_4f)(idx, v[0], v[1], v[2], v[3]) };
     }
     pub fn vertex_attrib_divisor(&self, idx: GLuint, divisor: GLuint) {
+        // SAFETY: Current context supplies vertex_attrib_divisor with the loaded system ABI and by-value arguments.
         unsafe { (self.vertex_attrib_divisor)(idx, divisor) };
     }
 
     /// Cached front door: identical (driver, VS, FS) returns the resident program (see `shader_cache`).
     pub fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
-        super::shader_cache::get_or_compile(self, vs_src, fs_src)
+        crate::gpu::shader_cache::get_or_compile(self, vs_src, fs_src)
     }
 
     /// Always compiles and links from source; marks the program binary-retrievable when supported.
@@ -817,6 +868,7 @@ impl Gl {
         let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
             Ok(id) => id,
             Err(e) => {
+                // SAFETY: Current context supplies delete_shader with the loaded system ABI and by-value arguments.
                 unsafe { (self.delete_shader)(vs) };
                 return Err(e);
             }
@@ -844,6 +896,7 @@ impl Gl {
         ) else {
             return Err("OpenGL compute entry points unavailable".into());
         };
+        // SAFETY: All compute symbols are present and take scalar group counts and buffer IDs.
         unsafe {
             for (i, &buffer) in buffers.iter().enumerate() {
                 bind(GL_SHADER_STORAGE_BUFFER, i as GLuint, buffer);
@@ -875,6 +928,7 @@ impl Gl {
             GL_NO_ERROR => Ok(()),
             err => Err(format!("OpenGL volume compute error 0x{err:04x}")),
         };
+        // SAFETY: Each indexed image binding query writes one GLint. All compute symbols were resolved.
         unsafe {
             // GL_IMAGE_BINDING_NAME, LEVEL, LAYERED, LAYER, ACCESS, FORMAT
             let [name, level, layered, layer, access, format] =
@@ -903,6 +957,7 @@ impl Gl {
         }
     }
     fn link_shaders(&self, shaders: &[GLuint]) -> Result<GLuint, String> {
+        // SAFETY: Status outputs are single integers and the log allocation covers the supplied length.
         unsafe {
             let prog = (self.create_program)();
             for &shader in shaders {
@@ -930,6 +985,7 @@ impl Gl {
     }
     fn compile_shader(&self, kind: GLenum, src: &str) -> Result<GLuint, String> {
         let c_src = CString::new(src).map_err(|_| "NUL byte in GLSL source".to_string())?;
+        // SAFETY: The CString lives through the source copy and the log buffer covers log_len bytes.
         unsafe {
             let sh = (self.create_shader)(kind);
             let ptr = c_src.as_ptr();
@@ -966,7 +1022,7 @@ impl Gl {
         )
     }
 
-    pub(crate) fn shader_cache(&self) -> &RefCell<super::shader_cache::ShaderCache> {
+    pub(crate) fn shader_cache(&self) -> &RefCell<crate::gpu::shader_cache::ShaderCache> {
         &self.shader_cache
     }
 
@@ -980,12 +1036,14 @@ impl Gl {
     pub fn get_program_binary(&self, prog: GLuint) -> Option<(GLenum, Vec<u8>)> {
         let f = self.get_program_binary?;
         let mut len = 0;
+        // SAFETY: GL_PROGRAM_BINARY_LENGTH writes one GLint into len.
         unsafe { (self.get_program_iv)(prog, GL_PROGRAM_BINARY_LENGTH, &mut len) };
         if len <= 0 {
             return None;
         }
         let mut buf = vec![0u8; len as usize];
         let (mut written, mut fmt) = (0, 0);
+        // SAFETY: The output allocation holds len bytes and written and fmt are live scalar outputs.
         unsafe { f(prog, len, &mut written, &mut fmt, buf.as_mut_ptr().cast()) };
         (written > 0).then(|| {
             buf.truncate(written as usize);
@@ -996,6 +1054,7 @@ impl Gl {
     /// Creates a program from a cached binary; `None` (program deleted) when the driver rejects it.
     pub fn load_program_binary(&self, format: GLenum, data: &[u8]) -> Option<GLuint> {
         let f = self.program_binary?;
+        // SAFETY: The binary slice lives through the call with its byte count. Link status writes one GLint.
         unsafe {
             let prog = (self.create_program)();
             if let Some(hint) = self.program_parameter_i {
@@ -1024,10 +1083,12 @@ impl Gl {
             self.dyn_uniform_cache
                 .borrow_mut()
                 .retain(|&(p, _), _| p != id);
+            // SAFETY: Current context supplies delete_program with the loaded system ABI and by-value arguments.
             unsafe { (self.delete_program)(id) };
         }
     }
     pub fn use_program(&self, id: GLuint) {
+        // SAFETY: Current context supplies use_program with the loaded system ABI and by-value arguments.
         unsafe { (self.use_program)(id) };
     }
     pub fn uniform_loc(&self, prog: GLuint, name: &'static str) -> GLint {
@@ -1035,6 +1096,7 @@ impl Gl {
             return loc;
         }
         let loc = CString::new(name)
+            // SAFETY: The CString remains alive through the synchronous uniform name lookup.
             .map(|c| unsafe { (self.get_uniform_location)(prog, c.as_ptr()) })
             .unwrap_or(-1);
         self.uniform_cache.borrow_mut().insert((prog, name), loc);
@@ -1043,72 +1105,84 @@ impl Gl {
     pub fn u1i(&self, prog: GLuint, name: &'static str, v: GLint) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_1i with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_1i)(loc, v) };
         }
     }
     pub fn u1ui(&self, prog: GLuint, name: &'static str, v: GLuint) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_1ui with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_1ui)(loc, v) };
         }
     }
     pub fn u4i(&self, prog: GLuint, name: &'static str, v: [GLint; 4]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_4i with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_4i)(loc, v[0], v[1], v[2], v[3]) };
         }
     }
     pub fn u1iv(&self, prog: GLuint, name: &'static str, v: &[GLint]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
+            // SAFETY: The element count matches the contiguous slice of values copied by GL.
             unsafe { (self.uniform_1iv)(loc, v.len() as GLsizei, v.as_ptr()) };
         }
     }
     pub fn u1f(&self, prog: GLuint, name: &'static str, v: f32) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_1f with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_1f)(loc, v) };
         }
     }
     pub fn u2f(&self, prog: GLuint, name: &'static str, v: [f32; 2]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_2f with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_2f)(loc, v[0], v[1]) };
         }
     }
     pub fn u3f(&self, prog: GLuint, name: &'static str, v: [f32; 3]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_3f with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_3f)(loc, v[0], v[1], v[2]) };
         }
     }
     pub fn u4f(&self, prog: GLuint, name: &'static str, v: [f32; 4]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: Current context supplies uniform_4f with the loaded system ABI and by-value arguments.
             unsafe { (self.uniform_4f)(loc, v[0], v[1], v[2], v[3]) };
         }
     }
     pub fn u1fv(&self, prog: GLuint, name: &'static str, v: &[f32]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
+            // SAFETY: The element count matches the contiguous slice of values copied by GL.
             unsafe { (self.uniform_1fv)(loc, v.len() as GLsizei, v.as_ptr()) };
         }
     }
     pub fn u3fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 3]]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
+            // SAFETY: The element count matches the contiguous slice of values copied by GL.
             unsafe { (self.uniform_3fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
         }
     }
     pub fn u4fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 4]]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 && !v.is_empty() {
+            // SAFETY: The element count matches the contiguous slice of values copied by GL.
             unsafe { (self.uniform_4fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
         }
     }
     pub fn umat4(&self, prog: GLuint, name: &'static str, m: &[f32; 16]) {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
+            // SAFETY: One 4x4 matrix reads exactly the sixteen borrowed float components.
             unsafe { (self.uniform_matrix_4fv)(loc, 1, GL_FALSE, m.as_ptr()) };
         }
     }
@@ -1124,6 +1198,7 @@ impl Gl {
             Some(l) => l,
             None => {
                 let l = CString::new(name)
+                    // SAFETY: The CString remains alive through the synchronous uniform name lookup.
                     .map(|c| unsafe { (self.get_uniform_location)(prog, c.as_ptr()) })
                     .unwrap_or(-1);
                 self.dyn_uniform_cache
@@ -1135,6 +1210,7 @@ impl Gl {
         if loc < 0 {
             return;
         }
+        // SAFETY: The matched length bounds each indexed value passed by copy to the current program.
         unsafe {
             match vals.len() {
                 1 => (self.uniform_1f)(loc, vals[0]),
@@ -1148,18 +1224,22 @@ impl Gl {
 
     pub fn gen_texture(&self) -> GLuint {
         let mut id = 0;
+        // SAFETY: A count of one writes a single object name to the live GLuint.
         unsafe { (self.gen_textures)(1, &mut id) };
         id
     }
     pub fn delete_texture(&self, id: GLuint) {
         if id != 0 {
+            // SAFETY: A count of one reads only the borrowed object name.
             unsafe { (self.delete_textures)(1, &id) };
         }
     }
     pub fn active_texture(&self, unit: u32) {
+        // SAFETY: Current context supplies active_texture with the loaded system ABI and by-value arguments.
         unsafe { (self.active_texture)(GL_TEXTURE0 + unit) };
     }
     pub fn bind_texture(&self, target: GLenum, id: GLuint) {
+        // SAFETY: Current context supplies bind_texture with the loaded system ABI and by-value arguments.
         unsafe { (self.bind_texture)(target, id) };
     }
     /// # Safety
@@ -1175,6 +1255,7 @@ impl Gl {
         ty: GLenum,
         data: *const c_void,
     ) {
+        // SAFETY: The caller guarantees pixel storage matching these dimensions, type and unpack state.
         unsafe {
             (self.tex_image_2d)(
                 target,
@@ -1203,6 +1284,7 @@ impl Gl {
         ty: GLenum,
         data: *const c_void,
     ) {
+        // SAFETY: The caller guarantees pixel storage matching these dimensions, type and unpack state.
         unsafe {
             (self.tex_sub_image_2d)(
                 target,
@@ -1231,6 +1313,7 @@ impl Gl {
         ty: GLenum,
         data: *const c_void,
     ) {
+        // SAFETY: The caller guarantees pixel storage matching these dimensions, type and unpack state.
         unsafe {
             (self.tex_image_3d)(
                 target,
@@ -1247,12 +1330,15 @@ impl Gl {
         };
     }
     pub fn tex_param_i(&self, target: GLenum, pname: GLenum, param: GLenum) {
+        // SAFETY: Current context supplies tex_parameter_i with the loaded system ABI and by-value arguments.
         unsafe { (self.tex_parameter_i)(target, pname, param as GLint) };
     }
     pub fn tex_param_f(&self, target: GLenum, pname: GLenum, param: GLfloat) {
+        // SAFETY: Current context supplies tex_parameter_f with the loaded system ABI and by-value arguments.
         unsafe { (self.tex_parameter_f)(target, pname, param) };
     }
     pub fn generate_mipmap(&self, target: GLenum) {
+        // SAFETY: Current context supplies generate_mipmap with the loaded system ABI and by-value arguments.
         unsafe { (self.generate_mipmap)(target) };
     }
     /// Called on a newly uploaded material texture, never on screen or VFX images.
@@ -1274,24 +1360,30 @@ impl Gl {
 
     pub fn gen_framebuffer(&self) -> GLuint {
         let mut id = 0;
+        // SAFETY: A count of one writes a single object name to the live GLuint.
         unsafe { (self.gen_framebuffers)(1, &mut id) };
         id
     }
     pub fn delete_framebuffer(&self, id: GLuint) {
         if id != 0 {
+            // SAFETY: A count of one reads only the borrowed object name.
             unsafe { (self.delete_framebuffers)(1, &id) };
         }
     }
     pub fn bind_framebuffer(&self, id: GLuint) {
+        // SAFETY: Current context supplies bind_framebuffer with the loaded system ABI and by-value arguments.
         unsafe { (self.bind_framebuffer)(GL_FRAMEBUFFER, id) };
     }
     pub fn fbo_tex_2d(&self, att: GLenum, tex: GLuint) {
+        // SAFETY: Current context supplies framebuffer_texture_2d with the loaded system ABI and by-value arguments.
         unsafe { (self.framebuffer_texture_2d)(GL_FRAMEBUFFER, att, GL_TEXTURE_2D, tex, 0) };
     }
     pub fn fbo_tex_layer(&self, att: GLenum, tex: GLuint, layer: i32) {
+        // SAFETY: Current context supplies framebuffer_texture_layer with the loaded system ABI and by-value arguments.
         unsafe { (self.framebuffer_texture_layer)(GL_FRAMEBUFFER, att, tex, 0, layer) };
     }
     pub fn check_framebuffer(&self) -> Result<(), String> {
+        // SAFETY: Current context supplies check_framebuffer_status with the loaded system ABI and by-value arguments.
         let status = unsafe { (self.check_framebuffer_status)(GL_FRAMEBUFFER) };
         if status == GL_FRAMEBUFFER_COMPLETE {
             Ok(())
@@ -1300,6 +1392,7 @@ impl Gl {
         }
     }
     pub fn read_buffer(&self, att: GLenum) {
+        // SAFETY: Current context supplies read_buffer with the loaded system ABI and by-value arguments.
         unsafe { (self.read_buffer)(att) };
     }
     pub fn read_pixels_offset(
@@ -1310,6 +1403,7 @@ impl Gl {
         ty: GLenum,
         offset: usize,
     ) {
+        // SAFETY: The pixel pack buffer is bound for asynchronous readback, so the pointer is a byte offset.
         unsafe {
             (self.read_pixels)(
                 0,
@@ -1330,6 +1424,7 @@ impl Gl {
         ty: GLenum,
         dst: &mut [u8],
     ) {
+        // SAFETY: Readback uses a tightly packed destination sized by the caller for w*h pixels of format and ty.
         unsafe {
             (self.read_pixels)(
                 0,

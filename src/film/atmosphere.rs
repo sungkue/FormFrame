@@ -295,8 +295,8 @@ fn weather_front(seed: f32) -> R<[i32; 8]> {
             <rule in="C" out="B" values="B" sum="5..8"/>
         </convolution>
     </sequence>"#;
-    let assets = mjcore::Assets::new(std::path::Path::new("."));
-    let mut model = mjcore::Program::load(src, [16, 16, 1], &assets)?;
+    let assets = crate::mjcore::Assets::new(std::path::Path::new("."));
+    let mut model = crate::mjcore::Program::load(src, [16, 16, 1], &assets)?;
     // The seeded RNG folds negative integers onto positive ones.
     let key = (seed.to_bits().wrapping_mul(0x9e37_79b1) >> 1) as i32;
     let ctx = model.run(key, 8, false)?;

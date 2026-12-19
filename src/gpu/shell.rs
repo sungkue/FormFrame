@@ -310,6 +310,7 @@ pub(crate) fn render_views(
     gl.bind_framebuffer(fbo);
     let color_tex = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, color_tex);
+    // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
     unsafe {
         gl.tex_image_2d(
             GL_TEXTURE_2D,
@@ -330,6 +331,7 @@ pub(crate) fn render_views(
 
     let depth_tex = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, depth_tex);
+    // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
     unsafe {
         gl.tex_image_2d(
             GL_TEXTURE_2D,

@@ -726,7 +726,7 @@ impl Film {
                         "pipe:1",
                     ])
                     .stdout(Stdio::piped())
-                    .spawn()?;
+                    .spawn().map_err(crate::media::launch_error)?;
                 if let Err(e) = crate::system::encoder(&child) {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -734,7 +734,10 @@ impl Film {
                 }
                 let out = child.wait_with_output()?;
                 if !out.status.success() || out.stdout.len() != w * h * 3 {
-                    return fail("background image decode failed");
+                    return crate::fail_hint(
+                        "background image decode failed",
+                        crate::media::FF_HINT,
+                    );
                 }
                 background = Some(Image {
                     w,

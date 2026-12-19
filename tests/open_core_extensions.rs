@@ -264,6 +264,56 @@ impl CustomOpHandler for MockAddinOp {
 }
 
 #[test]
+fn discovery_lists_extension_defined_domains() {
+    use formframe::discovery::{describe_domain, describe_op, domain, index, search, template};
+
+    assert_eq!(formframe::EXT_API_VERSION, 1);
+    struct CustomDomain;
+    impl CustomOpHandler for CustomDomain {
+        fn spec(&self) -> CustomOpSpec {
+            CustomOpSpec {
+                domain: "studio",
+                ..MockAddinOp("star-map").spec()
+            }
+        }
+        fn execute(&self, _: &formframe::J) -> R<formframe::J> {
+            Ok(obj([]))
+        }
+    }
+    let base = index().unwrap()["total_ops"].u().unwrap();
+    let mut reg = ExtensionRegistry::new();
+    reg.register_op(CustomDomain)
+        .register_op(MockAddinOp("star-map"));
+    with_test_registry(reg, || {
+        let idx = index().unwrap();
+        assert_eq!(idx["total_ops"].u().unwrap(), base + 1);
+        let studio = idx["domains"].items().unwrap().last().unwrap();
+        assert_eq!(studio["id"], st("studio"));
+        assert_eq!(studio["ops"], arr([st("star-map")]));
+        assert_eq!(
+            domain("studio").unwrap()["ops"].items().unwrap()[0]["op"],
+            st("star-map")
+        );
+        assert_eq!(
+            describe_domain("studio", false).unwrap()["oneOf"]
+                .items()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            describe_op("star-map", None, false).unwrap()["domain"],
+            st("studio")
+        );
+        assert_eq!(
+            template(Some("star-map"), true).unwrap()["op"],
+            st("star-map")
+        );
+        search(&["star".into()], Some("star-map"), 1).unwrap();
+    });
+}
+
+#[test]
 fn discovery_lists_overrides_once_in_the_dispatch_domain() {
     use formframe::discovery::{describe_domain, domain, index, template};
 

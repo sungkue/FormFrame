@@ -1,8 +1,9 @@
 use crate::{
     Output, R, fail,
     json::*,
+    media::child_output,
     motion_diff::round2,
-    system::{adjusted, child_output},
+    system::adjusted,
     video::{probe, stream},
 };
 use std::{
@@ -809,10 +810,13 @@ pub fn execute(j: &J) -> R<J> {
         drop(permits);
         if !res.status.success() {
             crate::media::invalidate_encoder_cache(profile);
-            return fail(&format!(
-                "edit encoding failed: {}",
-                String::from_utf8_lossy(&res.stderr)
-            ));
+            return crate::fail_hint(
+                format!(
+                    "edit encoding failed: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                ),
+                crate::media::FF_HINT,
+            );
         }
         out.finish()?;
         if j["audio_meter"] == J::Bool(true) && graph.audio.is_some() {
@@ -821,10 +825,13 @@ pub fn execute(j: &J) -> R<J> {
                 "-f", "f32le", "pipe:1",
             ]))?;
             if !res.status.success() {
-                return fail(&format!(
-                    "audio_meter: decoding {path} failed: {}",
-                    String::from_utf8_lossy(&res.stderr)
-                ));
+                return crate::fail_hint(
+                    format!(
+                        "audio_meter: decoding {path} failed: {}",
+                        String::from_utf8_lossy(&res.stderr)
+                    ),
+                    crate::media::FF_HINT,
+                );
             }
             audio_meter = crate::sound::meter::measure_pcm(&res.stdout, 2, 48000)?;
         }

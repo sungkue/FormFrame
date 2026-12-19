@@ -76,12 +76,14 @@ mod platform {
         if h.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: Only newly returned event/process/thread handles reach here, once, after the null check.
         Ok(unsafe { OwnedHandle::from_raw_handle(h) })
     }
     pub fn launch(opts: LaunchOptions<'_>) -> R<()> {
         let path = std::env::current_exe()?;
         let caller = std::process::id();
         let name = event_name(caller);
+        // SAFETY: name is terminated UTF-16 and remains live through the call.
         let event = owned(unsafe { CreateEventW(null_mut(), 1, 0, name.as_ptr()) })?;
         let mut cmd = OsString::from("\"");
         cmd.push(&path);
@@ -114,6 +116,8 @@ mod platform {
                 .ok_or("missing executable directory")?
                 .as_os_str(),
         );
+        // SAFETY: The repr(C) structures contain only integers and pointers (zero is valid).
+        // All strings are terminated, cmd is writable, and both waited handles remain owned.
         unsafe {
             let mut startup: Startup = std::mem::zeroed();
             startup.size = std::mem::size_of::<Startup>() as u32;
@@ -148,6 +152,7 @@ mod platform {
             .create(true)
             .append(true)
             .open(std::env::temp_dir().join("formframe-server.jsonl"))?;
+        // SAFETY: log owns an open handle retained for process lifetime on success.
         if unsafe { SetStdHandle((-12i32) as u32, log.as_raw_handle()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -155,7 +160,9 @@ mod platform {
         Ok(pid)
     }
     pub fn ready(pid: u32) -> R<()> {
+        // SAFETY: The terminated UTF-16 temporary lives until OpenEventW returns.
         let event = owned(unsafe { OpenEventW(2, 0, event_name(pid).as_ptr()) })?;
+        // SAFETY: event owns the open handle with EVENT_MODIFY_STATE access.
         if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -218,6 +225,7 @@ mod platform {
         if let Some(renderer) = opts.renderer {
             cmd.args(["--renderer", renderer]);
         }
+        // SAFETY: The post-fork callback only calls async-signal-safe setsid and never allocates.
         unsafe {
             cmd.pre_exec(|| {
                 let _ = setsid();

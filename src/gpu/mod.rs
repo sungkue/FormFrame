@@ -6,17 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
-#[path = "stub.rs"]
-mod backend;
-#[cfg(target_os = "linux")]
-#[path = "egl.rs"]
-mod backend;
-#[cfg(target_os = "windows")]
-#[path = "wgl.rs"]
-mod backend;
-
-pub mod gl;
+pub use crate::pal::gl;
+use crate::pal::gl_context as backend;
 mod pipeline;
 pub(crate) mod resident_cache;
 pub(crate) mod shader_cache;
