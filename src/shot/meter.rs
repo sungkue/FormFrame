@@ -20,11 +20,15 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub fn read(rgb: &Image) -> Option<Self> {
+    pub fn read(rgb: &Image, depth: Option<&[f32]>) -> Option<Self> {
         let mut hist = [0u64; 256];
         let mut sum = [0.; 3];
         let mut neutrals = 0u64;
-        for px in rgb.rgb.as_chunks::<3>().0 {
+        let pixels = rgb.rgb.as_chunks::<3>().0;
+        for (i, px) in pixels.iter().enumerate() {
+            if depth.is_some_and(|z| z[i] <= 0.) {
+                continue;
+            }
             let y: f64 = px.iter().zip(LUMA).map(|(&c, k)| f64::from(c) * k).sum();
             hist[y.round() as usize] += 1;
             let hi = *px.iter().max().unwrap();
@@ -53,7 +57,9 @@ impl Probe {
         ]
         .map(|n| n as f64 / total as f64);
         let mut balance = [1.; 3];
-        if neutrals > 0 {
+        // Colour balance is applied to the whole image, including authored backdrops.
+        // Keep their RGB intact whenever the exposure mask excluded any pixels.
+        if neutrals > 0 && total as usize == pixels.len() {
             let grey: f64 = sum.iter().zip(LUMA).map(|(&c, k)| c * k).sum();
             let confidence = (neutrals as f64 / total as f64).sqrt();
             balance = sum.map(|c| {
@@ -318,11 +324,14 @@ mod tests {
     #[test]
     fn photo_neutrals_are_bounded_and_chromatic_pixels_abstain() {
         let sample = |rgb: [u8; 3]| {
-            Probe::read(&Image {
-                w: 1,
-                h: 1,
-                rgb: rgb.to_vec(),
-            })
+            Probe::read(
+                &Image {
+                    w: 1,
+                    h: 1,
+                    rgb: rgb.to_vec(),
+                },
+                None,
+            )
             .unwrap()
             .balance
         };
@@ -338,7 +347,7 @@ mod tests {
     fn photo_tail_feedback_respects_subject_band() {
         let film = Film::new(&parse(br#"{"pbr":true,"tonemap":true}"#).unwrap(), 8, 1).unwrap();
         let gain = |codes: &[u8], y| {
-            Probe::read(&strip(codes))
+            Probe::read(&strip(codes), None)
                 .unwrap()
                 .protect(y, [0.33, 0.65], &film)
         };

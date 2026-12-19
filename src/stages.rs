@@ -55,8 +55,22 @@ fn views(j: &J) -> R<BTreeMap<String, J>> {
         })
         .collect()
 }
+/// Event frame indices and triangulation rays must share one time base.
+pub(crate) fn check_view_rate(source_rate: &mut Option<f64>, track: &J) -> R<()> {
+    if track["fps"] != J::Null {
+        let fps = rate(&track["fps"], 30.)?;
+        if (*source_rate.get_or_insert(fps) - fps).abs() > 1e-4 {
+            return fail("view frame rates disagree; resample the tracks to the same fps");
+        }
+    }
+    Ok(())
+}
 pub fn sync(j: &J) -> R<J> {
     let data = views(j)?;
+    let mut source_rate = None;
+    for track in data.values() {
+        check_view_rate(&mut source_rate, track)?;
+    }
     let tol = j["tolerance_f"].opt_u(2)?;
     let mut overall = "pass";
     let mut report = vec![];

@@ -31,16 +31,19 @@ mod simulate;
 mod skin;
 mod views;
 mod world;
+#[cfg(test)]
 use camera::camera;
 pub use camera::tracks_only;
-pub(crate) use camera::{SubjectFrame, evaluate_camera, shot_size_fields, track_vec};
+pub(crate) use camera::{
+    SubjectFrame, evaluate_camera, evaluate_posed_camera, shot_size_fields, track_vec,
+};
 pub(crate) use frame_ir::{StaticActorIR, StaticSceneIR};
 use mat_eval::prepare_look;
 use output_plan::OutputPlan;
 use renderer::Renderer;
 pub(crate) use report::{estimate as estimate_cost, recommendations, summarize_shot};
 use scene::Scene;
-pub(crate) use sensors::{sheet_path, sig};
+pub(crate) use sensors::{check_report_keys, sheet_path, sig};
 use simulate::Vfx;
 use skin::{PlacedRows, Skin, gpu_rows};
 use std::{

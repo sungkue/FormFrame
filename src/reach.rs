@@ -374,7 +374,7 @@ fn parse_reach(
     }
     let node = |k: &str| g[k].s().ok().map(|s| m.id(s)).transpose();
     let (prop, socket) = (node("prop")?, node("prop_socket")?);
-    let hand_name = st(&m.names[chain.hand]);
+    let hand_name = st(&m.bone_ref(chain.hand));
     let tol_cm = g["grip_tolerance_cm"].opt_f(0.05)?;
     let (window, action, check) = match g["mode"].s().unwrap_or("hand_to_prop") {
         "hand_to_prop" => {
@@ -481,21 +481,21 @@ fn parse_reach(
                 Goal::Anchor { node, .. } if clear > 0. && prop.is_some() => Some(obj([
                     ("mode", st("surface_contact")),
                     ("hand_bone", hand_name),
-                    ("prop", st(&m.names[node])),
+                    ("prop", st(&m.bone_ref(node))),
                     ("active_frames", arr([num(cs), num(ce)])),
                     ("max_gap_cm", J::Num(clear + 1.)),
                     ("max_penetration_cm", J::Num(tol_cm)),
                 ])),
                 Goal::Anchor { node, .. } if socket.is_some() && push == 0. => Some(obj([
                     ("hand_bone", hand_name),
-                    ("prop_socket", st(&m.names[node])),
+                    ("prop_socket", st(&m.bone_ref(node))),
                     ("hand_offset", nums(offset.a())),
                     ("active_frames", arr([num(cs), num(ce)])),
                     ("max_distance_cm", J::Num(tol_cm)),
                 ])),
                 Goal::Anchor { node, local } => Some(obj([
                     ("hand_bone", hand_name),
-                    ("prop", st(&m.names[node])),
+                    ("prop", st(&m.bone_ref(node))),
                     ("prop_anchor", nums(local.a())),
                     ("hand_offset", nums(offset.a())),
                     ("active_frames", arr([num(cs), num(ce)])),
@@ -547,7 +547,7 @@ fn parse_reach(
             };
             let check = obj([
                 ("hand_bone", hand_name),
-                ("prop", st(&m.names[prop])),
+                ("prop", st(&m.bone_ref(prop))),
                 ("prop_anchor", nums(anchor.a())),
                 ("hand_offset", nums(offset.a())),
                 ("active_frames", arr([num(grab), num(release)])),
@@ -1063,6 +1063,31 @@ pub(crate) fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_grip_checks_keep_the_selected_hand_and_prop() {
+        let m = Model {
+            names: ["Dup", "Dup", "#0", "#1", "#2"].map(String::from).to_vec(),
+            parent: vec![None, Some(0), Some(1), None, Some(3)],
+            order: (0..5).collect(),
+            rest: vec![Tr::default(); 5],
+            doc: J::Null,
+            bin: vec![],
+            deps: vec![],
+            meshes: vec![],
+        };
+        let rest = m.world(&m.rest);
+        for (field, target) in [("prop", "#3"), ("prop_socket", "#4")] {
+            let job = obj([
+                ("bones", arr(["#0", "#1", "#2"].map(st))),
+                (field, st(target)),
+            ]);
+            let (_, check) = parse_reach(&m, &Body::default(), &rest, &job, 2, 100.).unwrap();
+            let check = check.unwrap();
+            assert_eq!(check["hand_bone"], st("#2"));
+            assert_eq!(check[field], st(target));
+        }
+    }
 
     #[test]
     fn window_is_c1_smooth_and_holds() {

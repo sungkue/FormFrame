@@ -507,7 +507,7 @@ fn meter_exposure(
     let mut first = None;
     let mut last = None;
     for pass in 0..METER_PASSES {
-        let (images, hero) = match lease {
+        let (images, hero, depth) = match lease {
             Some(lease) => {
                 let (setup, static_map) = gpu_setup(ctx, frames);
                 let mut session = crate::gpu::GpuSession::start(setup, lease)?;
@@ -520,18 +520,26 @@ fn meter_exposure(
                     .pop()
                     .ok_or("auto.exposure: the GPU returned no meter frame")?
                     .unpack(true);
-                (out.images, out.hero_mask)
+                (out.images, out.hero_mask, out.z_nonzero)
             }
             None => {
                 let frame = cpu_frame(ctx, i)?;
-                (frame.images, frame.hero_mask)
+                (frame.images, frame.hero_mask, frame.z)
             }
         };
         let Some((_, rgb)) = images.iter().find(|(n, _)| n == "rgb") else {
             break;
         };
-        let probe = photo.then(|| meter::Probe::read(rgb)).flatten();
-        let mut correction = meter::meter(rgb, &hero, cfg.band, film);
+        // Match Film::post: a fixed backdrop cannot respond to exposure, even if it
+        // covers most of the frame. A physical sky participates in the composition.
+        let mask = (ctx.implicit_meter && !film.background_source.takes_exposure())
+            .then_some(depth.as_slice());
+        let probe = photo.then(|| meter::Probe::read(rgb, mask)).flatten();
+        let mut correction = if ctx.implicit_meter && photo {
+            None
+        } else {
+            meter::meter(rgb, &hero, cfg.band, film)
+        };
         if let Some(sample) = probe {
             first.get_or_insert(sample);
             last = Some(sample);
@@ -1194,7 +1202,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let frame_ir = FrameIR::evaluate(ctx, i)?;
     let tick = frame_ir.tick;
     let f = tick.frame;
-    let time = tick.out_s;
+    let world_time = tick.fx_t as f32;
     let mut view = frame_ir.view;
     let prev_view = frame_ir.prev_view;
     let ext_actors = if ext_passes.is_empty() {
@@ -1221,7 +1229,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         frame.actor_slot = vec![0; sw * sh];
         frame.frags = vec![0; s.source_count()];
     }
-    frame.prepare_environment(view, style, film, time as f32);
+    frame.prepare_environment(view, style, film, world_time);
     frame.local = frame_ir.local_lights;
     let sample = crate::ext::FrameSample {
         frame: f,
@@ -1238,7 +1246,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
             .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
         let ext_view = crate::ext::RenderViewUniforms {
             // the GPU path's frame time (`vfx_t`), so both renderers hand passes the same clock
-            time: tick.fx_t as f32,
+            time: world_time,
             frame: f,
             width: sw,
             height: sh,
@@ -1473,7 +1481,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         view,
         prev_view,
         f,
-        time as f32,
+        world_time,
         &geometry,
         style,
         &effects.impacts,
@@ -1510,7 +1518,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         for (name, image) in &mut frame.images {
             if name == "rgb" || (film.transparent && name == "alpha") {
                 for chapter in chapters {
-                    chapter.paint(image, time, name == "alpha");
+                    chapter.paint(image, tick.out_s, name == "alpha");
                 }
             }
         }

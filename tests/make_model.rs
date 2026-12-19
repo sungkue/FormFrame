@@ -87,7 +87,7 @@ fn mesh_qa_reports_the_affected_parts_instead_of_the_first_node() {
     let tmp = TempDir::new("mm_parts");
     let code = "base = box(1,1,1)\n\
                 panel = patch([[(0,0,1),(0,1,1)],[(1,0,1),(1,1,1)]])\n\
-                spark = sphere(1,scale=(.0054,.0054,.003),segs=36,rings=24) | move(.09,.766,1.243)";
+                spark = merge([box(.01,.01,.01),box(.01,.01,.01) | move(.01,.01,0)])";
     fs::write(tmp.path().join("parts.mm"), code).unwrap();
     let built = run_cli(
         &["make-model", "eval", "parts.mm", "-o", "parts.glb"],
@@ -113,7 +113,7 @@ fn mesh_qa_reports_the_affected_parts_instead_of_the_first_node() {
         .find(|p| p.get("part").as_str() == "spark")
         .unwrap();
     let count = spark.get("non_manifold_edges").as_f64();
-    assert!(count > 0.0);
+    assert_eq!(count, 1.0); // Four faces share the boxes' common edge.
     assert_eq!(topology.get("non_manifold_edges").as_f64(), count);
     let fixes = result.get("gate").get("suggested_patches").as_arr();
     for (check, part) in [("NON_MANIFOLD", "spark"), ("NOT_WATERTIGHT", "panel")] {

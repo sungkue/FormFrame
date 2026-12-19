@@ -210,15 +210,7 @@ impl<'j> Scene<'j> {
         if budget > mem_limit {
             return over_budget("the frame buffers and glyphs", budget, mem_limit);
         }
-        let specs: Vec<&J> = std::iter::once(j)
-            .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
-            .chain(j["actors"].list()?)
-            .collect();
-        let labels: Vec<String> = specs
-            .iter()
-            .enumerate()
-            .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
-            .collect();
+        let (specs, labels) = crate::shot_world::actor_specs(j)?;
         let (mut anchored, mut flights, flight_solve_ms) =
             initial_anchors(j, &specs, &labels, fps, false)?;
         let all_anchored = anchored.iter().all(Option::is_some);

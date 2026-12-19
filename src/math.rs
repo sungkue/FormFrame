@@ -233,7 +233,25 @@ impl M {
     pub fn decomp(self) -> Tr {
         let [x, y, z] = self.0;
         let sx = x.len() * if self.det() < 0. { -1. } else { 1. };
-        let (u, v, w) = (x * (1. / sx), y.unit(), z.unit());
+        let s = V(sx, y.len(), z.len());
+        let tr = |q| Tr { t: self.1, q, s };
+        let (u, v, w) = if sx != 0. && s.1 != 0. && s.2 != 0. {
+            (x * (1. / sx), y.unit(), z.unit())
+        } else {
+            // A collapsed scale hides its axis. Complete the surviving columns to a
+            // right-handed frame; with just one column, its twist is unconstrained.
+            let axis = |v: V, scale: f64| if scale == 0. { v } else { v * (1. / scale) };
+            let (u, v, w) = (axis(x, sx), axis(y, s.1), axis(z, s.2));
+            match s {
+                V(0., 0., 0.) => return tr(Q::default()),
+                V(_, 0., 0.) => return tr(Q::arc(V(1., 0., 0.), u)),
+                V(0., _, 0.) => return tr(Q::arc(V::Y, v)),
+                V(0., 0., _) => return tr(Q::arc(V(0., 0., 1.), w)),
+                V(0., _, _) => (v.cross(w).unit(), v, w),
+                V(_, 0., _) => (u, w.cross(u).unit(), w),
+                _ => (u, v, u.cross(v).unit()),
+            }
+        };
         let trace = u.0 + v.1 + w.2;
         let q = if trace > 0. {
             let h = (trace + 1.).sqrt() * 2.;
@@ -248,11 +266,7 @@ impl M {
             let h = (1. + w.2 - u.0 - v.1).sqrt() * 2.;
             Q(V((w.0 + u.2) / h, (w.1 + v.2) / h, h / 4.), (u.1 - v.0) / h)
         };
-        Tr {
-            t: self.1,
-            q: q.unit(),
-            s: V(sx, y.len(), z.len()),
-        }
+        tr(q.unit())
     }
 }
 
@@ -267,6 +281,27 @@ mod tests {
     use super::*;
     fn close(a: V, b: V) -> bool {
         (a - b).len() < 1e-12
+    }
+    #[test]
+    fn decomp_preserves_surviving_axes_at_zero_scale() {
+        for x in [0., 1e-20, -2.] {
+            for y in [0., 3.] {
+                for z in [0., -4., 4.] {
+                    let m = Tr {
+                        t: V(10., 20., 30.),
+                        q: Q::from_euler_zyx_deg(V(20., 40., 90.)),
+                        s: V(x, y, z),
+                    }
+                    .mat();
+                    let tr = m.decomp();
+                    assert!((tr.q.dot(tr.q) - 1.).abs() < 1e-12);
+                    assert!(close(tr.t, m.1));
+                    for (a, b) in tr.mat().0.into_iter().zip(m.0) {
+                        assert!(close(a, b), "scale {x}, {y}, {z}: {a:?} vs {b:?}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn rot_deg_applies_x_then_y_then_z_about_fixed_axes() {

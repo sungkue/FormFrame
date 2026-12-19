@@ -760,9 +760,14 @@ impl Body {
         ))
     }
 
-    /// The topmost non-joint ancestor of the pelvis (joints = mesh bind joints; without any, the
-    /// pelvis), else the pelvis, else the first node: pose_synth's `RigRoles` root rule.
+    /// An explicit root wins. Otherwise preserve pose_synth's original rule: the topmost non-joint
+    /// ancestor of the pelvis (with mesh bind joints), else the pelvis, else the first node.
     pub fn legacy_root(&self, m: &Model) -> usize {
+        if let Some(root) = self.root
+            && self.src.get("root") == Some(&Src::Override)
+        {
+            return root;
+        }
         let joints: BTreeSet<usize> = m
             .meshes
             .iter()
@@ -1737,6 +1742,22 @@ mod tests {
         assert!(b.is_torso(12) && b.is_torso(11) && !b.is_torso(22));
         // the root is the topmost joint above the pelvis; every node here is a joint
         assert_eq!((b.root, b.legacy_root(&m)), (Some(0), 2));
+    }
+
+    #[test]
+    fn keyposes_move_and_turn_the_explicit_root_joint() {
+        let m = quad();
+        // Hips (1) sits between the detected root (0) and the legacy motion bone (2).
+        let job = crate::json::parse(
+            br#"{"rig_roles":{"root":"Hips","pelvis":"pelvis"},"keyposes":[
+                {"frame":0},{"frame":1,"root_offset":[0.1,0,0],"move_m":{"up":0.06},"root_rot_deg":[0,90,0]}
+            ]}"#,
+        )
+        .unwrap();
+        let (poses, _, _) = crate::pose_synth::synthesize(&m, None, &job, 24.).unwrap();
+        let hips = poses[1][1];
+        assert!(close(hips.t - m.rest[1].t, V(0.1, 0.06, 0.)));
+        assert!(close(hips.q.rot(V(0., 0., 1.)), V(1., 0., 0.)));
     }
 
     #[test]

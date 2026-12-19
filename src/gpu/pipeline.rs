@@ -11,6 +11,7 @@ use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null;
 use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
@@ -1660,21 +1661,20 @@ impl WorkerState {
                 if let Some(old) = self.combustion.replace(combustion::Checkpoint {
                     config,
                     volume,
-                    stored: std::time::Instant::now(),
+                    stored: Instant::now(),
                 }) {
                     old.volume.destroy(&self.gl);
                 }
             }
             s.screen.destroy(&self.gl);
         }
-        // No shot draws now, so resident assets idle past FORMFRAME_CACHE_TTL_S, changed on disk,
-        // or least recently used past the byte budget can be freed.
-        // shortcut: an idle daemon keeps them until the next shot ends or begins.
-        let mut dropped = self
-            .resident
-            .evict(std::time::Instant::now(), resident_cache::cache_ttl());
+        self.trim_resident(resident_cache::cache_ttl());
+    }
+
+    fn trim_resident(&mut self, ttl: std::time::Duration) {
+        debug_assert!(self.shot.is_none());
+        let mut dropped = self.resident.evict(Instant::now(), ttl);
         let vram = self.gl.video_memory();
-        let ttl = resident_cache::cache_ttl();
         if let Some(field) = self.combustion.take() {
             let budget = crate::system::cache_budget();
             let bytes = field.bytes();
@@ -1901,7 +1901,7 @@ impl WorkerState {
         }
         let mut screen = ScreenRes::load(&self.gl, &setup)?;
 
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut gltf_tex = BTreeMap::new();
         for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
             let upload = |gl: &Gl| {
@@ -2467,6 +2467,46 @@ struct GpuWorkerHandle {
     tx: mpsc::SyncSender<WorkerCmd>,
 }
 
+fn recv_command(
+    rx: &mpsc::Receiver<WorkerCmd>,
+    deadline: Option<Instant>,
+    active: bool,
+) -> Result<WorkerCmd, mpsc::RecvTimeoutError> {
+    let Some(deadline) = deadline.filter(|_| !active) else {
+        return Ok(rx.recv()?);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    rx.recv_timeout(remaining)
+}
+
+#[test]
+fn idle_expiry_wakes_gpu_worker_without_a_new_shot() {
+    let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + std::time::Duration::from_millis(2);
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), false),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    // A queued probe cannot postpone expiry. An active shot must never be interrupted.
+    tx.send(WorkerCmd::Probe(mpsc::channel().0)).unwrap();
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), false),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), true),
+        Ok(WorkerCmd::Probe(_))
+    ));
+    drop(tx);
+    assert!(matches!(
+        recv_command(&rx, None, false),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
 fn spawn_worker() -> Result<GpuWorkerHandle, String> {
     let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(8);
     let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
@@ -2521,7 +2561,20 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             };
             let _ = init_tx.send(Ok(()));
 
-            while let Ok(cmd) = rx.recv() {
+            // Arm one wakeup after a shot. Probes and compute commands do not extend its deadline.
+            let ttl = resident_cache::cache_ttl();
+            let mut deadline = None;
+            loop {
+                let cmd = match recv_command(&rx, deadline, state.shot.is_some()) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        state.trim_resident(ttl);
+                        deadline = None;
+                        continue;
+                    }
+                };
+                let ended = matches!(cmd, WorkerCmd::PauseShot(_) | WorkerCmd::EndShot(_));
                 match cmd {
                     WorkerCmd::Probe(reply) => {
                         let _ = reply.send(Ok(caps.clone()));
@@ -2544,6 +2597,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                         state.end_shot();
                         let _ = reply.send(());
                     }
+                }
+                if ended && !ttl.is_zero() {
+                    deadline = Instant::now().checked_add(ttl);
                 }
             }
             state.end_shot();

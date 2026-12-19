@@ -488,7 +488,9 @@ impl Model {
     }
     pub fn bone_ref(&self, idx: usize) -> String {
         let name = &self.names[idx];
-        if self.names.iter().filter(|s| *s == name).count() == 1 {
+        if Self::parse_bone_index(name).is_none()
+            && self.names.iter().filter(|s| *s == name).count() == 1
+        {
             name.clone()
         } else {
             format!("#{idx}")
@@ -2008,6 +2010,12 @@ mod p3_tests {
         assert_eq!(m.id(&m.bone_ref(2)).unwrap(), 2);
         let err = m.id("Arm").unwrap_err().to_string();
         assert_eq!(err, "ambiguous bone Arm (use #1 or #2)");
+
+        let reserved = test_model(&["Dup", "Dup", "#0", "#220", "#arm"]);
+        for (i, key) in ["#0", "#1", "#2", "#3", "#arm"].iter().enumerate() {
+            assert_eq!(reserved.bone_ref(i), *key);
+            assert_eq!(reserved.id(key).unwrap(), i);
+        }
 
         let m3 = test_model(&["Dup", "Dup", "Dup"]);
         assert_eq!(

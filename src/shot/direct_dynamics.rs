@@ -124,6 +124,15 @@ fn box_contact(d: V, h: V) -> Option<(V, f64)> {
     Some((V::from(normal), depths[k]))
 }
 
+// After separation the intersection is the contact patch, including its zero-width normal axis.
+fn box_focus(a: &Body, center: V, half: V) -> V {
+    let (lo, hi) = ((a.pos - a.half).a(), (a.pos + a.half).a());
+    let (other_lo, other_hi) = ((center - half).a(), (center + half).a());
+    V::from(std::array::from_fn(|i| {
+        (lo[i].max(other_lo[i]) + hi[i].min(other_hi[i])) * 0.5
+    }))
+}
+
 fn static_contact(b: &Body, center: V, half: V, radius: Option<f64>) -> Option<(V, f64)> {
     let d = b.pos - center;
     if let Some(r) = radius {
@@ -269,7 +278,7 @@ impl StaticSweep<'_> {
                 impacts.emit(
                     (frame, (end_time - remaining).max(0.)),
                     b,
-                    (name, surface),
+                    (st(name), surface),
                     b.pos - n * radius,
                     speed,
                     impulse,
@@ -280,8 +289,8 @@ impl StaticSweep<'_> {
     }
 }
 
-// Short-range, pairwise cohesion and viscosity. Equal and opposite accelerations
-// conserve momentum for equal-volume particles. Contacts supply the pressure floor.
+// Preserve the relative acceleration but split it by inverse mass. Equal radii
+// can have different densities, so equal accelerations would move the centre of mass.
 fn fluid(
     bodies: &mut [Body],
     radius: f64,
@@ -302,8 +311,9 @@ fn fluid(
             let force = (d.unit() * (cohesion * 9.81 * (2. * q - 1.))
                 + (b.v - a.v) * (viscosity * 20.))
                 * (1. - q);
-            forces[i] = forces[i] + force;
-            forces[k] = forces[k] - force;
+            let mass = a.mass + b.mass;
+            forces[i] = forces[i] + force * (2. * (b.mass / mass));
+            forces[k] = forces[k] - force * (2. * (a.mass / mass));
         }
     }
     for (b, &force) in bodies.iter_mut().zip(forces.iter()) {
@@ -378,14 +388,18 @@ struct ImpactLog<'a> {
     labels: &'a [String],
     threshold: f64,
     event: &'a str,
+    unconverged: Option<usize>,
     remaining: usize,
     rows: Vec<J>,
 }
 
 // Impacts also feed VFX before start_frame. Keep the full history, allowing
 // space for the source rows and both event copies in World::write_outputs.
-fn impact_bytes(row: &J) -> usize {
-    row.footprint().saturating_mul(3)
+fn impact_bytes(row: &J, labels: &[String]) -> usize {
+    let label = row["other"].u().ok().map_or(0, |id| labels[id].len());
+    row.footprint()
+        .saturating_mul(3)
+        .saturating_add(label.saturating_mul(2))
 }
 
 impl ImpactLog<'_> {
@@ -403,7 +417,7 @@ impl ImpactLog<'_> {
         &mut self,
         (frame, time): (usize, f64),
         a: &Body,
-        (other, surface): (&str, &str),
+        (other, surface): (J, &str),
         position: V,
         speed: f64,
         impulse: f64,
@@ -433,14 +447,15 @@ impl ImpactLog<'_> {
             ("trigger_id", st(self.event)),
             ("kind", st("impact")),
             ("actor", st(&self.labels[a.id])),
-            ("other", st(other)),
+            // Keep the actor index distinct from fixed surfaces until the public report.
+            ("other", other),
             ("frame", num(frame)),
             ("time_s", J::Num(time)),
             ("speed_mps", J::Num(speed)),
             ("impulse_ns", J::Num(impulse)),
             ("pos", nums(position.a())),
         ]);
-        self.charge(impact_bytes(&row))?;
+        self.charge(impact_bytes(&row, self.labels))?;
         self.rows.push(row);
         Ok(())
     }
@@ -463,6 +478,91 @@ fn contact_onset(
     Some((n, depth, !std::mem::replace(active, true)))
 }
 
+// Solve contacts that begin in the same substep against their original closing
+// speeds. Sequential independent bounces give the first actor an artificial lead.
+struct PairImpact {
+    i: usize,
+    k: usize,
+    n: V,
+    depth: f64,
+    gap: f64,
+    speed: f64,
+    shift: f64,
+    impulse: V,
+}
+
+fn resolve_impacts(
+    hits: &mut [PairImpact],
+    bodies: &mut [Body],
+    spherical: bool,
+    at: (usize, f64),
+    log: &mut ImpactLog,
+) -> R<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    // Project accumulated impulses onto the Coulomb cone. An isolated pair
+    // needs just the original closed-form bounce.
+    for pass in 0..96 {
+        let mut residual = 0_f64;
+        for h in &mut *hits {
+            let (left, right) = bodies.split_at_mut(h.k);
+            let (a, b) = (&mut left[h.i], &mut right[0]);
+            let share = b.mass / (a.mass + b.mass);
+            let shift = if pass == 0 {
+                h.depth
+            } else {
+                (h.shift + (h.gap - (b.pos - a.pos).dot(h.n))).max(0.)
+            };
+            let dx = shift - h.shift;
+            a.pos = a.pos - h.n * (dx * share);
+            b.pos = b.pos + h.n * (dx * (1. - share));
+            h.shift = shift;
+            let v = b.v - a.v - h.impulse;
+            let bounce = a.material.restitution.min(b.material.restitution);
+            let mu = (a.material.friction * b.material.friction).sqrt();
+            let dv = if pass == 0 {
+                (1. + bounce) * h.speed
+            } else {
+                (bounce * h.speed - v.dot(h.n)).max(0.)
+            };
+            let impulse = friction(v, h.n, dv, mu);
+            let change = impulse - h.impulse;
+            a.v = a.v - change * share;
+            b.v = b.v + change * (1. - share);
+            h.impulse = impulse;
+            residual = residual.max(dx.abs()).max(change.len());
+        }
+        if hits.len() == 1 || residual < 1e-12 {
+            break;
+        }
+        crate::system::check_canceled()?;
+        if pass == 95 && residual > 1e-7 {
+            log.unconverged.get_or_insert(at.0);
+        }
+    }
+    for h in hits {
+        let (a, b) = (&bodies[h.i], &bodies[h.k]);
+        let normal = h.impulse.dot(h.n);
+        if normal > 0. {
+            let pos = if spherical {
+                a.pos + (b.pos - a.pos) * 0.5
+            } else {
+                box_focus(a, b.pos, b.half)
+            };
+            log.emit(
+                at,
+                a,
+                (num(b.id), b.surface),
+                pos,
+                h.speed,
+                a.mass * (b.mass / (a.mass + b.mass)) * normal,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 // The pose track stops at frame end. The integrator continues through its
 // impact window, so continuation also needs the actual tail and contact flags.
 struct Checkpoint {
@@ -475,6 +575,7 @@ struct Checkpoint {
     peak_step_sq: f64,
     peak_step_at: Option<(usize, usize)>,
     last_velocity: Vec<V>,
+    unconverged: Option<usize>,
     events: Vec<J>,
 }
 
@@ -603,6 +704,7 @@ fn solve_with(
         labels: &scene.labels,
         threshold: p["min_speed"].opt_f(0.1)?,
         event: p["event"].s().unwrap_or("impact"),
+        unconverged: None,
         remaining: impact_budget,
         rows: Vec::new(),
     };
@@ -642,6 +744,7 @@ fn solve_with(
         // Resting contacts and repeated solver corrections are not new impacts.
         let mut touching = vec![false; count + pairs];
         let mut fixed = vec![false; count * colliders.len()];
+        let mut pending = Vec::<PairImpact>::new();
         for (k, b) in bodies.iter().enumerate() {
             crate::system::check_canceled()?;
             let check_start = |surface: &str, depth: f64| -> R<()> {
@@ -697,7 +800,13 @@ fn solve_with(
             contacts = old.contacts;
             peak_step_sq = old.peak_step_sq;
             peak_step_at = old.peak_step_at;
-            impacts.charge(old.events.iter().map(impact_bytes).sum())?;
+            impacts.unconverged = old.unconverged;
+            impacts.charge(
+                old.events
+                    .iter()
+                    .map(|e| impact_bytes(e, impacts.labels))
+                    .sum(),
+            )?;
             impacts.rows.clone_from(&old.events);
         }
         // A frame owns [frame/fps, (frame+1)/fps). Finish its substeps even
@@ -763,11 +872,29 @@ fn solve_with(
                                 continue;
                             };
                             contacts += usize::from(entering && frame >= start);
+                            let v = b.v - a.v;
+                            let speed = -v.dot(n);
+                            if entering && speed > 0. {
+                                if pending.len() == pending.capacity() {
+                                    let add = pending.capacity().max(1).min(pairs - pending.len());
+                                    impacts.charge(add.saturating_mul(size_of::<PairImpact>()))?;
+                                    pending.try_reserve_exact(add)?;
+                                }
+                                pending.push(PairImpact {
+                                    i,
+                                    k,
+                                    n,
+                                    depth,
+                                    gap: (b.pos - a.pos).dot(n) + depth,
+                                    speed,
+                                    shift: 0.,
+                                    impulse: V::default(),
+                                });
+                                continue;
+                            }
                             let share = b.mass / (a.mass + b.mass);
                             a.pos = a.pos - n * (depth * share);
                             b.pos = b.pos + n * (depth * (1. - share));
-                            let v = b.v - a.v;
-                            let speed = -v.dot(n);
                             if speed > 0. {
                                 let bounce = a.material.restitution.min(b.material.restitution);
                                 let mu = (a.material.friction * b.material.friction).sqrt();
@@ -775,26 +902,23 @@ fn solve_with(
                                 let impulse = friction(v, n, dv, mu);
                                 a.v = a.v - impulse * share;
                                 b.v = b.v + impulse * (1. - share);
-                                if entering {
-                                    impacts.emit(
-                                        at,
-                                        a,
-                                        (&scene.labels[b.id], b.surface),
-                                        a.pos + (b.pos - a.pos) * 0.5,
-                                        speed,
-                                        a.mass * share * dv,
-                                    )?;
-                                }
                             }
                         }
                     }
+                    resolve_impacts(
+                        &mut pending,
+                        &mut bodies,
+                        radius.is_some(),
+                        at,
+                        &mut impacts,
+                    )?;
+                    pending.clear();
                     for (k, b) in bodies.iter_mut().enumerate() {
                         crate::system::check_canceled()?;
                         let mut resolve = |b: &mut Body,
                                            active: &mut bool,
                                            hit: Option<(V, f64)>,
-                                           label: &str,
-                                           surface: &str|
+                                           collider: Option<usize>|
                          -> R<()> {
                             let Some((n, depth, entering)) = contact_onset(active, hit, iteration)
                             else {
@@ -805,21 +929,26 @@ fn solve_with(
                             if let Some((speed, impulse)) = b.bounce(n, gravity, dt)
                                 && entering
                             {
-                                let extent = radius.unwrap_or_else(|| n.dot(b.half).abs());
-                                impacts.emit(
-                                    at,
-                                    b,
-                                    (label, surface),
-                                    b.pos - n * extent,
-                                    speed,
-                                    impulse,
-                                )?;
+                                let (label, surface, pos) = if let Some(i) = collider {
+                                    let (center, half, name, surface) = &colliders[i];
+                                    (
+                                        name.as_str(),
+                                        *surface,
+                                        radius.map_or_else(
+                                            || box_focus(b, *center, *half),
+                                            |r| b.pos - n * r,
+                                        ),
+                                    )
+                                } else {
+                                    ("floor", ground, b.pos - n * b.half.1)
+                                };
+                                impacts.emit(at, b, (st(label), surface), pos, speed, impulse)?;
                             }
                             Ok(())
                         };
-                        for (i, (center, half, name, surface)) in colliders.iter().enumerate() {
+                        for (i, (center, half, ..)) in colliders.iter().enumerate() {
                             let hit = static_contact(b, *center, *half, radius);
-                            resolve(b, &mut fixed[k * colliders.len() + i], hit, name, surface)?;
+                            resolve(b, &mut fixed[k * colliders.len() + i], hit, Some(i))?;
                         }
                         if floor_enabled {
                             let depth = floor + b.half.1 - b.pos.1;
@@ -827,8 +956,7 @@ fn solve_with(
                                 b,
                                 &mut touching[k],
                                 (depth >= 0.).then_some((V::Y, depth)),
-                                "floor",
-                                ground,
+                                None,
                             )?;
                         }
                     }
@@ -868,6 +996,7 @@ fn solve_with(
             peak_step_sq,
             peak_step_at,
             last_velocity,
+            unconverged: impacts.unconverged,
             events,
         })
     };
@@ -875,7 +1004,11 @@ fn solve_with(
         cache.get_or_bake((inputs.clone(), end), limit, compute, |(key, _), value| {
             key.len() + 2 * size_of::<usize>() + value.bytes()
         })?;
-    let event_bytes: usize = bake.events.iter().map(impact_bytes).sum();
+    let event_bytes: usize = bake
+        .events
+        .iter()
+        .map(|e| impact_bytes(e, &scene.labels))
+        .sum();
     if event_bytes > impact_budget {
         return crate::shot::scene::over_budget(
             "direct.physics impacts",
@@ -885,6 +1018,11 @@ fn solve_with(
     }
     scene.budget = live_bytes + event_bytes;
     crate::system::cache_event(if hit { "direct_hit" } else { "direct_miss" });
+    if let Some(frame) = bake.unconverged {
+        crate::system::input_warning(format!(
+            "direct.physics: simultaneous contacts at frame {frame} did not converge; increase substeps or separate the bodies"
+        ));
+    }
     crate::system::check_canceled()?;
     if measure {
         let Checkpoint {

@@ -133,6 +133,56 @@ fn dual_clock_holds_actor_during_hitstop_while_camera_advances() {
 }
 
 #[test]
+fn cpu_clouds_follow_world_time_during_a_speed_ramp() {
+    let tmp = common::TempDir::new("p3_cloud_clock");
+    write_moving_box_glb(&tmp.path().join("box.glb"));
+    let render = |frame, scale| {
+        let output = format!("sky_{frame}_{scale}.png");
+        let job = format!(
+            r#"{{"op":"shot","model":"box.glb","renderer":"cpu","output":"{output}",
+            "frame":{frame},"fps":24,"width":64,"height":64,"floor":false,"pbr":true,
+            "camera":{{"pos":[0,0,4],"target":[0,3,0]}},
+            "atmosphere":{{"clouds":{{"coverage":0.65,"speed":60,"seed":1.7}}}},
+            "time_scale_keys":[{{"t":0,"scale":{scale}}}]}}"#
+        );
+        common::run_cli_checked(tmp.path(), None, &job);
+        fs::read(tmp.path().join(output)).unwrap()
+    };
+    let half_second = render(12, 1.0);
+    assert!(
+        half_second != render(24, 1.0),
+        "fixture needs moving clouds"
+    );
+    assert!(
+        half_second == render(24, 0.5),
+        "clouds ignored time_scale_keys"
+    );
+}
+
+#[test]
+fn implicit_exposure_excludes_fixed_backdrops() {
+    let tmp = common::TempDir::new("p3_backdrop_meter");
+    write_moving_box_glb(&tmp.path().join("box.glb"));
+    for code in [0, 255] {
+        let job = format!(
+            r#"{{"op":"shot","model":"box.glb","renderer":"cpu","output":"bg{code}.png",
+            "frame":0,"width":96,"height":96,"floor":false,"pbr":true,"quality":"high",
+            "camera":{{"pos":[0,0.5,9],"target":[0,0.5,0]}},
+            "background":[{code},{code},{code}]}}"#
+        );
+        let doc = common::run_cli_checked(tmp.path(), None, &job);
+        let meter = doc.get("result").get("auto").get("exposure").get("meter");
+        let measured = meter.as_arr()[1].as_f64();
+        assert!((0.25..=0.75).contains(&measured), "bg={code}, {meter:?}");
+        let path = tmp.path().join(format!("bg{code}.png"));
+        let (w, h, pixels) = common::png::decode_stored_png_rgb(&path);
+        assert_eq!(pixels[0], [code; 3]);
+        let center = pixels[h / 2 * w + w / 2];
+        assert!((40..=230).contains(&center[1]), "bg={code}, {center:?}");
+    }
+}
+
+#[test]
 fn pt_export_inspect_static_scene_ir_parity() {
     let tmp = common::TempDir::new("p3_pt_static_ir");
     let model = tmp.path().join("box.glb");

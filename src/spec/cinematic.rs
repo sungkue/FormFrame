@@ -3601,7 +3601,7 @@ pub const FACET_RESULT_EDIT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "The marks of clips[].events tables that fall inside the clip trims, in output seconds, in clip order: cols [name, s]. audio_tracks[].start_s may name them. Present when a clip gave a marks table (inline; a table file is read when event_audio is given or a start_s names a mark).",
+                    "Marks inside clips[].events trims in clip order, then edit-level marks. Rows [name, s] use output seconds. audio_tracks[].start_s may name them. Edit-level names must not collide with clip marks. A table file is read when event_audio is given or a start_s names a mark.",
                 ),
                 properties: &[
                     FieldSpec {

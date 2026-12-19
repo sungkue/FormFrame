@@ -599,10 +599,15 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
     // a frame cut from the one before renders without motion blur
     if film.lens.is_some_and(|l| l.motion_blur.is_some()) {
         let radius = super::scene::bounds_sphere(scene.lo, scene.hi).1;
+        let first_cut = cameras
+            .before_start
+            .as_ref()
+            .is_some_and(|v| super::is_camera_cut(v, &views[0], radius));
         let cuts = views
             .windows(2)
             .filter(|v| super::is_camera_cut(&v[0], &v[1], radius))
-            .count();
+            .count()
+            + usize::from(first_cut);
         if cuts > 0 {
             out["motion_blur_cut_frames"] =
                 obj([("value", num(cuts)), ("source", st("camera_cut"))]);

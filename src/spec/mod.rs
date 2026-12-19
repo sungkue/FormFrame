@@ -1092,7 +1092,7 @@ pub static OPS: &[OpSpec] = &[
             ..OpMeta::NONE
         },
         batch_defaults: &["config", "thresholds"],
-        check: Some(crate::validate::ik_rules),
+        check: Some(crate::validate::clip_edit_rules),
         ..row(
             "clip-edit",
             DomainId::Motion,
@@ -1172,6 +1172,7 @@ pub static OPS: &[OpSpec] = &[
     },
     OpSpec {
         fast: true,
+        check: Some(crate::validate::undo_rules),
         ..row(
             "undo",
             DomainId::Motion,
@@ -1510,17 +1511,20 @@ pub static OPS: &[OpSpec] = &[
         pipeline::OP_JOB_STATUS_REF_KEYS,
         pipeline::OP_JOB_STATUS_AGENTS_GOAL,
     ),
-    row(
-        "job-wait",
-        DomainId::Pipeline,
-        Exec::JobControl,
-        pipeline::OP_JOB_WAIT_SCHEMA,
-        Some(&pipeline::FACET_RESULT_JOB_WAIT),
-        pipeline::OP_JOB_WAIT_REF_GROUP,
-        pipeline::OP_JOB_WAIT_REF_DESC,
-        pipeline::OP_JOB_WAIT_REF_KEYS,
-        pipeline::OP_JOB_WAIT_AGENTS_GOAL,
-    ),
+    OpSpec {
+        check: Some(crate::validate::job_wait_rules),
+        ..row(
+            "job-wait",
+            DomainId::Pipeline,
+            Exec::JobControl,
+            pipeline::OP_JOB_WAIT_SCHEMA,
+            Some(&pipeline::FACET_RESULT_JOB_WAIT),
+            pipeline::OP_JOB_WAIT_REF_GROUP,
+            pipeline::OP_JOB_WAIT_REF_DESC,
+            pipeline::OP_JOB_WAIT_REF_KEYS,
+            pipeline::OP_JOB_WAIT_AGENTS_GOAL,
+        )
+    },
     row(
         "job-cancel",
         DomainId::Pipeline,

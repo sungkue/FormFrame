@@ -2465,7 +2465,8 @@ fn synth_value(
             "video" | "mask_video" => "input.mp4",
             "audio" => "bgm.wav",
             "cameras" => "cameras.json",
-            "tracks" => "tracks.npz",
+            "tracks" => "tracks.json",
+            "views" => "views.json",
             "mapping" => "mapping.json",
             "config" => "qa_config.json",
             "thresholds" => "thresholds.json",
@@ -2582,8 +2583,20 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
     if crate::ext::extension_has_result(op).is_some() {
         return Ok(J::Obj(map));
     }
+    // @rest is an input pose. A motion export needs a playable name.
+    if let Some(clip) = map.get_mut("clip")
+        && let Some(crate::ops::Exec::Model(model)) = crate::ops::lookup(op)
+            .and_then(|o| o.def())
+            .map(|d| &d.exec)
+        && model.motion != crate::ops::MotionEdit::None
+    {
+        *clip = st("Edited");
+    }
     // Satisfy cross-field validators cleanly so EVERY op template passes request_template.
     match op {
+        "undo" => {
+            map.insert("output".into(), st("restored.glb"));
+        }
         "make-model" => {
             map.insert("output".into(), st("model.glb"));
             map.insert(
@@ -2666,7 +2679,9 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "clip-edit" => {
-            if !minimal {
+            if minimal {
+                map.insert("source_clip".into(), st("@rest"));
+            } else {
                 map.insert("source_clip".into(), st("Idle"));
                 map.insert(
                     "append_clips".into(),
@@ -2849,6 +2864,27 @@ pub fn template(name: Option<&str>, minimal: bool) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_templates_distinguish_input_poses_and_export_names() -> R<()> {
+        for minimal in [false, true] {
+            for op in ["retarget", "clip-edit", "align", "silhouette-fit"] {
+                let t = op_template(op, minimal)?;
+                assert_ne!(t["clip"].s()?, "@rest");
+            }
+            assert_eq!(
+                op_template("retarget", minimal)?["tracks"],
+                st("tracks.json")
+            );
+            assert_eq!(
+                op_template("triangulate", minimal)?["views"],
+                st("views.json")
+            );
+            assert_eq!(op_template("undo", minimal)?["output"], st("restored.glb"));
+        }
+        assert_eq!(op_template("clip-edit", true)?["source_clip"], st("@rest"));
+        Ok(())
+    }
 
     #[test]
     fn ground_mist_is_discoverable_without_knowing_the_field() {

@@ -2709,14 +2709,16 @@ mod tests {
             let u = f.map(|c| c * c * (3.0 - 2.0 * c));
             let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
             let [x, y, z] = ip;
+            // GLSL uint addition wraps at the lattice cell immediately below zero.
+            let [x1, y1, z1] = ip.map(|c| c.wrapping_add(1));
             let p0 = mix(
-                mix(hash_u(x, y, z), hash_u(x + 1, y, z), u[0]),
-                mix(hash_u(x, y + 1, z), hash_u(x + 1, y + 1, z), u[0]),
+                mix(hash_u(x, y, z), hash_u(x1, y, z), u[0]),
+                mix(hash_u(x, y1, z), hash_u(x1, y1, z), u[0]),
                 u[1],
             );
             let p1 = mix(
-                mix(hash_u(x, y, z + 1), hash_u(x + 1, y, z + 1), u[0]),
-                mix(hash_u(x, y + 1, z + 1), hash_u(x + 1, y + 1, z + 1), u[0]),
+                mix(hash_u(x, y, z1), hash_u(x1, y, z1), u[0]),
+                mix(hash_u(x, y1, z1), hash_u(x1, y1, z1), u[0]),
                 u[1],
             );
             mix(p0, p1, u[2])

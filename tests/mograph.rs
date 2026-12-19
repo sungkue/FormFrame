@@ -82,6 +82,68 @@ fn dry_run_measures_named_time_motion_and_camera_space_without_writing_frames() 
 }
 
 #[test]
+fn expanded_chart_labels_report_each_other_only_when_their_boxes_overlap() {
+    let dir = TempDir::new("mograph_label_hits");
+    let job = r#"{"op":"shot","renderer":"cpu","width":400,"height":200,"frame":0,"output":"labels.png",
+        "ui":{"report":["expanded","layout","layout_runs"],"layers":[{"chart":{"kind":"bar",
+        "values":[1,2],"labels":["MMMM","WWWW"],"w":0.2,"h":0.4,"label_size":0.06}}]}}"#;
+    let ui = dry(dir.path(), job).unwrap();
+    let spaced = dry(dir.path(), &job.replace("0.2,", "1.4,")).unwrap();
+    let (a, b) = ("ui.layers.0.chart.2", "ui.layers.0.chart.4");
+    for (id, other) in [(a, b), (b, a)] {
+        let hits = cell(ui.get("expanded"), id, "hits");
+        assert_eq!(hits.as_arr(), &[Val::Str(other.into())]);
+        assert_eq!(cell(spaced.get("expanded"), id, "hits"), &Val::Null);
+    }
+    assert_eq!(cell(&ui, "ui.layers.0", "hits"), &Val::Null);
+    assert!(
+        ui.get("layout")
+            .get("overlaps")
+            .get("rows")
+            .as_arr()
+            .is_empty()
+    );
+    assert_eq!(ui.get("layout_runs").get("overlaps").get("n").as_f64(), 0.);
+}
+
+#[test]
+fn expanded_scatter_ignores_markers_and_bounds_dense_label_hits() {
+    let dir = TempDir::new("mograph_dense_labels");
+    let zeros = ["0"; 128].join(",");
+    let labels = [r#""M""#; 128].join(",");
+    for text in [false, true] {
+        let names = if text {
+            format!(r#","labels":[{labels}]"#)
+        } else {
+            String::new()
+        };
+        let chart =
+            format!(r#"{{"chart":{{"kind":"scatter","x":[{zeros}],"values":[{zeros}]{names}}}}}"#);
+        let charts = vec![chart; 6].join(",");
+        let job = format!(
+            r#"{{"op":"shot","renderer":"cpu","width":400,"height":200,"frame":0,
+            "output":"plot.png","ui":{{"report":["expanded"],"layers":[{charts}]}}}}"#
+        );
+        let ui = dry(dir.path(), &job).unwrap();
+        let table = ui.get("expanded");
+        if text {
+            assert!(table.get("hits_truncated").as_bool());
+            let hits = cell(table, "ui.layers.0.chart.1", "hits").as_arr();
+            assert_eq!(hits.len(), 127);
+            assert!(
+                hits.iter()
+                    .all(|id| id.as_str().starts_with("ui.layers.0.chart."))
+            );
+        } else {
+            let rows = table.get("rows").as_arr();
+            assert_eq!(rows.len(), 6 * 129);
+            assert!(rows.iter().all(|r| r.as_arr()[11] == Val::Null));
+            assert_eq!(table.get("hits_truncated"), &Val::Null);
+        }
+    }
+}
+
+#[test]
 fn timing_edge_binds_a_visible_marker_to_a_waveform_in_one_shot() {
     let dir = TempDir::new("mograph_timing");
     let result = run_cli_checked(

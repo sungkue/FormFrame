@@ -204,6 +204,7 @@ fn skinned_seams_cache_and_conflict() {
     );
     assert!(image.is_file());
     let m = Model::load(&output).unwrap();
+    assert!(m.bin.len() < Model::load(&input).unwrap().bin.len());
     let mesh = &m.meshes[0];
     for row in &mesh.weights {
         assert!((row.iter().map(|p| p.1).sum::<f64>() - 1.0).abs() < 1e-4);
@@ -354,6 +355,14 @@ fn zero_error_prevents_movement() {
     );
     assert_eq!(result["faces_after"].u().unwrap(), before);
     assert_eq!(result["max_error_used"].f().unwrap(), 0.0);
+    let m = Model::load(&output).unwrap();
+    // Five vertex attributes, indices, animation times and rotations.
+    assert_eq!(m.doc["accessors"].items().unwrap().len(), 8);
+    let views = m.doc["bufferViews"].items().unwrap();
+    assert_eq!(views.len(), 8);
+    let bytes: usize = views.iter().map(|v| v["byteLength"].u().unwrap()).sum();
+    assert_eq!(m.bin.len(), bytes);
+    m.clip("turn").unwrap();
     // nothing could collapse, so the 25% target is reported missed, not passed over
     assert_eq!(
         result["target_faces"].u().unwrap(),
@@ -368,4 +377,36 @@ fn zero_error_prevents_movement() {
             .starts_with("mesh-polish simplification: missed its target by")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn opaque_references_keep_original_buffer_views() {
+    let tmp = TempDir::new("qem");
+    let input = tmp.path().join("input.glb");
+    fixture(&input, false);
+    let original = Model::load(&input).unwrap();
+    for (key, data) in [
+        ("extensions", r#"{"VENDOR_data":{"bufferView":0}}"#),
+        ("extras", r#"{"bufferView":0}"#),
+    ] {
+        let mut doc = original.doc.clone();
+        doc["asset"][key] = formframe::parse(data.as_bytes()).unwrap();
+        let output = tmp.path().join(format!("{key}.glb"));
+        fs::write(&input, build_glb(&doc.dump(), &original.bin)).unwrap();
+        run(
+            &format!(
+                r#"{{"op":"mesh-polish","model":"{}","output":"{}","simplify_target_ratio":0.5}}"#,
+                path(&input),
+                path(&output)
+            ),
+            true,
+        );
+        let saved = Model::load(&output).unwrap();
+        assert_eq!(saved.doc["asset"][key], doc["asset"][key]);
+        assert_eq!(
+            saved.doc["bufferViews"].items().unwrap()[0],
+            doc["bufferViews"].items().unwrap()[0]
+        );
+        assert!(saved.bin.starts_with(&original.bin));
+    }
 }

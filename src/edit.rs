@@ -271,8 +271,7 @@ struct Graph {
     clip_audio: usize,
     tracks: usize,
     sources: Vec<Source>,
-    /// Rows of the clips' marks tables inside the clip trims, in output seconds, in edit order;
-    /// None when no clip gave a marks table.
+    /// Trimmed clip marks in edit order, followed by the edit's own named times.
     marks: Option<Marks>,
 }
 impl Graph {
@@ -316,9 +315,14 @@ impl Graph {
         let mut events = Vec::new();
         // shot seconds kept by the clips that gave a marks table, for a mark no clip plays
         let mut windows = vec![];
-        // a clip's events file is read only when something uses it: event sounds or a named start_s
+        // A named edit time may itself depend on a clip mark.
         let named = |t: &J| t["start_s"].s().is_ok();
-        let read = j["event_audio"] != J::Null || j["audio_tracks"].list()?.iter().any(named);
+        let has_marks = j["marks"] != J::Null && !j["marks"].obj()?.is_empty();
+        let read =
+            j["event_audio"] != J::Null || has_marks || j["audio_tracks"].list()?.iter().any(named);
+        // Round cumulative boundaries once. Rounding each duration independently
+        // accumulates A/V drift. Absorb floating-point noise at half-frame ties.
+        let frame = |s: f64| (s * fps + 1e-9).round() as i64;
         for (i, c) in clips.iter().enumerate() {
             let (start, dur) = trim(c, &media[i], "video", &format!("clips[{i}]"))?;
             let fade = fades(c, dur, false)?;
@@ -351,17 +355,6 @@ impl Graph {
                     "aspect_padded",
                 );
             }
-            g.filters.push(format!("[{i}:v:0]trim=start={from}:duration={dur},setpts=PTS-STARTPTS,{raw}{fit},setsar=1,fps={fps},format=yuv444p,settb=AVTB{fade}[v{i}]"));
-            if keep {
-                let src = if stream(&media[i], "audio").is_some() {
-                    format!(
-                        "[{i}:a:0]atrim=start={start}:duration={dur},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad"
-                    )
-                } else {
-                    "anullsrc=r=48000:cl=stereo".into()
-                };
-                g.filters.push(format!("{src},atrim=duration={dur}[a{i}]"));
-            }
             if !clip_audio && stream(&media[i], "audio").is_some() {
                 adjusted(
                     &format!("clips.{i}"),
@@ -390,6 +383,44 @@ impl Graph {
                 ));
             }
             let offset = if i == 0 { 0. } else { g.total - overlap };
+            let end = offset + dur;
+            if !end.is_finite() || end * fps.max(1e6) >= i64::MAX as f64 {
+                return fail(&format!(
+                    "clips[{i}]: timeline exceeds FFmpeg timestamp range"
+                ));
+            }
+            let first = frame(offset);
+            let frames = frame(end) - first;
+            let overlap_frames = frame(g.total) - first;
+            let mut preroll = "";
+            let mut limit = String::new();
+            if raw.is_empty() {
+                if frames <= 0 {
+                    return fail(&format!(
+                        "clips[{i}]: {dur} s maps to zero frames at {fps} fps; lengthen the clip or increase fps"
+                    ));
+                }
+                // A trim can start inside the last source frame. Keep its image available.
+                if from > 0. {
+                    preroll = "tpad=stop_mode=clone:stop=1,";
+                }
+                limit = format!(",tpad=stop_mode=clone:stop=-1,trim=end_frame={frames}");
+            }
+            // Keep fps's exact frame time base across xfade chains. Converting to
+            // microseconds can move an NTSC cut a tick past the last frame.
+            g.filters.push(format!("[{i}:v:0]{preroll}trim=start={from}:duration={dur},setpts=PTS-STARTPTS,{raw}{fit},setsar=1,fps={fps},format=yuv444p{limit}{fade}[v{i}]"));
+            if keep {
+                // Retain leading silence when the source audio starts after the video.
+                let src = if stream(&media[i], "audio").is_some() {
+                    format!(
+                        "[{i}:a:0]atrim=start={start}:end={},asetpts=PTS-{start}/TB,aresample=48000:first_pts=0,aformat=channel_layouts=stereo,apad",
+                        start + dur
+                    )
+                } else {
+                    "anullsrc=r=48000:cl=stereo".into()
+                };
+                g.filters.push(format!("{src},atrim=duration={dur}[a{i}]"));
+            }
             g.starts.push(offset);
             if keep && stream(&media[i], "audio").is_some() {
                 g.sources.push(Source {
@@ -427,17 +458,25 @@ impl Graph {
                     g.audio = Some("a0".into())
                 }
             } else {
-                let join = if overlap > 0. {
-                    match tr["filter"].s() {
-                        Ok(raw) => raw.to_string(),
-                        Err(_) => {
-                            let ty = tr["type"].s()?;
-                            let ty = ALIASES.iter().find(|a| a.0 == ty).map_or(ty, |a| a.1);
-                            format!("xfade=transition={ty}:duration={overlap}:offset={offset}")
-                        }
-                    }
+                let join = if let Ok(raw) = tr["filter"].s() {
+                    raw.to_string()
+                } else if overlap_frames > 0 {
+                    let ty = tr["type"].s()?;
+                    let ty = ALIASES.iter().find(|a| a.0 == ty).map_or(ty, |a| a.1);
+                    let duration = overlap_frames as f64 / fps;
+                    let at = first as f64 / fps;
+                    format!("xfade=transition={ty}:duration={duration}:offset={at}")
                 } else {
-                    format!("concat=n=2:v=1:a=0,fps={fps},settb=AVTB")
+                    if overlap > 0. {
+                        adjusted(
+                            &format!("clips.{i}.transition.duration_s"),
+                            J::Num(overlap),
+                            num(0),
+                            "subframe_video_cut",
+                        );
+                    }
+                    // concat infers zero duration for a single-frame segment.
+                    format!("concat=n=2:v=1:a=0,setpts=N/({fps}*TB),fps={fps}")
                 };
                 g.filters.push(format!("[{}][v{i}]{join}[cut{i}]", g.video));
                 g.video = format!("cut{i}");
@@ -451,8 +490,11 @@ impl Graph {
                     g.audio = Some(format!("mix{i}"));
                 }
             }
-            g.total += dur - overlap;
+            g.total = end;
             prev = dur;
+        }
+        if has_marks {
+            crate::bind::edit_marks(&j["marks"], g.marks.get_or_insert_default(), fps, g.total)?;
         }
         if j["event_audio"] != J::Null {
             collect_events(
@@ -500,11 +542,12 @@ impl Graph {
             let i = k + clips.len();
             let (start, len) = trim(t, &media[i], "audio", &format!("audio_tracks[{k}]"))?;
             let delay = match &t["start_s"] {
-                // a time expression: its names are the clip marks, in output seconds
+                // Clip marks, edit marks and edit boundaries are all in output seconds.
                 v @ J::Str(_) => crate::bind::edit_time(
                     v,
                     g.marks.as_deref().unwrap_or_default(),
                     fps,
+                    g.total,
                     &format!("audio_tracks[{k}].start_s"),
                 )
                 .map_err(|e| {
@@ -922,6 +965,10 @@ mod tests {
         let with_audio = build(&media)?;
         assert_eq!(with_audio.seeks, [0.]);
         assert!(with_audio.filters[0].contains("trim=start=7.25:duration=0.75"));
+        assert!(
+            with_audio.filters[1]
+                .contains("atrim=start=7.25:end=8,asetpts=PTS-7.25/TB,aresample=48000:first_pts=0")
+        );
         media["streams"] = arr([media["streams"].items()?[0].clone()]);
         let video = build(&media)?;
         assert_eq!(video.seeks, [6.]);
@@ -929,6 +976,121 @@ mod tests {
         assert_eq!(video.total, with_audio.total);
         media["format"] = J::Null;
         assert_eq!(build(&media)?.seeks, [0.]);
+        Ok(())
+    }
+    #[test]
+    fn one_frame_cuts_and_fractional_durations_keep_their_pictures() -> R<()> {
+        let dir = std::env::temp_dir().join(format!("formframe-edit-cuts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let output = dir.join("cuts.mp4");
+        let path = output.to_str().ok_or("invalid test path")?;
+        let clips = [1. / 30., 1. / 30., 0.15, 0.15]
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let color = if i % 2 == 0 {
+                    [0., 0., 255.]
+                } else {
+                    [255., 0., 0.]
+                };
+                obj([("color", nums(color)), ("duration_s", J::Num(d))])
+            });
+        let mut job = obj([
+            ("op", st("edit")),
+            ("clips", arr(clips)),
+            ("output", st(path)),
+            ("width", num(64)),
+            ("height", num(64)),
+            ("fps", num(30)),
+            ("threads", num(1)),
+            ("codec", st("mpeg4")),
+        ]);
+        execute(&job)?;
+        let decoded = child_output(Command::new(crate::media::ffmpeg()).args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-vf",
+            "scale=1:1",
+            "-fps_mode",
+            "passthrough",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ]))?;
+        let _ = std::fs::remove_file(output);
+        assert!(decoded.status.success());
+        let colors: String = decoded
+            .stdout
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| if p[0] > p[2] { 'R' } else { 'B' })
+            .collect();
+        assert_eq!(colors, "BRBBBBBRRRR");
+        let ntsc = dir.join("ntsc.mp4");
+        job["output"] = st(ntsc.to_str().ok_or("invalid test path")?);
+        job["fps"] = J::Num(30000. / 1001.);
+        job["clips"] = arr((0..7).map(|i| {
+            let mut clip = obj([("color", nums([0.; 3])), ("duration_s", J::Num(0.12))]);
+            if i > 0 {
+                clip["transition"] = obj([("type", st("fade")), ("duration_s", J::Num(0.04))]);
+            }
+            clip
+        }));
+        execute(&job)?;
+        let info = probe(&ntsc)?;
+        let _ = std::fs::remove_file(ntsc);
+        let _ = std::fs::remove_dir(dir);
+        let duration = stream(&info, "video").ok_or("no NTSC video")?["duration"]
+            .s()?
+            .parse::<f64>()?;
+        assert!((duration - 18. * 1001. / 30000.).abs() < 1e-5, "{duration}");
+        Ok(())
+    }
+    #[test]
+    fn fractional_crossfades_share_the_clip_frame_grid() -> R<()> {
+        let job = parse(br#"{"clips":[{},{"transition":{"type":"fade","duration_s":0.03}},{"transition":{"type":"fade","duration_s":0.01}}]}"#)?;
+        let media = std::array::from_fn::<_, 3, _>(|_| still(64, 64, 0.15));
+        let graph = Graph::build(&job, &media, 64, 64, 20.)?;
+        let filters = graph.filters.join(";");
+        assert!(filters.contains("trim=end_frame=3[v0]"));
+        assert!(filters.contains("trim=end_frame=3[v1]"));
+        assert!(filters.contains("xfade=transition=fade:duration=0.05:offset=0.1"));
+        assert!(filters.contains("concat=n=2:v=1:a=0"));
+        let one = parse(br#"{"clips":[{}]}"#)?;
+        for d in [0.0, -0.5, 0.001, 1e20] {
+            assert!(Graph::build(&one, &[still(64, 64, d)], 64, 64, 30.).is_err());
+        }
+        let raw = parse(br#"{"clips":[{"filter":"setpts=2*PTS"}]}"#)?;
+        let graph = Graph::build(&raw, &[still(64, 64, 1.)], 64, 64, 30.)?;
+        assert!(graph.filters[0].contains("setpts=2*PTS"));
+        assert!(!graph.filters[0].contains("trim=end_frame="));
+        Ok(())
+    }
+    #[test]
+    fn edit_marks_bind_tracks_after_clip_placement() -> R<()> {
+        let mut job = parse(br#"{"clips":[{"events":{"cols":["name","s"],"rows":[["hit",0.5]]}},{"events":{"cols":["name","s"],"rows":[["hit",0.5]]}}],"marks":{"cue":"hit#2","line":{"at":"cue-3f","dur":"3f"}},"audio_tracks":[{"start_s":"after:line"}]}"#)?;
+        let track = parse(br#"{"streams":[{"codec_type":"audio","duration":"0.2"}]}"#)?;
+        let media = [still(64, 64, 1.), still(64, 64, 1.), track];
+        let build = |job: &J| Graph::build(job, &media, 64, 64, 30.);
+        for t in [st("hit#2"), J::Num(1.5), st("45f"), st("end-0.5s")] {
+            job["marks"]["cue"] = t;
+            let graph = build(&job)?;
+            assert!(graph.filters.join(";").contains("adelay=72000S:all=1"));
+            assert!(graph.marks.unwrap().contains(&("cue".into(), 1.5)));
+        }
+        job["audio_tracks"] = J::Null;
+        for invalid in [r#"{"hit":1}"#, r#"{"cue":"unknown"}"#, r#"{"cue":"cue"}"#] {
+            job["marks"] = parse(invalid.as_bytes())?;
+            assert!(build(&job).is_err());
+        }
         Ok(())
     }
     #[test]

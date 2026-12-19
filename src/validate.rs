@@ -428,6 +428,7 @@ fn one_of_error(
 enum PathSeg<'a> {
     Root(&'a str),
     Key(&'a str),
+    MapKey(&'a str),
     Index(usize),
 }
 
@@ -437,7 +438,7 @@ fn format_path(path: &[PathSeg<'_>]) -> String {
     for seg in path {
         match *seg {
             PathSeg::Root(s) => out.push_str(s),
-            PathSeg::Key(k) => {
+            PathSeg::Key(k) | PathSeg::MapKey(k) => {
                 out.push('.');
                 out.push_str(k);
             }
@@ -452,7 +453,7 @@ fn format_path(path: &[PathSeg<'_>]) -> String {
 fn path_has_dot(path: &[PathSeg<'_>]) -> bool {
     path.iter().any(|seg| match *seg {
         PathSeg::Root(s) => s.contains('.'),
-        PathSeg::Key(_) => true,
+        PathSeg::Key(_) | PathSeg::MapKey(_) => true,
         PathSeg::Index(_) => false,
     })
 }
@@ -770,7 +771,12 @@ fn format_alias_heal(a: &crate::spec::capability::SelfHealAlias, root_op: &str) 
     }
 }
 
-fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<HealInfo>) {
+fn cold_field_hint(
+    k: &str,
+    s: &SchemaSpec,
+    root_op: &str,
+    path: &[PathSeg<'_>],
+) -> (String, Option<HealInfo>) {
     if let Some(alias) = crate::spec::capability::lookup_alias(Some(root_op), k) {
         return (
             format!("; did you mean '{}'?", alias.target),
@@ -795,10 +801,21 @@ fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<He
     let text = format!("; did you mean {}?", quoted.join(", "));
     let heal = {
         let first = &hints[0];
+        // --fields descends through arrays by property and through named maps by '*'.
+        let mut field = String::new();
+        for seg in path {
+            match seg {
+                PathSeg::Key(key) => field.push_str(key),
+                PathSeg::MapKey(_) => field.push('*'),
+                PathSeg::Root(_) | PathSeg::Index(_) => continue,
+            }
+            field.push('.');
+        }
+        field.push_str(first);
         Some(HealInfo {
             did_you_mean: Some(first.clone()),
             hint: format!(
-                "use '{first}' (run: formframe tool describe --op {root_op} --fields {first} --json)"
+                "use '{first}' (run: formframe tool describe --op {root_op} --fields {field} --json)"
             ),
         })
     };
@@ -1165,7 +1182,7 @@ fn fields_spec_inner<'a>(
                 }
                 let name = format_path(path);
                 let mut msg = format!("{name}: unknown field '{k}'");
-                let (hint_txt, field_heal) = cold_field_hint(k, s, root_op);
+                let (hint_txt, field_heal) = cold_field_hint(k, s, root_op, path);
                 msg.push_str(&hint_txt);
                 if heal.is_none() && field_heal.is_some() {
                     *heal = field_heal;
@@ -1194,7 +1211,7 @@ fn fields_spec_inner<'a>(
                     fields_spec_inner(val, f, path, root_op, allow_refs, false, bound, errs, heal);
                     path.pop();
                 } else if let AddlProps::Schema(extra) = s.additional_properties {
-                    path.push(PathSeg::Key(k.as_str()));
+                    path.push(PathSeg::MapKey(k.as_str()));
                     fields_spec_inner(
                         val, extra, path, root_op, allow_refs, false, bound, errs, heal,
                     );
@@ -1596,10 +1613,21 @@ pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
 
 /// The op's own value checks (`OpDef::check`).
 pub(crate) fn op_check(j: &J) -> R<()> {
-    match crate::ops::lookup(j["op"].s()?)
-        .and_then(|o| o.def())
-        .and_then(|d| d.check)
+    let Some(op) = crate::ops::lookup(j["op"].s()?).and_then(|o| o.def()) else {
+        return Ok(());
+    };
+    // Model::clip always resolves @rest to the bind pose, even after a named export.
+    if let crate::ops::Exec::Model(model) = &op.exec
+        && model.motion != crate::ops::MotionEdit::None
+        && !model.is_analysis(&j["mode"])
+        && j["clip"].s().ok() == Some("@rest")
     {
+        return fail(&format!(
+            "{}.clip: @rest is the rest pose; choose a different output clip name",
+            op.name
+        ));
+    }
+    match op.check {
         Some(check) => check(j),
         None => Ok(()),
     }
@@ -1754,7 +1782,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                     .filter(|&p| p != "op")
                     .collect();
                 let mut msg = format!("{op}: unknown field '{k}'");
-                let (hint_txt, field_heal) = cold_field_hint(k, spec, op);
+                let (hint_txt, field_heal) = cold_field_hint(k, spec, op, &path);
                 msg.push_str(&hint_txt);
                 if heal.is_none() && field_heal.is_some() {
                     heal = field_heal;
@@ -2099,7 +2127,30 @@ pub(crate) fn pyramid_rules(j: &J) -> R<()> {
     }
     Ok(())
 }
-pub(crate) fn ik_rules(j: &J) -> R<()> {
+pub(crate) fn job_wait_rules(j: &J) -> R<()> {
+    if j["job_id"] != J::Null && j["job_ids"] != J::Null {
+        return fail("supply job_id or job_ids");
+    }
+    Ok(())
+}
+pub(crate) fn undo_rules(j: &J) -> R<()> {
+    if j["output"] == J::Null && matches!(j["in_place"], J::Null | J::Bool(false)) {
+        return fail("undo: specify 'output' or 'in_place': true");
+    }
+    // In-place rollback replaces the destination and consumes the model's checkpoint.
+    if j["in_place"] == J::Bool(true)
+        && let Ok(out) = j["output"].s()
+        && crate::pal::paths::canonical_key(Path::new(out))?
+            != crate::pal::paths::canonical_key(Path::new(j["model"].s()?))?
+    {
+        return fail("undo: remove in_place when writing to a different output");
+    }
+    Ok(())
+}
+pub(crate) fn clip_edit_rules(j: &J) -> R<()> {
+    if !matches_required_choice_spec(j, crate::spec::motion::OP_CLIP_EDIT_SCHEMA.any_of) {
+        return fail("clip-edit requires source_clip, keyposes, solve_6dof, or locomotion");
+    }
     if crate::batch::dependencies(&j["ik_targets"]).is_empty() {
         for g in j["ik_targets"].list()? {
             crate::shot_world::validate_ik(g, false)?;
@@ -2650,6 +2701,90 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("did you mean 'event_audio'?"), "{e}");
+    }
+
+    #[test]
+    fn nested_hints_point_to_resolvable_schema_paths() {
+        for (extra, field) in [
+            (r#""lens":{"motion_blru":true}"#, "lens.motion_blur"),
+            (
+                r#""actors":[{"model":"a.glb","cloth_sway":{"material":"m","SkirtWindDrga":1}}]"#,
+                "actors.cloth_sway.SkirtWindDrag",
+            ),
+            (
+                r#""actors":[{"model":"a.glb","cloth_sway":{"material":"m","SkirtHz":1}}]"#,
+                "actors.cloth_sway",
+            ),
+            (
+                r#""ui":{"subtitles":{"speakers":{"a.b":{"lable":"T"}}}}"#,
+                "ui.subtitles.speakers.*.label",
+            ),
+        ] {
+            let err =
+                request(&shot(&format!(r#","output":"a.png","frame":0,{extra}"#))).unwrap_err();
+            let hint = &err.downcast_ref::<crate::HintError>().unwrap().hint;
+            assert!(hint.contains(&format!("--fields {field} --json")), "{hint}");
+            crate::discovery::describe_op_brief("shot", Some(&[field.into()]), false).unwrap();
+        }
+    }
+
+    #[test]
+    fn dry_run_checks_job_ids_undo_destination_and_clip_source() {
+        for (job, expected) in [
+            (
+                r#"{"op":"job-wait","job_id":"a","job_ids":["b"]}"#,
+                "job_id or job_ids",
+            ),
+            (r#"{"op":"undo","model":"a.glb"}"#, "in_place"),
+            (
+                r#"{"op":"undo","model":"a.glb","in_place":false}"#,
+                "in_place",
+            ),
+            (
+                r#"{"op":"undo","model":"a.glb","in_place":true,"output":"b.glb"}"#,
+                "different output",
+            ),
+            (
+                r#"{"op":"clip-edit","model":"a.glb","clip":"Walk","output":"b.glb"}"#,
+                "source_clip",
+            ),
+        ] {
+            let mut job = parse(job.as_bytes()).unwrap();
+            for dry in [true, false] {
+                job["dry_run"] = J::Bool(dry);
+                let err = request(&job).unwrap_err().to_string();
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        for job in [
+            r#"{"op":"job-wait","job_ids":["a","b"]}"#,
+            r#"{"op":"undo","model":"a.glb","in_place":true}"#,
+            r#"{"op":"undo","model":"a.glb","in_place":true,"output":"./a.glb"}"#,
+            r#"{"op":"clip-edit","model":"a.glb","clip":"Walk","source_clip":"@rest","output":"b.glb"}"#,
+        ] {
+            request(&parse(job.as_bytes()).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn rest_pose_is_an_input_not_an_exported_clip_name() {
+        for op in ["clip-edit", "retarget", "align", "silhouette-fit"] {
+            let mut job = crate::discovery::template(Some(op), true).unwrap();
+            job["clip"] = st("@rest");
+            let err = request(&job).unwrap_err().to_string();
+            assert!(
+                err.contains("@rest") && err.contains("output clip"),
+                "{op}: {err}"
+            );
+        }
+        let mut root = crate::discovery::template(Some("root-motion"), true).unwrap();
+        root["clip"] = st("@rest");
+        root["mode"] = st("extract");
+        request(&root).unwrap();
+        root["mode"] = st("keep");
+        root["output"] = st("out.glb");
+        assert!(request(&root).unwrap_err().to_string().contains("@rest"));
+        request(&shot(r#","clip":"@rest","frame":0,"output":"a.png""#)).unwrap();
     }
 
     #[test]

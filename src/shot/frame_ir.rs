@@ -106,14 +106,14 @@ impl<'a> FrameIR<'a> {
         let (_, radius) = bounds_sphere(scene.lo, scene.hi);
         let views = &ctx.cameras.views;
         let view = views[i];
-        let is_cut = i > 0 && is_camera_cut(&views[i - 1], &views[i], radius);
-        let prev_view = if i > 0 {
-            (!is_cut).then(|| views[i - 1])
-        } else if scene.film.has_actor_motion_blur() && f > 0 {
-            Some(view)
-        } else {
-            None
-        };
+        let previous = i
+            .checked_sub(1)
+            .map(|p| &views[p])
+            .or(ctx.cameras.before_start.as_ref())
+            // With no usable prior view, actor velocities can still blur against a fixed camera.
+            .or_else(|| (f > 0 && scene.film.has_actor_motion_blur()).then_some(&view));
+        let is_cut = previous.is_some_and(|prev| is_camera_cut(prev, &view, radius));
+        let prev_view = previous.filter(|_| !is_cut).copied();
         let actor_motions = if scene.film.has_actor_motion_blur() {
             compute_actor_motion_spans(&scene.actors, f, world.start, fps, &world.clock, is_cut)
         } else {

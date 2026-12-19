@@ -172,7 +172,9 @@ pub const OP_SYNC_CHECK_SCHEMA: SchemaSpec = SchemaSpec {
         FieldSpec {
             name: "views",
             schema: SchemaSpec {
-                description: Some("Two or more view names mapped to their 2D tracks."),
+                description: Some(
+                    "Two or more view names mapped to their 2D tracks at the same fps.",
+                ),
                 one_of: &[
                     SchemaSpec {
                         ty: TypeSpec::One("string"),
@@ -282,6 +284,7 @@ pub const OP_TRIANGULATE_SCHEMA: SchemaSpec = SchemaSpec {
                 description: Some(
                     "Reprojection error (px) above which a view is dropped as outlier. Default 4; also the rms target.",
                 ),
+                minimum: Some(0.0),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -5204,7 +5207,7 @@ pub const OP_SAMPLE_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 title: Some("Sample a shot actor's timeline, not the bare clip"),
                 description: Some(
-                    "A shot actor (shot.actors[] item); its clip, placement and timeline are sampled instead of the bare clip.",
+                    "Samples the clip, placement and timeline of a shot.actors[] item. Live IK, spring chains and wind are skipped and listed in adjusted. To sample the solved pose, bake it with clip-edit first.",
                 ),
                 ref_name: Some("shot_actor"),
                 ..SchemaSpec::EMPTY
@@ -5282,7 +5285,7 @@ pub const OP_SAMPLE_SCHEMA: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Ground height in result space, m. Default: the lowest per-bone 5th-percentile y of the sampled bones (contact-detect's per-point ground); the value used is result.summary.ground_y.",
+                                "Ground height in result space, m. Defaults to the lowest per-bone 5th-percentile y, which requires at least one sampled bone. See result.summary.ground_y.",
                             ),
                             ..SchemaSpec::EMPTY
                         },
@@ -5518,6 +5521,13 @@ pub const OP_UNDO_SCHEMA: SchemaSpec = SchemaSpec {
         },
         SchemaSpec {
             required: &["in_place"],
+            properties: &[FieldSpec {
+                name: "in_place",
+                schema: SchemaSpec {
+                    const_val: Some(ConstVal::Bool(true)),
+                    ..SchemaSpec::EMPTY
+                },
+            }],
             ..SchemaSpec::EMPTY
         },
     ],

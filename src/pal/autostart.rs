@@ -1,4 +1,27 @@
 use crate::{R, fail};
+use std::{ffi::OsString, path::PathBuf};
+
+const PRESETS_DIR: &str = "FORMFRAME_PRESETS_DIR";
+
+// The daemon starts beside the executable. Resolve relative packs in the calling CLI's directory.
+fn preset_override(dir: Option<OsString>) -> std::io::Result<Option<PathBuf>> {
+    dir.filter(|p| !p.is_empty() && std::path::Path::new(p).is_relative())
+        .map(std::path::absolute)
+        .transpose()
+}
+
+#[test]
+fn only_relative_preset_paths_need_a_child_override() -> R<()> {
+    let dir = std::env::current_dir()?.join("studio 한글");
+    assert_eq!(
+        preset_override(Some("studio 한글".into()))?,
+        Some(dir.clone())
+    );
+    assert_eq!(preset_override(Some(dir.into_os_string()))?, None);
+    assert_eq!(preset_override(Some(OsString::new()))?, None);
+    assert_eq!(preset_override(None)?, None);
+    Ok(())
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct LaunchOptions<'a> {
@@ -15,7 +38,7 @@ pub struct LaunchOptions<'a> {
 mod platform {
     use super::*;
     use std::{
-        ffi::{OsStr, OsString, c_void},
+        ffi::{OsStr, c_void},
         fs::OpenOptions,
         os::windows::{
             ffi::OsStrExt,
@@ -69,6 +92,42 @@ mod platform {
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain([0]).collect()
     }
+    // Preserve the inherited block's order, including per-drive entries such as =C:.
+    fn child_environment(
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        presets: &OsStr,
+    ) -> Vec<u16> {
+        let mut block = Vec::new();
+        for (key, value) in vars {
+            let value = if key.eq_ignore_ascii_case(OsStr::new(PRESETS_DIR)) {
+                presets
+            } else {
+                &value
+            };
+            block.extend(key.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(value.encode_wide().chain([0]));
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+    #[test]
+    fn child_environment_replaces_only_the_preset_value() {
+        let vars = [
+            ("=C:".into(), r"C:\work".into()),
+            ("FormFrame_Presets_Dir".into(), "studio".into()),
+            ("OTHER".into(), "x=y".into()),
+        ];
+        assert_eq!(
+            child_environment(vars, OsStr::new(r"C:\한글\studio")),
+            wide(OsStr::new(
+                "=C:=C:\\work\0FormFrame_Presets_Dir=C:\\한글\\studio\0OTHER=x=y\0"
+            ))
+        );
+    }
     fn event_name(pid: u32) -> Vec<u16> {
         wide(OsStr::new(&format!("Local\\FormFrameReady-{pid}")))
     }
@@ -116,8 +175,16 @@ mod platform {
                 .ok_or("missing executable directory")?
                 .as_os_str(),
         );
+        let mut block = preset_override(std::env::var_os(PRESETS_DIR))?
+            .map(|dir| child_environment(std::env::vars_os(), dir.as_os_str()));
+        let mut flags = 0x08000000; // CREATE_NO_WINDOW
+        let env = block.as_mut().map_or(null_mut(), |b| {
+            flags |= 0x400; // CREATE_UNICODE_ENVIRONMENT
+            b.as_mut_ptr().cast()
+        });
         // SAFETY: The repr(C) structures contain only integers and pointers (zero is valid).
-        // All strings are terminated, cmd is writable, and both waited handles remain owned.
+        // Strings and the optional double-NUL UTF-16 environment live through CreateProcessW.
+        // cmd is writable, and both waited handles remain owned.
         unsafe {
             let mut startup: Startup = std::mem::zeroed();
             startup.size = std::mem::size_of::<Startup>() as u32;
@@ -128,8 +195,8 @@ mod platform {
                 null_mut(),
                 null_mut(),
                 0,
-                0x08000000,
-                null_mut(),
+                flags,
+                env,
                 cwd.as_ptr(),
                 &mut startup,
                 &mut info,
@@ -176,7 +243,6 @@ mod platform {
     use std::{
         fs::OpenOptions,
         os::unix::process::CommandExt,
-        path::PathBuf,
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
@@ -203,6 +269,9 @@ mod platform {
             .stderr(Stdio::from(log));
         if let Some(dir) = path.parent() {
             cmd.current_dir(dir);
+        }
+        if let Some(dir) = preset_override(std::env::var_os(PRESETS_DIR))? {
+            cmd.env(PRESETS_DIR, dir);
         }
         if let Some(pin) = opts.pin {
             cmd.arg(if pin { "--pin" } else { "--no-pin" });

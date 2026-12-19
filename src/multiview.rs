@@ -2,7 +2,7 @@ use crate::{
     R, fail,
     json::*,
     math::*,
-    stages::{points, projection, view_sources},
+    stages::{check_view_rate, points, projection, view_sources},
     timeline::median,
     tracks::{Tracks, fill, rate},
 };
@@ -631,12 +631,7 @@ fn load_views(j: &J) -> R<Views> {
             if keys.is_empty() || keys.len() != obj.len() {
                 return fail("inconsistent joint schema");
             }
-            if let Ok(f) = d["fps"].f() {
-                if source_rate.is_some_and(|v: f64| (v - f).abs() > 1e-4) {
-                    return fail("view frame rates disagree");
-                }
-                source_rate = Some(f)
-            }
+            check_view_rate(&mut source_rate, &d)?;
             let mut pass = vec![];
             for key in &keys {
                 let row = d["joints"][key.as_str()].items()?;
@@ -890,6 +885,36 @@ fn reprojection_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synchronized_frames_need_matching_rates_and_nonnegative_tolerance() {
+        let mut j = parse(
+            br#"{"op":"sync-check","views":{
+            "a":{"fps":25,"joints":{"p":[[0,1],[0,0],[0,1]]}},
+            "b":{"fps":50,"joints":{"p":[[0,1],[0,0],[0,1]]}}},
+            "events":[{"joint":"p","kind":"apex"}],"tolerance_f":0}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::stages::sync(&j)
+                .unwrap_err()
+                .to_string()
+                .contains("frame rates")
+        );
+        j["views"]["b"]["fps"] = num(25);
+        assert_eq!(crate::stages::sync(&j).unwrap()["status"], st("pass"));
+        let mut tri = parse(
+            br#"{"op":"triangulate","views":"views.json","cameras":"cameras.json","error_px":0}"#,
+        )
+        .unwrap();
+        crate::validate::request_template(&tri).unwrap();
+        tri["error_px"] = J::Num(-1.);
+        assert!(
+            crate::validate::request_template(&tri)
+                .unwrap_err()
+                .to_string()
+                .contains("error_px")
+        );
+    }
     #[test]
     fn axis_follows_turn_and_falls_back_without_heading() {
         let x = V(1., 0., 0.);

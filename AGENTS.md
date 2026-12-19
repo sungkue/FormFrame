@@ -56,3 +56,12 @@ Presets (tool preset <family> <name> --json): look, material, shader, terrain, s
 Photoreal: formframe shot JOB.json --photoreal on (static GLB + camera motion)
 ```
 <!-- END OPSPEC CAPABILITY MAP -->
+
+## 엔진 유지보수 원칙
+
+- Cargo 의존성 0개와 단일 패키지를 유지한다. 외부 도구는 서브프로세스·IPC로만 연결한다.
+- 연산자와 필드는 `src/spec/`의 `OpSpec`에서 정의하고 스키마·문서·CLI 검색 결과를 함께 검증한다. 자동 생성 구간은 직접 편집하지 않는다.
+- 렌더러는 `FrameIR`·`DualClock`을 공유하고 지원 여부는 `BackendCaps`에서 판단한다. CPU 출력은 1·4스레드 간 SHA-256이 같아야 한다.
+- Rust 파일은 `src/그룹/파일.rs` 깊이까지만 둔다. OS FFI는 `src/pal/`에 격리하고 모든 `unsafe`에 `// SAFETY:` 근거를 적는다.
+- 자동 보정은 `adjusted`에 남긴다. QA 불합격은 종료 코드 0, 실행·검증 오류는 1을 유지한다.
+- 변경 후 회귀 테스트를 추가·갱신하고 포맷·Clippy·오프라인 릴리스 테스트와 빌드를 통과시킨다. 세부 기준은 [아키텍처](docs/ARCHITECTURE.md)를 따른다.

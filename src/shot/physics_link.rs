@@ -103,6 +103,11 @@ pub(super) fn apply(job: &mut Cow<'_, J>, world: &World, fps: f64) -> R<Vec<J>> 
                     Ok(None) if explicit.is_none() && world.physics.passes.is_empty() => continue,
                     Ok(v) => v,
                 };
+            if hit.is_none() && world.physics.passes.is_empty() {
+                crate::system::input_warning(format!(
+                    "{path}.physics_event: no registered physics pass can emit this event. For direct.physics impacts use vfx_particles[].trigger.kind=on_impact."
+                ));
+            }
             let (code, target, frame, p) = hit.unwrap_or(("not_fired", "", 0, V::default()));
             let output = if hit.is_some() {
                 crate::bind::output_of(&world.clock, frame as f64 / fps, true)?

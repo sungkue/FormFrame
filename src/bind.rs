@@ -582,18 +582,66 @@ fn graphics_slots(v: &J, path: &mut Vec<Seg>, timed: bool, found: &mut Found) {
     }
 }
 
-/// An `s:edit` time: number = edit seconds, literals, `<mark>[#n][+-<n>s|f]` over `marks` (edit
-/// seconds of the clip rows, in edit order).
-pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, field: &str) -> R<f64> {
+/// Resolve request marks after trims and transitions have placed the clip marks.
+/// Keep repeated clip names in edit order, even across overlapping clips.
+pub(crate) fn edit_marks(
+    declarations: &J,
+    rows: &mut Vec<(String, f64)>,
+    fps: f64,
+    total: f64,
+) -> R<()> {
+    let mut cx = Ctx::new(&J::Null, Mode::Full, "edit", Found::default(), &|_| {
+        fail("edit marks cannot load a model")
+    })?;
+    cx.fps = fps;
+    for (name, t) in rows.iter() {
+        let (times, _) = cx.marks.map.entry(name.clone()).or_default();
+        times.push((*t, TimeClock::Output));
+    }
+    for (name, t) in [("start", 0.), ("end", total)] {
+        cx.marks
+            .map
+            .entry(name.into())
+            .or_insert((vec![(t, TimeClock::Output)], None));
+    }
+    for (name, value) in declarations.obj()? {
+        check_name(name, &format!("marks.{name}"))?;
+        cx.request_mark(name, value)?;
+    }
+    cx.run(false)?;
+    if !cx.slots.is_empty() {
+        cx.diagnose(Node::Slot(0))?;
+    }
+    for (name, (times, from)) in cx.marks.map {
+        if from.is_some() {
+            rows.push((name, times[0].0));
+        }
+    }
+    Ok(())
+}
+
+/// An `s:edit` time: number = edit seconds, literals, `<mark>[#n][+-<n>s|f]` over `marks`.
+pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, total: f64, field: &str) -> R<f64> {
     let Ok(e) = v.s() else {
         return v.f().map_err(|err| format!("{field}: {err}").into());
     };
     let x = parse(e).map_err(|why| format!("{field}: {}", not_time(e, &why)))?;
     let base = match x.base {
         Base::Lit(n, u) => u.secs(n, fps),
-        Base::Name(n, k) => match marks.iter().filter(|m| m.0 == n).nth(k as usize - 1) {
-            Some(m) => m.1,
-            None => {
+        Base::Name(n, k) | Base::AfterName(n, k) => {
+            let lookup = |name: &str| marks.iter().filter(|m| m.0 == name).nth(k as usize - 1);
+            let span = if matches!(x.base, Base::AfterName(..)) {
+                lookup(&format!("{n}:end"))
+            } else {
+                None
+            };
+            // As in edit_marks, explicit clip rows take precedence over the edit boundaries.
+            let boundary = match (n, k) {
+                ("start", 1) => Some(0.),
+                ("end", 1) => Some(total),
+                _ => None,
+            };
+            let Some(t) = span.or_else(|| lookup(n)).map(|m| m.1).or(boundary) else {
                 let names: Vec<&str> = marks.iter().map(|m| m.0.as_str()).collect();
                 return fail(&format!(
                     "{field}: '{n}' is in no clip window; marks: {}",
@@ -603,9 +651,10 @@ pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, field: &str) -> R<f64
                         names.join(", ")
                     }
                 ));
-            }
-        },
-        Base::After | Base::AfterName(..) => {
+            };
+            t
+        }
+        Base::After => {
             return fail(&format!(
                 "{field}: '{e}' uses after; edit times take a number, \"<n>s\", \"<n>f\" or \"<mark>[+-<n>s|f]\""
             ));
@@ -3035,12 +3084,15 @@ mod tests {
             ("hit".to_owned(), 2.0),
             ("hit".to_owned(), 5.0),
         ];
-        let t = |e: &str| edit_time(&st(e), &marks, 30., "f").unwrap();
+        let t = |e: &str| edit_time(&st(e), &marks, 30., 6., "f").unwrap();
         assert_eq!(t("line-2-0.5s"), 2.5);
         assert!((t("hit#2+3f") - 5.1).abs() < 1e-12);
         assert_eq!(t("45f"), 1.5);
-        assert_eq!(edit_time(&J::Num(3.), &marks, 30., "f").unwrap(), 3.);
-        let e = edit_time(&st("roar"), &marks, 30., "f")
+        assert_eq!(t("start+3f"), 0.1);
+        assert_eq!(t("end-15f"), 5.5);
+        assert!(edit_time(&st("end#2"), &marks, 30., 6., "f").is_err());
+        assert_eq!(edit_time(&J::Num(3.), &marks, 30., 6., "f").unwrap(), 3.);
+        let e = edit_time(&st("roar"), &marks, 30., 6., "f")
             .unwrap_err()
             .to_string();
         assert!(

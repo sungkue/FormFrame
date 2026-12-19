@@ -71,7 +71,7 @@ fn minimal_valid_requests() -> Vec<(&'static str, J)> {
         ),
         (
             "clip-edit",
-            r#"{"op":"clip-edit","model":"a.glb","clip":"Walk","output":"b.glb"}"#,
+            r#"{"op":"clip-edit","model":"a.glb","source_clip":"@rest","clip":"Walk","output":"b.glb"}"#,
         ),
         ("undo", r#"{"op":"undo","model":"a.glb","output":"b.glb"}"#),
         (

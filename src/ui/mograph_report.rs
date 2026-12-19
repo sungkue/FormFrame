@@ -48,11 +48,11 @@ impl Table<'_> {
         data
     }
 }
-struct Summary {
+struct Summary<'a> {
     b: Rect,
     first: f64,
     last: f64,
-    hits: BTreeSet<String>,
+    hits: BTreeSet<&'a str>,
     still: f64,
     min_height: f64,
     full: f64,
@@ -281,6 +281,11 @@ impl Graph {
             }
         }
         let mut old_hits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut labels = Vec::new();
+        let mut comparisons = analysis::MAX_LAYER_FRAMES;
+        // Leave room in the IPC response for the other tables and the shot itself.
+        let mut hit_bytes = crate::server::MAX_IPC_BYTES / 8;
+        let mut hits_truncated = false;
         for (ti, &t) in timeline.iter().enumerate() {
             let s = self.measured_states(t);
             let selected = at.get(at.partition_point(|u| *u < t)) == Some(&t);
@@ -316,6 +321,49 @@ impl Graph {
                 let b = state.b;
                 if !valid(b) {
                     continue;
+                }
+                // Compare text siblings inside one generated component. Marks, axes and
+                // labels from unrelated components are not label collisions.
+                if selected
+                    && wants("expanded")
+                    && !hits_truncated
+                    && !self.map_only[i]
+                    && let Content::Group(children) = &l.content
+                {
+                    labels.clear();
+                    labels.extend(children.iter().copied().filter(|&k| {
+                        self.nodes[k].expanded
+                            && !self.map_only[k]
+                            && matches!(self.nodes[k].content, Content::Text(_))
+                            && valid(s[k].b)
+                    }));
+                    labels.sort_by(|&a, &b| s[a].b[0].total_cmp(&s[b].b[0]));
+                    'pairs: for (n, &a) in labels.iter().enumerate() {
+                        for &b in &labels[n + 1..] {
+                            if s[b].b[0] >= s[a].b[2] {
+                                break;
+                            }
+                            if comparisons == 0 {
+                                hits_truncated = true;
+                                break 'pairs;
+                            }
+                            comparisons -= 1;
+                            let (x, y) = (&self.nodes[a].id, &self.nodes[b].id);
+                            if !valid(intersect(s[a].b, s[b].b))
+                                || summary[a].hits.contains(y.as_str())
+                            {
+                                continue;
+                            }
+                            // Generated IDs are ASCII paths. Charge quotes and a comma per ID.
+                            let Some(left) = hit_bytes.checked_sub(x.len() + y.len() + 6) else {
+                                hits_truncated = true;
+                                break 'pairs;
+                            };
+                            hit_bytes = left;
+                            summary[a].hits.insert(y);
+                            summary[b].hits.insert(x);
+                        }
+                    }
                 }
                 let r = &mut summary[i];
                 if t >= start && t <= last {
@@ -365,7 +413,7 @@ impl Graph {
                 }
                 for (other, rect, span) in &legacy {
                     if t >= span[0] && t < span[1] && valid(intersect(b, *rect)) {
-                        r.hits.insert(other.clone());
+                        r.hits.insert(other);
                         old_hits
                             .entry(other.clone())
                             .or_default()
@@ -385,7 +433,7 @@ impl Graph {
                         near = (d, k)
                     }
                     if valid(x) {
-                        r.hits.insert(other.id.clone());
+                        r.hits.insert(&other.id);
                         if wants("layout") && i < k {
                             overlaps.push(arr([
                                 J::Num(t),
@@ -578,6 +626,15 @@ impl Graph {
         if wants("expanded") {
             out["expanded"] = expanded.finish("expanded", "");
             out["expanded"]["cols"] = out["cols"].clone();
+            if hits_truncated {
+                out["expanded"]["hits_truncated"] = J::Bool(true);
+                crate::system::adjusted(
+                    "ui.report.expanded.hits",
+                    st("all"),
+                    st("partial"),
+                    "report_truncated",
+                );
+            }
         }
         if wants("sync") {
             out["sync"] = sync.finish(

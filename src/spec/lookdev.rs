@@ -1942,7 +1942,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                             schema: SchemaSpec {
                                                 ty: TypeSpec::One("number"),
                                                 title: Some(
-                                                    "Enable 3D fluid particles with this radius",
+                                                    "3D particle radius in metres. Cohesion and viscosity preserve pair momentum even with different material densities",
                                                 ),
                                                 exclusive_minimum: Some(0.0),
                                                 ..SchemaSpec::EMPTY
@@ -2033,7 +2033,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                             schema: SchemaSpec {
                                                 ty: TypeSpec::One("boolean"),
                                                 title: Some(
-                                                    "Continuous solid sphere vs fixed boxes and floor, default false. Requires sphere_radius_m.",
+                                                    "Continuous solid sphere vs fixed boxes and floor, default false. Requires sphere_radius_m. Moving pairs still use discrete tests and can miss fast or grazing hits. Increase substeps and check applied.physics.max_step_m.",
                                                 ),
                                                 description: Some(
                                                     "Tests the straight path after each velocity update and advances the remaining time after impact. Dynamic pairs stay discrete. Up to 8 static hits per body per substep.",
@@ -2746,7 +2746,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                                 schema: SchemaSpec {
                                                     ty: TypeSpec::One("string"),
                                                     description: Some(
-                                                        "Key of the point in frames_report.points; unique.",
+                                                        "Unique key in frames_report.points. The column header uses cols, so choose a different id.",
                                                     ),
                                                     ..SchemaSpec::EMPTY
                                                 },
@@ -3201,7 +3201,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 title: Some("Name of actor 0 in actor references"),
                 description: Some(
-                    "Name of the shot's own model (actor 0) in actor references: marks <label>:<event>, binds, script, coverage, hero_actor; default its index \"0\".",
+                    "Unique name for actor 0 in marks, binds, script, coverage and hero_actor. Actors listed in frames_report cannot use cols, screen, hf or luma. Defaults to index \"0\".",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -3776,7 +3776,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("boolean"),
                 description: Some(
-                    "Connect shot effects to solved physical events. Omitted: inherit wind and infer untimed impact particles. true: also retime fixed bursts, impact_frames and frame shake, preserving burst length. false: disable automatic links. Use physics_event on individual effects to select CODE:target or off.",
+                    "Link effects to events from registered physics passes. For direct.physics contacts use vfx_particles[].trigger.kind=on_impact. Omit to inherit wind and infer untimed impact particles. true also retimes fixed bursts, impact_frames and frame shake, preserving burst length. false disables automatic links. physics_event selects CODE:target or off.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -5730,6 +5730,34 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
         },
         SchemaSpec {
             required: &["ui"],
+            ..SchemaSpec::EMPTY
+        },
+        // A clean plate may be rendered with an explicit camera and no actor.
+        SchemaSpec {
+            required: &["camera"],
+            properties: &[
+                FieldSpec {
+                    name: "camera",
+                    schema: SchemaSpec {
+                        required: &["pos", "target"],
+                        ..SchemaSpec::EMPTY
+                    },
+                },
+                FieldSpec {
+                    name: "framing_qa",
+                    schema: SchemaSpec {
+                        const_val: Some(ConstVal::Bool(false)),
+                        ..SchemaSpec::EMPTY
+                    },
+                },
+                FieldSpec {
+                    name: "passes",
+                    schema: SchemaSpec {
+                        min_items: Some(1),
+                        ..SchemaSpec::EMPTY
+                    },
+                },
+            ],
             ..SchemaSpec::EMPTY
         },
     ],
@@ -26854,7 +26882,7 @@ pub const FACET_VFX_IMPACT_FRAME: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "First solved event CODE or CODE:target. Follows actor time and uses the event focus when pos is absent. No event suppresses the burst. off keeps authored timing.",
+                    "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
                 ),
                 min_length: Some(1),
                 ..SchemaSpec::EMPTY
@@ -27866,7 +27894,7 @@ pub const FACET_VFX_PARTICLE: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "First solved event CODE or CODE:target. Follows actor time and uses the event focus when pos is absent. No event suppresses the burst. off keeps authored timing.",
+                    "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
                 ),
                 min_length: Some(1),
                 ..SchemaSpec::EMPTY

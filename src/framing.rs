@@ -4,7 +4,7 @@ use crate::{
     math::*,
     model::Model,
     render_types::View,
-    shot::{SubjectFrame, evaluate_camera, track_vec},
+    shot::{SubjectFrame, evaluate_posed_camera, track_vec},
     shot_beats::Timeline,
 };
 use std::{path::Path, sync::Arc, time::Instant};
@@ -953,9 +953,14 @@ pub(crate) fn compute_views_for_spec(
             |i| (&actors[i].0, &actors[i].1),
         )
     };
+    let camera_at = |t, eval_f, follow| {
+        let subj = subject_at(t)?;
+        evaluate_posed_camera(j, eval_f, fps, &subj, follow, w, h, None, &[], &|i| {
+            actors.get(i).map(|(m, timeline)| timeline.at(m, t))
+        })
+    };
     let follow_reference = if *tracking != J::Null {
-        let sb = subject_at(clock.at(0.))?;
-        evaluate_camera(j, 0.0, fps, &sb, V::default(), w, h, None, &[])?.target
+        camera_at(clock.at(0.), 0.0, V::default())?.target
     } else {
         origin
     };
@@ -986,8 +991,7 @@ pub(crate) fn compute_views_for_spec(
             continue;
         }
         let sim_t = clock.at(f as f64 / fps);
-        let subj = subject_at(sim_t)?;
-        let view = evaluate_camera(j, eval_f, fps, &subj, follow, w, h, None, &[])?;
+        let view = camera_at(sim_t, eval_f, follow)?;
 
         let step_cut = camera_keys
             .iter()
@@ -1160,7 +1164,9 @@ mod tests {
     fn fast_aabb_projection_and_180_loa_check() {
         let subj = SubjectFrame::from_bounds(V(0., 0.9, 0.), 0.9);
         let j = parse(br#"{"camera":{"shot_size":"full"}}"#).unwrap();
-        let v1 = evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180, None, &[]).unwrap();
+        let v1 =
+            crate::shot::evaluate_camera(&j, 0.0, 30.0, &subj, V::default(), 320, 180, None, &[])
+                .unwrap();
         let (u, v, _, ok) = project_norm(&v1, subj.center);
         assert!(ok);
         assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05);

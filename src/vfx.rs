@@ -2997,7 +2997,7 @@ impl Effects {
                     for impact in impacts {
                         if let Some(label) = actor
                             && impact["actor"].s()? != label
-                            && impact["other"].s()? != label
+                            && impact["other"] != *filter
                         {
                             continue;
                         }

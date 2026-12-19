@@ -328,6 +328,9 @@ impl World {
         for impact in &self.impacts {
             if (start..=end).contains(&impact["frame"].u()?) {
                 let mut e = impact.clone();
+                if let Ok(id) = e["other"].u() {
+                    e["other"] = st(&labels[id]);
+                }
                 e["video_s"] = J::Num(e["time_s"].f()? - start as f64 / fps);
                 events.push(e)?;
             }

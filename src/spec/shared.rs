@@ -6598,6 +6598,16 @@ pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "hits_truncated",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("boolean"),
+                description: Some(
+                    "For expanded, true when the report omits some overlapping IDs. See adjusted for report_truncated.",
+                ),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "longest_frames",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
@@ -7596,7 +7606,7 @@ pub const FACET_SHOT_ACTOR: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 title: Some("Actor identifier"),
                 description: Some(
-                    "Actor name other fields refer to (target_actor, script who). Default: the actor index.",
+                    "Unique actor identifier for references and output tables. Defaults to its index. Actors listed in frames_report cannot use cols, screen, hf or luma.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -8821,7 +8831,7 @@ pub const FACET_SOLVE_6DOF_REPORT: SchemaSpec = SchemaSpec {
 pub const FACET_SOLVER_6DOF: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
-        "Omnidirectional 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver, integrated by RK4 at a fixed 1/120 s step (the last step shortened to end at duration_s; there is no step field, flight_6dof steps dt_s). A run whose state becomes non-finite (an orbit period below about 0.02 s, a force past f64 range) is refused with the time it diverged. As shot motion_6dof it drives the actor like flight_6dof: world = translate(actor offset) * solve(t) * scale(actor scale); the actor rot_deg is the initial attitude (same as rot_deg here; give it once), so world fields stay world axes and the actor offset only translates the whole solve. As clip-edit solve_6dof it drives one bone. A field the chosen kind does not read is an error. Its report (shot motion_6dof_report[], clip-edit solve_6dof_report) carries bodies[] (min_altitude_m, impact_t_s per gravity body); a track that goes below a gravity body's surface adds a line to the result warnings, since no surface stops it there.",
+        "Omnidirectional 6-DOF rigid-body, aerodynamic, orbital, and runway physics solver, integrated by RK4 at fixed 1/120 s ticks with internal substeps for stiff aerodynamics or fast rotation. The last tick ends at duration_s. Only flight_6dof accepts dt_s. A run whose state becomes non-finite (an orbit period below about 0.02 s, a force past f64 range) is refused with the time it diverged. As shot motion_6dof it drives the actor like flight_6dof: world = translate(actor offset) * solve(t) * scale(actor scale); the actor rot_deg is the initial attitude (same as rot_deg here; give it once), so world fields stay world axes and the actor offset only translates the whole solve. As clip-edit solve_6dof it drives one bone. A field the chosen kind does not read is an error. Its report (shot motion_6dof_report[], clip-edit solve_6dof_report) carries bodies[] (min_altitude_m, impact_t_s per gravity body); a track that goes below a gravity body's surface adds a line to the result warnings, since no surface stops it there.",
     ),
     properties: &[
         FieldSpec {
@@ -9318,7 +9328,7 @@ pub const FACET_SOLVER_6DOF: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
                 description: Some(
-                    "Solve length (s). Every 120 Hz step is kept: duration_s*120 steps x 88 B must fit the working-memory budget (--mem-mb), the same rule as flight_6dof.",
+                    "Solve length (s). The working-memory budget (--mem-mb) covers 88 B per stored 120 Hz sample and 40 B per extra orientation for fast turns or rapid changes in angular velocity.",
                 ),
                 exclusive_minimum: Some(0.0),
                 ..SchemaSpec::EMPTY

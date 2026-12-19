@@ -1,5 +1,5 @@
 use crate::{json::*, math::V, model::Model};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AngleHistogram {
@@ -79,9 +79,90 @@ pub fn tri_aspect_ratio(a: V, b: V, c: V) -> f64 {
     lmax * lmax / area2
 }
 
-fn quantize_pos(p: V) -> [i64; 3] {
-    let q = |x: f64| (x * 1e4).clamp(-9e15, 9e15).round() as i64;
-    [q(p.0), q(p.1), q(p.2)]
+/// Weld split UV/normal seams within a few f32 rounding steps at model scale.
+pub(crate) fn weld_parts<'a>(
+    parts: impl IntoIterator<Item = (&'a [V], &'a [[usize; 3]])> + Clone,
+) -> (f64, Vec<V>, Vec<Vec<usize>>) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut shortest_sq = f64::INFINITY;
+    for (points, faces) in parts.clone() {
+        for p in points {
+            for (k, x) in p.a().into_iter().enumerate() {
+                lo[k] = lo[k].min(x);
+                hi[k] = hi[k].max(x);
+            }
+        }
+        for &[a, b, c] in faces {
+            for edge in [
+                points[b] - points[a],
+                points[c] - points[b],
+                points[a] - points[c],
+            ] {
+                let sq = edge.dot(edge);
+                if sq > 0.0 {
+                    shortest_sq = shortest_sq.min(sq);
+                }
+            }
+        }
+    }
+    let (center, diag) = if lo[0].is_finite() {
+        (
+            (V::from(lo) + V::from(hi)) * 0.5,
+            (V::from(hi) - V::from(lo)).len(),
+        )
+    } else {
+        (V::default(), 1.0)
+    };
+    // A pair sharing a representative is at most 2*sqrt(3)*cell apart. Keep
+    // that below every positive edge length and the old 0.1 mm per-axis limit.
+    let cell = (diag * 4.0 * f32::EPSILON as f64)
+        .min(5e-5)
+        .min(shortest_sq.sqrt() * 0.25);
+    // Beyond the grid's integer precision use exact positions, including signed zero.
+    let exact = cell <= diag * f64::EPSILON;
+    let mut cells = HashMap::<[i64; 3], usize>::new();
+    let mut welded = Vec::<V>::new();
+    let mut weld = |p: V| {
+        let key = if exact {
+            p.a().map(|x| if x == 0.0 { 0 } else { x.to_bits() as i64 })
+        } else {
+            (p - center).a().map(|x| (x / cell).floor() as i64)
+        };
+        if let Some(&id) = cells.get(&key) {
+            return id;
+        }
+        // A seam can straddle a cell boundary after rotation. Compare against the
+        // original representative, never chain through previously merged copies.
+        if !exact {
+            let [x, y, z] = key;
+            for i in x - 1..=x + 1 {
+                for j in y - 1..=y + 1 {
+                    for k in z - 1..=z + 1 {
+                        if let Some(&id) = cells.get(&[i, j, k])
+                            && (p - welded[id]).a().iter().all(|d| d.abs() <= cell)
+                        {
+                            return id;
+                        }
+                    }
+                }
+            }
+        }
+        let id = welded.len();
+        cells.insert(key, id);
+        welded.push(p);
+        id
+    };
+    let ids = parts
+        .into_iter()
+        .map(|(p, _)| p.iter().copied().map(&mut weld).collect())
+        .collect();
+    (diag, welded, ids)
+}
+
+pub(crate) fn welded_vertices(p: &[V], f: &[[usize; 3]]) -> (Vec<usize>, usize) {
+    let (_, welded, mut ids) = weld_parts([(p, f)]);
+    (ids.pop().unwrap(), welded.len())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -701,18 +782,7 @@ fn analyze_geometry_core(
     }
 
     // Weld coincident coordinates so split UV/normal seams do not register as open holes.
-    let mut weld_map = BTreeMap::<[i64; 3], usize>::new();
-    let mut w = Vec::with_capacity(p.len());
-    let mut w_count = 0usize;
-    for &v in p {
-        let key = quantize_pos(v);
-        let id = *weld_map.entry(key).or_insert_with(|| {
-            let next = w_count;
-            w_count += 1;
-            next
-        });
-        w.push(id);
-    }
+    let (w, w_count) = welded_vertices(p, f);
 
     let mut edge_faces = BTreeMap::<(usize, usize), Vec<usize>>::new();
     let mut vert_faces = vec![Vec::<usize>::new(); w_count];
@@ -1154,6 +1224,41 @@ mod tests {
         );
         assert!(h.warnings.is_empty(), "warnings={:?}", h.warnings);
         assert!(h.compact_warnings_json().is_none());
+    }
+
+    #[test]
+    fn split_seam_can_cross_a_cell_boundary_but_a_real_gap_stays_open() {
+        for (gap, expected) in [(f32::EPSILON as f64, 4), (1e-5, 6)] {
+            let points = [
+                V(0., 0., 0.),
+                V(1., 0., 0.),
+                V(0., 1., 0.),
+                V(1., 0., gap),
+                V(0., 0., gap),
+                V(1., -1., gap),
+            ];
+            let h = analyze_geometry(&points, &[[0, 1, 2], [3, 4, 5]], None);
+            assert_eq!(h.boundary_edges, expected);
+        }
+    }
+
+    #[test]
+    fn thin_split_box_keeps_real_edges_and_openings_at_different_scales_and_offsets() {
+        let (p, f, _) = clean_box();
+        for (scale, half_width) in [(0.01, 0.01), (1.0, 0.01), (10.0, 0.01), (1.0, 100.0)] {
+            for y in [0.0, 0.00005] {
+                let points: Vec<_> = p
+                    .iter()
+                    .map(|v| {
+                        V(half_width * v.0, 0.00004 * v.1, 0.005 * v.2) * scale + V(0.0, y, 0.0)
+                    })
+                    .collect();
+                let closed = analyze_geometry(&points, &f, None);
+                assert!(closed.watertight, "{closed:?}");
+                let open = analyze_geometry(&points, &f[2..], None);
+                assert_eq!((open.boundary_edges, open.non_manifold_edges), (4, 0));
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::{
-    Scene, SubjectFrame, View, camera, camera::light_track, evaluate_camera, track_vec,
+    Scene, SubjectFrame, View, camera, camera::light_track, evaluate_posed_camera, track_vec,
     world::World,
 };
 use crate::{
@@ -305,6 +305,8 @@ impl<'j> Lighting<'j> {
 }
 
 pub(super) struct Views {
+    /// For motion blur only, never an exported or measured frame.
+    pub(super) before_start: Option<View>,
     pub(super) views: Vec<View>,
     pub(super) fp_views: Vec<Option<View>>,
     pub(super) qa_samples: Vec<crate::framing::FrameCameraSample>,
@@ -544,22 +546,30 @@ impl Views {
                 |i| (&actors[i].model, &actors[i].timeline),
             )
         };
+        let box_subject = SubjectFrame::from_bounds(center, radius);
+        let camera_at = |f, eval_f, follow, subject: &SubjectFrame, auto| {
+            evaluate_posed_camera(
+                j,
+                eval_f,
+                fps,
+                subject,
+                follow,
+                sw,
+                sh,
+                auto,
+                &moves,
+                &|i| {
+                    actors
+                        .get(i)
+                        .map(|a| super::actor_pose_at(a, f, start, fps, clock))
+                },
+            )
+        };
         let follow_reference =
             if *tracking != J::Null && !explicit_camera && mode == FollowMode::Damped {
-                evaluate_camera(
-                    j,
-                    0.,
-                    fps,
-                    &subject_at(clock.at(0.))?,
-                    V::default(),
-                    sw,
-                    sh,
-                    None,
-                    &moves,
-                )?
-                .target
+                camera_at(0, 0., V::default(), &subject_at(clock.at(0.))?, None)?.target
             } else if *tracking != J::Null {
-                camera(j, 0.0, fps, center, radius, V::default(), sw, sh, &moves)?.target
+                camera_at(0, 0., V::default(), &box_subject, None)?.target
             } else {
                 origin
             };
@@ -613,14 +623,22 @@ impl Views {
             u: init_tgt,
             du: V::default(),
         };
+        let first_view = if film.lens.is_some_and(|lens| lens.motion_blur.is_some()) {
+            start.saturating_sub(1)
+        } else {
+            start
+        };
+        let mut before_start = None;
+        let dual_clock = world.dual_clock(fps);
         for f in (if matches!(mode, FollowMode::Damped | FollowMode::Chase) {
             0
         } else {
-            start
+            first_view
         })..=end
         {
             crate::system::check_canceled()?;
-            let eval_f = clock.world_frame(f, fps);
+            let tick = dual_clock.tick(f);
+            let eval_f = tick.fx_key_frame;
             let follow = match mode {
                 FollowMode::Chase => {
                     if f > 0 {
@@ -659,63 +677,76 @@ impl Views {
                 }
                 FollowMode::Fixed => V::default(),
             };
-            if f < start {
+            if f < first_view {
                 continue;
             }
-            let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
-                let (ws_fp, ps_fp) = super::actor_pose_at(&actors[subj_idx], f, start, fps, clock);
-                Some(camera::evaluate_first_person(
-                    &ws_fp, ps_fp, fp_bone, fp_is_eye, fp_cfg, def_fwd, def_up, center, radius, sw,
-                    sh,
-                )?)
-            } else {
-                None
-            };
-            let mut coverage_cut = false;
-            let follow = track.get(f - start).map_or(follow, |&t| follow + t);
-            let mut view = if fp_cfg.active {
-                fp_view_opt.unwrap()
-            } else if let Some(cov) = &coverage {
-                let (v, cut) =
-                    cov.view(f, clock, &cast, sw, sh, chase_near, end, center, radius)?;
-                coverage_cut = cut;
-                if moves.is_empty() {
-                    v
+            let sample_view = || -> R<_> {
+                let fp_view_opt = if let Some((fp_bone, fp_is_eye, def_fwd, def_up)) = fp_rig_info {
+                    let (ws_fp, ps_fp) =
+                        super::actor_pose_at(&actors[subj_idx], f, start, fps, clock);
+                    Some(camera::evaluate_first_person(
+                        &ws_fp, ps_fp, fp_bone, fp_is_eye, fp_cfg, def_fwd, def_up, center, radius,
+                        sw, sh,
+                    )?)
                 } else {
-                    let box_subject = SubjectFrame::from_bounds(center, radius);
-                    let (eye, target) = super::camera_moves::apply_moves(
-                        &moves,
-                        v.eye,
-                        v.target,
-                        eval_f,
-                        fps,
-                        &box_subject,
-                    )?;
-                    let (eye, target) = (eye + follow, target + follow);
-                    camera::look_at(eye, target, V::Y, v.fov, v.near, center, radius, sw, sh)?
-                }
-            } else if mode == FollowMode::Chase {
-                camera::look_at(
-                    lock_axes(eye_spring.u, init_eye),
-                    lock_axes(tgt_spring.u, init_tgt),
-                    V::Y,
-                    chase_fov,
-                    chase_near,
-                    center,
-                    radius,
-                    sw,
-                    sh,
-                )?
-            } else if !explicit_camera && !actors.is_empty() {
-                let subj = subject_at(clock.at(f as f64 / fps))?;
-                let auto = auto_frame.as_ref().map(|(fr, _)| fr);
-                evaluate_camera(j, eval_f, fps, &subj, follow, sw, sh, auto, &moves)?
-                    .fit_depth(center, radius, 0.)
-            } else {
-                camera(j, eval_f, fps, center, radius, follow, sw, sh, &moves)?
+                    None
+                };
+                let mut coverage_cut = false;
+                let follow = track
+                    .get(f.saturating_sub(start))
+                    .map_or(follow, |&t| follow + t);
+                let view = if fp_cfg.active {
+                    fp_view_opt.unwrap()
+                } else if let Some(cov) = &coverage {
+                    let (v, cut) =
+                        cov.view(f, clock, &cast, sw, sh, chase_near, end, center, radius)?;
+                    coverage_cut = cut;
+                    if moves.is_empty() {
+                        v
+                    } else {
+                        let (eye, target) = super::camera_moves::apply_moves(
+                            &moves,
+                            v.eye,
+                            v.target,
+                            eval_f,
+                            fps,
+                            &box_subject,
+                        )?;
+                        let (eye, target) = (eye + follow, target + follow);
+                        camera::look_at(eye, target, V::Y, v.fov, v.near, center, radius, sw, sh)?
+                    }
+                } else if mode == FollowMode::Chase {
+                    camera::look_at(
+                        lock_axes(eye_spring.u, init_eye),
+                        lock_axes(tgt_spring.u, init_tgt),
+                        V::Y,
+                        chase_fov,
+                        chase_near,
+                        center,
+                        radius,
+                        sw,
+                        sh,
+                    )?
+                } else if !explicit_camera && !actors.is_empty() {
+                    let subj = subject_at(tick.sim_t)?;
+                    let auto = auto_frame.as_ref().map(|(fr, _)| fr);
+                    camera_at(f, eval_f, follow, &subj, auto)?.fit_depth(center, radius, 0.)
+                } else {
+                    camera_at(f, eval_f, follow, &box_subject, None)?
+                };
+                Ok((view, fp_view_opt, coverage_cut))
+            };
+            let (mut view, fp_view_opt, coverage_cut) = match sample_view() {
+                // The preceding camera is optional. Only requested frames need a valid view.
+                Err(_) if f < start => continue,
+                result => result?,
             };
             for k in kicks {
-                k.apply(&mut view, clock.world_at(f as f64 / fps), fps);
+                k.apply(&mut view, tick.fx_t, fps);
+            }
+            if f < start {
+                before_start = Some(view);
+                continue;
             }
             let step_cut = camera_keys
                 .iter()
@@ -809,6 +840,7 @@ impl Views {
         let auto = auto_frame
             .map(|(fr, framed)| super::camera_moves::auto_entry(&fr, &framed, &moves, &views, fps));
         Ok(Self {
+            before_start,
             views,
             fp_views,
             qa_samples,

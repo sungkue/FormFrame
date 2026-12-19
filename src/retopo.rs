@@ -4,6 +4,7 @@ use crate::{
     fail,
     json::*,
     math::{M, V},
+    mesh_health::welded_vertices,
     model::{Mesh, Model},
 };
 use std::{
@@ -164,14 +165,12 @@ impl Geometry {
         }
         diff.into_values().map(f64::abs).sum()
     }
-    fn pos_key(p: V) -> [i64; 3] {
-        p.a().map(|c| (c * 1e4).clamp(-9e15, 9e15).round() as i64)
-    }
     fn seam_mask(&self) -> Vec<bool> {
+        let (ids, count) = welded_vertices(&self.p, &self.f);
         let mut seam = vec![false; self.p.len()];
-        let mut locations = BTreeMap::new();
-        for (i, &p) in self.p.iter().enumerate() {
-            if let Some(old) = locations.insert(Self::pos_key(p), i) {
+        let mut locations = vec![None; count];
+        for (i, &id) in ids.iter().enumerate() {
+            if let Some(old) = locations[id].replace(i) {
                 seam[i] = true;
                 seam[old] = true;
             }
@@ -325,22 +324,7 @@ impl Geometry {
         if self.f.is_empty() {
             return false;
         }
-        let mut weld_map = BTreeMap::<[i64; 3], usize>::new();
-        let mut w = Vec::with_capacity(self.p.len());
-        let mut next = 0usize;
-        for &v in &self.p {
-            let q = [
-                (v.0 * 1e4).clamp(-9e15, 9e15).round() as i64,
-                (v.1 * 1e4).clamp(-9e15, 9e15).round() as i64,
-                (v.2 * 1e4).clamp(-9e15, 9e15).round() as i64,
-            ];
-            let id = *weld_map.entry(q).or_insert_with(|| {
-                let id = next;
-                next += 1;
-                id
-            });
-            w.push(id);
-        }
+        let (w, _) = welded_vertices(&self.p, &self.f);
         let mut edge_counts = BTreeMap::<(usize, usize), usize>::new();
         for &[a, b, c] in &self.f {
             let wt = [w[a], w[b], w[c]];
@@ -643,15 +627,18 @@ impl Geometry {
         }
         let mut exhausted = false;
         loop {
-            let pos_keys: Vec<[i64; 3]> = self.p.iter().copied().map(Self::pos_key).collect();
-            let mut pos_groups = BTreeMap::<[i64; 3], Vec<usize>>::new();
+            let (pos_keys, count) = welded_vertices(&self.p, &self.f);
+            let mut pos_groups = vec![Vec::new(); count];
             for (i, &pk) in pos_keys.iter().enumerate() {
-                pos_groups.entry(pk).or_default().push(i);
+                pos_groups[pk].push(i);
             }
-            let seam: Vec<bool> = pos_keys.iter().map(|pk| pos_groups[pk].len() > 1).collect();
+            let seam: Vec<bool> = pos_keys
+                .iter()
+                .map(|&pk| pos_groups[pk].len() > 1)
+                .collect();
             let mut incident = vec![vec![]; self.p.len()];
             let mut edges = BTreeMap::<_, (usize, usize)>::new();
-            let mut spatial_edges = BTreeMap::<([i64; 3], [i64; 3]), usize>::new();
+            let mut spatial_edges = BTreeMap::<(usize, usize), usize>::new();
             let mut crease_edges = BTreeSet::<(usize, usize)>::new();
             let mut on_crease = vec![false; self.p.len()];
             let mut protected = seam.clone();
@@ -688,7 +675,7 @@ impl Geometry {
             let mut spatial_boundary = vec![false; self.p.len()];
             for (&(ka, kb), &scount) in &spatial_edges {
                 if scount != 2 {
-                    for &v in pos_groups[&ka].iter().chain(&pos_groups[&kb]) {
+                    for &v in pos_groups[ka].iter().chain(&pos_groups[kb]) {
                         spatial_boundary[v] = true;
                     }
                 }
@@ -718,7 +705,7 @@ impl Geometry {
                 twins: Vec<(usize, usize, usize)>,
             }
             let mut candidates: Vec<CollapseCand> = Vec::with_capacity(edges.len());
-            let mut seen_seam_edges = BTreeSet::<([i64; 3], [i64; 3])>::new();
+            let mut seen_seam_edges = BTreeSet::new();
             let eval_edge_factor = |a: usize, b: usize, key: (usize, usize)| -> f64 {
                 let d = self.p[b] - self.p[a];
                 let mut factor = if protected[a]
@@ -835,8 +822,8 @@ impl Geometry {
                     if !seen_seam_edges.insert(skey) {
                         continue;
                     }
-                    let group_a = &pos_groups[&ka];
-                    let group_b = &pos_groups[&kb];
+                    let group_a = &pos_groups[ka];
+                    let group_b = &pos_groups[kb];
                     let mut twins = Vec::new();
                     let mut used_b = BTreeSet::new();
                     let mut ok = true;
@@ -993,7 +980,7 @@ impl Geometry {
                 }
                 for &(ak, bk, _) in &cand.twins {
                     for &pk in &[pos_keys[ak], pos_keys[bk]] {
-                        for &twin_v in &pos_groups[&pk] {
+                        for &twin_v in &pos_groups[pk] {
                             locked[twin_v] = true;
                         }
                     }

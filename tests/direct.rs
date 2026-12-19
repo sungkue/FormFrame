@@ -420,6 +420,13 @@ fn contact_events_are_onsets_in_their_output_windows() {
     assert_eq!(triggers[0]["kind"], st("on_impact"));
     assert_eq!(triggers[0]["fired_frames"], expected);
     assert_eq!(triggers[1]["fired_frames"], arr([]));
+    // A prop named "floor" is distinct from the static collision plane.
+    let named_floor = submit(
+        &dir,
+        &job.replace("still", "floor")
+            .replace("impacts.json", "floor.json"),
+    );
+    assert_eq!(named_floor["vfx_triggers"], rendered["vfx_triggers"]);
 }
 
 #[test]
