@@ -1,14 +1,25 @@
 //! Retained motion graphics. Frame painting and reports share the same transform tree.
+#[path = "mograph_analysis.rs"]
 mod analysis;
+#[path = "mograph_components.rs"]
 mod components;
+#[path = "mograph_fx.rs"]
 mod fx;
+#[path = "mograph_motion.rs"]
 mod motion;
+#[path = "mograph_prepare.rs"]
 mod prepare;
+#[path = "mograph_report.rs"]
 mod report;
+#[path = "mograph_responsive.rs"]
 mod responsive;
+#[path = "mograph_speech.rs"]
 mod speech;
+#[path = "mograph_surface.rs"]
 mod surface;
+#[path = "mograph_typography.rs"]
 mod typography;
+#[path = "mograph_vector.rs"]
 mod vector;
 
 pub(crate) fn alpha_mask(layer: &J, n: usize, t: f64) -> R<Vec<u8>> {

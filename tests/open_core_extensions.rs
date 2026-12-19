@@ -496,6 +496,15 @@ fn extension_shot_fields_join_describe_template_and_validation() {
         .register_physics(MockAddinField("terra_fsi"))
         .register_physics(MockAddinField("mock_tide"));
     with_test_registry(reg, || {
+        let invalid = parse(
+            br#"{"op":"shot","model":"a.glb","frame":0,"output":"f.png","slow_motion":true}"#,
+        )
+        .unwrap();
+        let err = formframe::validate::request(&invalid).unwrap_err();
+        let hint = err.downcast_ref::<formframe::HintError>().unwrap();
+        assert_eq!(hint.did_you_mean.as_deref(), Some("time_scale_keys"));
+        assert!(hint.error.contains("did you mean 'time_scale_keys'"));
+        assert!(hint.hint.contains(r#""t":0"#));
         // shot takes cosmos: --fields expands it next to a core field, in the summary and --full
         let brief = describe_op_brief("shot", Some(&t_fields), false).unwrap();
         let star = &brief["fields"]["cosmos.starfield"]["fields"];

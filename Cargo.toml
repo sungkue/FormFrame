@@ -10,6 +10,13 @@ readme = "README.md"
 keywords = ["3d", "gltf", "animation", "rendering", "vfx"]
 categories = ["command-line-utilities", "graphics", "multimedia::video"]
 
+# The three-line CLI entry point has no unit tests. Integration tests exercise
+# the real binary, whose Windows delay imports are absent in an empty harness.
+[[bin]]
+name = "formframe"
+path = "src/main.rs"
+test = false
+
 [profile.release]
 strip = true
 opt-level = 3

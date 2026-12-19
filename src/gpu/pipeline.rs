@@ -1260,14 +1260,23 @@ struct CustomProg {
     spec: usize,
 }
 
+#[path = "pipeline_bounce.rs"]
 mod bounce;
+#[path = "pipeline_combustion.rs"]
 mod combustion;
+#[path = "pipeline_geometry.rs"]
 mod geometry;
+#[path = "pipeline_lighting.rs"]
 mod lighting;
+#[path = "pipeline_overlay.rs"]
 mod overlay;
+#[path = "pipeline_post.rs"]
 mod post;
+#[path = "pipeline_rain.rs"]
 mod rain;
+#[path = "pipeline_readback.rs"]
 mod readback;
+#[path = "pipeline_timers.rs"]
 mod timers;
 
 /// Directional shadow projection: axes (right, up, key), origin, xy scale, map size, depth span, texel.

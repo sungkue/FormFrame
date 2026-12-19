@@ -41,4 +41,6 @@ formframe init
 
 AI에게 “내 GLB 모델을 한 바퀴 돌려 보여주고 화면 밖으로 잘리는지 확인해줘”라고 요청해 보세요. [CLI 사용법](docs/GUIDE.md)은 `formframe guide`로도 볼 수 있습니다.
 
+`formframe tool index --json`에서 연산자와 패싯, 프리셋 종류를 확인하세요. `FORMFRAME_PRESETS_DIR`에 [JSON 팩](docs/ARCHITECTURE.md#extension-boundaries) 폴더를 지정하면 다시 빌드하지 않고 룩과 재질을 추가할 수 있습니다.
+
 [구조](docs/ARCHITECTURE.md) · [기여](CONTRIBUTING.md) · [AGPL-3.0 이상](LICENSE) · [상업용 라이선스](LICENSE-COMMERCIAL.md) · [서드파티 고지](THIRD_PARTY_NOTICES.md)

@@ -1,7 +1,9 @@
 use super::Scene;
 use crate::{R, fail, json::*, math::*, timeline::ease};
 use std::{borrow::Cow, sync::Arc};
+#[path = "direct_dynamics.rs"]
 mod dynamics;
+#[path = "direct_lut.rs"]
 mod lut;
 pub(super) use dynamics::physical_materials;
 pub(super) use lut::Lut;

@@ -507,6 +507,7 @@ impl EnvSource {
     pub const STUDIO: Self = Self::Gradient([V(0.48, 0.63, 0.86), V(0.22, 0.17, 0.13)]);
 }
 
+#[path = "lighting_prefilter.rs"]
 mod prefilter;
 #[derive(Clone)]
 pub struct Environment {

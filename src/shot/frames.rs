@@ -1197,7 +1197,11 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let time = tick.out_s;
     let mut view = frame_ir.view;
     let prev_view = frame_ir.prev_view;
-    let ext_actors = frame_ir.ext_actors();
+    let ext_actors = if ext_passes.is_empty() {
+        Vec::new()
+    } else {
+        frame_ir.ext_actors()
+    };
     let actor_motions = frame_ir.actor_motions;
     let particle_instances = frame_ir.particle_instances;
     // the GPU scales the same rig's exposure (`gpu_frame`); the CPU reads it from the view's rig
@@ -1271,24 +1275,18 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
         crate::film::BackgroundSource::Extension(_)
     )
     .then(|| frame.z.clone());
-    let mut frame_materials = Vec::with_capacity(frame_ir.actors.len());
-    let mut actor_slices = Vec::with_capacity(frame_ir.actors.len());
-    for slice in frame_ir.actors {
-        frame_materials.push(slice.material);
-        actor_slices.push((slice.actor_idx, slice.world, slice.place, slice.state));
-    }
     let mut geometry = vec![];
     let mut node_offset = 0;
-    for ((actor_idx, world, place, state), material) in
-        actor_slices.into_iter().zip(frame_materials.iter())
-    {
-        let a = &actors[actor_idx];
+    for slice in &frame_ir.actors {
+        let a = &actors[slice.actor_idx];
+        let (world, place, state, material) =
+            (&slice.world, slice.place, slice.state, &slice.material);
         if names.iter().any(|n| n != "pose2d") {
             if let Some(ref seq) = a.sequence {
                 if let Some(sf) = material.active_seq_frame {
                     let (ref sm, _) = seq.frames[sf];
                     let sworld = sm.world(&sm.rest);
-                    let diag = (!frame.diag_curv.is_empty())
+                    let mut diag = (!frame.diag_curv.is_empty())
                         .then(|| crate::mesh_qa::vertex_curvature_markers(sm, &sworld, 35.0));
                     let seq_paint = material.effective_paint();
                     for (mid, mesh) in sm.meshes.iter().enumerate() {
@@ -1306,11 +1304,11 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                             positions: positions.into(),
                             normals,
                             diag_curv: diag
-                                .as_ref()
-                                .map(|(c, _)| std::borrow::Cow::Owned(c[mid].clone())),
+                                .as_mut()
+                                .map(|(c, _)| std::borrow::Cow::Owned(std::mem::take(&mut c[mid]))),
                             diag_razor: diag
-                                .as_ref()
-                                .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
+                                .as_mut()
+                                .map(|(_, r)| std::borrow::Cow::Owned(std::mem::take(&mut r[mid]))),
                             mid,
                             offset: node_offset,
                             slot: 0,
@@ -1321,15 +1319,15 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                     }
                 }
             } else {
-                let diag = (!frame.diag_curv.is_empty())
-                    .then(|| crate::mesh_qa::vertex_curvature_markers(&a.model, &world, 35.0));
+                let mut diag = (!frame.diag_curv.is_empty())
+                    .then(|| crate::mesh_qa::vertex_curvature_markers(&a.model, world, 35.0));
                 let effective_paint = material.effective_paint();
                 for (mid, mesh) in a.model.meshes.iter().enumerate() {
                     let Some(mat_mod) = material.eval_mesh_mod(a, mid, false) else {
                         continue;
                     };
                     let Skin { positions, normals } =
-                        a.posed_mesh(mid, &world, place, state, |n| view.normal(n))?;
+                        a.posed_mesh(mid, world, place, state, |n| view.normal(n))?;
                     let filtered_tris = a.fp_filtered_tris.get(mid).and_then(|o| o.as_deref());
                     geometry.push(Geometry {
                         mesh,
@@ -1340,22 +1338,22 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
                         positions: positions.into(),
                         normals,
                         diag_curv: diag
-                            .as_ref()
-                            .map(|(c, _)| std::borrow::Cow::Owned(c[mid].clone())),
+                            .as_mut()
+                            .map(|(c, _)| std::borrow::Cow::Owned(std::mem::take(&mut c[mid]))),
                         diag_razor: diag
-                            .as_ref()
-                            .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
+                            .as_mut()
+                            .map(|(_, r)| std::borrow::Cow::Owned(std::mem::take(&mut r[mid]))),
                         mid,
                         offset: node_offset,
                         slot: 0,
-                        winding: place.winding() * mesh.winding(&world),
+                        winding: place.winding() * mesh.winding(world),
                         is_env: false,
                         cast_shadows: true,
                     });
                 }
             }
         }
-        frame.pose(a, &world, place, view);
+        frame.pose(a, world, place, view);
         node_offset += a.model.names.len()
     }
     if names.iter().any(|n| n != "pose2d") {

@@ -3,7 +3,7 @@
 //! GPU render paths without cloning or eagerly transforming static mesh vertices.
 
 use super::{
-    Scene, compute_actor_motion_spans,
+    compute_actor_motion_spans,
     frames::FrameCtx,
     is_camera_cut,
     mat_eval::{self, ActorFrameMaterial},
@@ -64,32 +64,6 @@ impl StaticSceneIR {
             instance_groups,
             lo,
             hi,
-        }
-    }
-
-    /// Shares a shot `Scene`'s `Arc`-backed models, terrain, and instance groups zero-copy.
-    ///
-    /// Note: `Actor::paint` remains `Option<Materials>` in Stage 1 because `shot/renderer.rs`
-    /// expects `&Materials` without cross-file edits; `StaticActorIR::paint` is therefore left
-    /// `None` here rather than cloning materials.
-    #[allow(dead_code)]
-    pub(super) fn from_scene_handles(scene: &Scene<'_>) -> Self {
-        let actors = scene
-            .actors
-            .iter()
-            .map(|a| StaticActorIR {
-                model: Arc::clone(&a.model),
-                source: a.source.clone(),
-                paint: None,
-                shell_meta: a.shell_meta,
-            })
-            .collect();
-        Self {
-            actors,
-            terrain: scene.terrain_built.as_ref().map(Arc::clone),
-            instance_groups: Arc::clone(&scene.instance_groups),
-            lo: scene.lo,
-            hi: scene.hi,
         }
     }
 }

@@ -4765,7 +4765,11 @@ fn prepare_gpu_frame(
     let i = frame_ir.frame_index;
     let view = frame_ir.view;
     let prev_view = frame_ir.prev_view;
-    let ext_actors = frame_ir.ext_actors();
+    let ext_actors = if ext_passes.is_empty() && frame_ir.screen_passes.is_empty() {
+        Vec::new()
+    } else {
+        frame_ir.ext_actors()
+    };
     let actor_motions = frame_ir.actor_motions;
     let local = frame_ir.local_lights;
     let screen = frame_ir.screen_passes;

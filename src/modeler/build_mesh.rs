@@ -6,6 +6,7 @@ use super::super::types::{Dir, RawMesh, ShapeSpec};
 use super::orient_from_y;
 use crate::{R, V};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
+#[path = "build_mesh_relief.rs"]
 mod relief;
 pub(crate) use relief::extrude_layer;
 

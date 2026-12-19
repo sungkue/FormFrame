@@ -93,6 +93,34 @@ fn glsl_tone_and_procedural_constants_match_cpu_sources() {
 }
 
 #[test]
+fn renderer_metadata_is_discoverable_before_running_a_job() {
+    for (op, extra) in [
+        ("shell", &["renderer_used"][..]),
+        (
+            "shot",
+            &[
+                "frame_pacing",
+                "gpu_profile",
+                "physics_links",
+                "trajectory_out",
+                "vfx_effects",
+            ][..],
+        ),
+    ] {
+        let out = Command::new(bin())
+            .args(["tool", "index", "--op", op, "--with-result", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let index = parse_json(std::str::from_utf8(&out.stdout).unwrap());
+        let fields = index.get("result").as_arr();
+        for &field in ["renderer", "renderer_fallback"].iter().chain(extra) {
+            assert!(fields.iter().any(|f| f.as_str() == field), "{op}.{field}");
+        }
+    }
+}
+
+#[test]
 fn shell_reports_unified_renderer_metadata() {
     let tmp = TempDir::new("p3_shell_meta");
     let glb = tmp.path().join("ball.glb");

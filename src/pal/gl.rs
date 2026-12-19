@@ -59,6 +59,10 @@ pub const GL_DEPTH_TEST: GLenum = 0x0B71;
 pub const GL_BLEND: GLenum = 0x0BE2;
 pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
 
+const GL_PACK_ROW_LENGTH: GLenum = 0x0D02;
+const GL_PACK_SKIP_ROWS: GLenum = 0x0D03;
+const GL_PACK_SKIP_PIXELS: GLenum = 0x0D04;
+const GL_PIXEL_PACK_BUFFER_BINDING: GLenum = 0x88ED;
 pub const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 pub const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
@@ -390,6 +394,58 @@ pub struct Gl {
     shader_cache: RefCell<crate::gpu::shader_cache::ShaderCache>,
 }
 
+// glGetIntegerv takes no output length. Only scalar states can use a single slot.
+fn scalar_state(pname: GLenum) -> bool {
+    matches!(
+        pname,
+        GL_MAX_TEXTURE_SIZE | GL_MAX_COLOR_ATTACHMENTS | GL_NUM_EXTENSIONS
+        | GL_MAX_TEXTURE_MAX_ANISOTROPY | GL_NUM_PROGRAM_BINARY_FORMATS
+        | GL_PACK_ALIGNMENT | GL_PACK_ROW_LENGTH | GL_PACK_SKIP_ROWS | GL_PACK_SKIP_PIXELS
+        | GL_UNPACK_ALIGNMENT | GL_PIXEL_PACK_BUFFER_BINDING
+        | GL_CULL_FACE | GL_DEPTH_TEST | GL_BLEND | GL_SCISSOR_TEST
+        | 0x0B72 | 0x0B74 | 0x0C02 // depth mask, depth function, read buffer
+        | 0x8069 | 0x806A | 0x8073 | 0x84E0 // texture bindings, 3D size limit, active texture
+        | 0x821B | 0x821C // major and minor version
+        | 0x8824
+            ..=0x8834 // max draw buffers and draw buffers 0..15
+        | 0x8894 | 0x88EF | 0x8B49 // array/unpack bindings, fragment uniform limit
+        | 0x9047 | 0x9049 // NVX memory
+        | 0x90DB | 0x90DD | 0x90DE // shader storage limits
+    )
+}
+
+// The last row has no trailing padding. Skip and row-length overrides are rejected at the call.
+fn readback_bytes(
+    w: usize,
+    h: usize,
+    format: GLenum,
+    ty: GLenum,
+    alignment: GLint,
+) -> Option<usize> {
+    let channels = match format {
+        GL_RED | GL_DEPTH_COMPONENT => 1,
+        GL_RG => 2,
+        GL_RGB => 3,
+        GL_RGBA => 4,
+        _ => return None,
+    };
+    let bytes = match ty {
+        GL_UNSIGNED_BYTE => 1,
+        GL_INT | GL_UNSIGNED_INT | GL_FLOAT => 4,
+        _ => return None,
+    };
+    if !matches!(alignment, 1 | 2 | 4 | 8) || w > GLsizei::MAX as usize || h > GLsizei::MAX as usize
+    {
+        return None;
+    }
+    if h == 0 {
+        return Some(0);
+    }
+    let row = w.checked_mul(channels * bytes)?;
+    let stride = row.checked_next_multiple_of(alignment as usize)?;
+    stride.checked_mul(h - 1)?.checked_add(row)
+}
+
 impl Gl {
     /// # Safety
     /// `get_proc` must return valid, non-aliasing OpenGL function pointers matching each symbol's ABI.
@@ -611,7 +667,12 @@ impl Gl {
         // SAFETY: Current context supplies get_error with the loaded system ABI and by-value arguments.
         unsafe { (self.get_error)() }
     }
+    /// Panics for unsupported queries, including states that return multiple values.
     pub fn get_integer(&self, pname: GLenum) -> GLint {
+        assert!(
+            scalar_state(pname),
+            "unsupported scalar GL query {pname:#x}"
+        );
         let mut val = 0;
         // SAFETY: Scalar state queries used here write one GLint into val.
         unsafe { (self.get_integerv)(pname, &mut val) };
@@ -1403,6 +1464,11 @@ impl Gl {
         ty: GLenum,
         offset: usize,
     ) {
+        assert_ne!(
+            self.get_integer(GL_PIXEL_PACK_BUFFER_BINDING),
+            0,
+            "pixel readback offset requires a bound pack buffer"
+        );
         // SAFETY: The pixel pack buffer is bound for asynchronous readback, so the pointer is a byte offset.
         unsafe {
             (self.read_pixels)(
@@ -1424,7 +1490,26 @@ impl Gl {
         ty: GLenum,
         dst: &mut [u8],
     ) {
-        // SAFETY: Readback uses a tightly packed destination sized by the caller for w*h pixels of format and ty.
+        let required = readback_bytes(w, h, format, ty, self.get_integer(GL_PACK_ALIGNMENT))
+            .expect("unsupported GL readback format or dimensions");
+        assert!(
+            dst.len() >= required,
+            "GL readback destination is too small"
+        );
+        for state in [
+            GL_PIXEL_PACK_BUFFER_BINDING,
+            GL_PACK_ROW_LENGTH,
+            GL_PACK_SKIP_ROWS,
+            GL_PACK_SKIP_PIXELS,
+        ] {
+            assert_eq!(
+                self.get_integer(state),
+                0,
+                "unexpected GL pixel pack state {state:#x}"
+            );
+        }
+        // SAFETY: No PBO or address overrides are active. The checked writable slice
+        // covers every pixel and all inter-row padding for this context's pack alignment.
         unsafe {
             (self.read_pixels)(
                 0,
@@ -1442,6 +1527,20 @@ impl Gl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_guards_match_driver_output_layout() {
+        assert!(!scalar_state(0x0BA2)); // GL_VIEWPORT writes four integers
+        assert!(scalar_state(GL_MAX_TEXTURE_SIZE));
+        assert_eq!(readback_bytes(1, 2, GL_RGB, GL_UNSIGNED_BYTE, 4), Some(7));
+        assert_eq!(readback_bytes(2, 3, GL_RGBA, GL_FLOAT, 4), Some(96));
+        assert_eq!(
+            readback_bytes(1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, 4),
+            Some(4)
+        );
+        assert_eq!(readback_bytes(usize::MAX, 2, GL_RGBA, GL_FLOAT, 1), None);
+        assert_eq!(readback_bytes(1, 1, GL_RGB, GL_UNSIGNED_BYTE, 0), None);
+    }
 
     #[test]
     fn material_anisotropy_requires_support_and_respects_the_limit() {

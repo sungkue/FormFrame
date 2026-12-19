@@ -29,6 +29,8 @@ If a search or job returns `quality_gap`, explain the relevant Core limitation a
 - Find a name: `formframe tool search motion blur --limit 3 --json`.
 - List keys: `formframe tool index --op OP --fields PATH --json`. Use `--with-result` for possible result keys.
 - Check types and units: `formframe tool describe --op shot --fields camera.fov_deg,fps --compact --json`. Use `actors.beats` for array fields. For constraints and detail, use `--full` or drop `--compact`.
+- Expand a facet from the index with `formframe tool describe --op shot --fields @time_warp_hitstop --json` or `formframe tool describe --op clip-edit --fields @keyposes_ik --json`. Speed ramps affect actor and world time. Hitstops pause actor simulation while world effects continue.
+- Set `FORMFRAME_PRESETS_DIR` to an absolute directory of [JSON packs](ARCHITECTURE.md#extension-boundaries) before launch. Run `formframe tool preset look --json` or `formframe tool preset material --json` to list active names. Start a new CLI process after editing a pack.
 
 ## Moving fog and smoke
 For low mist, dry ice or a wake around a moving actor, start with `formframe tool template ground_mist --json`. Replace `scene.glb` and position the vents and camera in world metres. Use `shot.vfx_fluid_2d[].volumetric=true` even for dark smoke. Add `colliders` with the moving actor index and radius to stir the fog. Use `fog` for distance haze. Keep `renderer` on `auto`. On a fresh solve check `metrics.cache_events.fluid_compute` to confirm GPU physics. A `fluid_hit` reuses a bake. See [2.5D fog](FLUID_25D.md) for fallback and memory details.
@@ -48,6 +50,10 @@ For shot and make-model jobs, prefer `--summary FILE`. It prints a short respons
 
 ## Read results
 Check exit status and `error`, then inspect `result`, warnings and `adjusted`. `metrics` reports resource use. A successful command can report failed QA. The short response is not the full result: check warnings in the saved file. Check actual outputs and measurements. Missing or null values are unknown. Apply proposed changes separately.
+
+Exit 1 indicates validation or execution failure. Read `error`, `did_you_mean` and `hint` when present. A completed QA check exits 0 even on a failed verdict. For `score` with `output_mode:"gate"`, the CLI can return fewer complete failure rows than `max_issues` to fit 1,800 bytes. Check `omitted_count`. Follow optional `affordances` for suggested next steps.
+
+Check `result.renderer` and `result.renderer_fallback` on rendered shots. On Windows, Job Object assignment error 5 leaves worker limits active and reports the missing cap in `metrics.warnings`. Check `warnings` in the shot result or dry-run preview for non-ASCII chapters on the boxes backend. Use Windows or macOS for readable subtitles.
 
 ## Optional Core environment tools
 
@@ -79,3 +85,8 @@ Use `"layout":"rules"` on the specific feature to request seeded spatial rules. 
 - For smooth, patchy deposits use `"weathering":{"layout":"rules","seed":42}` in a GPU bake-maps job with base_color. A 16 cubed pattern modulates weathering without additional rays.
 
 These presets use embedded rules, with no .NET, downloads or external XML during normal shots. Custom XML and standalone voxel output are separate developer workflows documented in [mjcore](../mjcore/README.md).
+
+
+### Standalone shot template
+
+`formframe tool template shot --minimal --json | formframe submit --dry-run --json -` previews a clean plate with an explicit camera in an empty directory. For an asset-based shot, use `formframe tool template shot --json` and replace `actor.glb` with your model. When using a field hint, merge nested camera fields into your existing camera.

@@ -2683,7 +2683,16 @@ fn op_template(op: &str, minimal: bool) -> R<J> {
             }
         }
         "shot" => {
-            map.entry("model".into()).or_insert_with(|| st("actor.glb"));
+            if minimal {
+                // An explicit camera is a valid standalone clean plate, even in an empty cwd.
+                map.remove("model");
+                map.insert(
+                    "camera".into(),
+                    obj([("pos", nums([0., 1., 4.])), ("target", nums([0., 0., 0.]))]),
+                );
+            } else {
+                map.entry("model".into()).or_insert_with(|| st("actor.glb"));
+            }
             map.entry("output".into()).or_insert_with(|| st("shot.png"));
             map.entry("frame".into()).or_insert_with(|| num(0));
             // auto fills stage, camera and exposure the job leaves open; a look_preset would close the stage

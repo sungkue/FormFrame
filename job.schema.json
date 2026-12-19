@@ -5283,7 +5283,7 @@
             "auto"
           ],
           "default": "auto",
-          "description": "auto (default): OpenGL 3.3+ GPU first, silent CPU fallback; cpu: deterministic 0-VRAM; gpu: error if no GPU."
+          "description": "Accepted for compatibility. Compare renders panels on the CPU regardless of this setting."
         },
         "async": {
           "description": "Queue on the daemon and reply at once with job_id; poll job-status or job-wait.",
@@ -6460,7 +6460,7 @@
             "advisory",
             "gate"
           ],
-          "description": "gate: {status PASS|FAIL|WARN, frames_checked, failures[{code, metric, target|pair, frames \"12-18,24\", peak_frame, max_val, focus_pos, fix?}], omitted_count}. fix is an advisory hint: mesh_penetration_cm {move, escape_vector_cm:[dx,dy,dz]}; grip {snap_vector_cm:[dx,dy,dz]} or {palm_clearance_cm_delta}."
+          "description": "gate: {status PASS|FAIL|WARN, frames_checked, failures[{code, metric, target|pair, frames \"12-18,24\", peak_frame, max_val, focus_pos, fix?}], omitted_count}. fix is an advisory hint: mesh_penetration_cm {move, escape_vector_cm:[dx,dy,dz]}; grip {snap_vector_cm:[dx,dy,dz]} or {palm_clearance_cm_delta}. A synchronous score gate CLI reply fits 1800 bytes. Extra rows count toward omitted_count. A FAIL verdict exits 0."
         },
         "max_issues": {
           "description": "Most issue rows the reply lists.",
@@ -11188,7 +11188,7 @@
             "auto"
           ],
           "default": "auto",
-          "description": "auto (default, --renderer / FORMFRAME_RENDERER): OpenGL 3.3+ GPU first; falls back to CPU without error when no GPU, probe failure, render size > GPU max texture size, zebra/curvature passes, or another shot already holds the single GPU worker (\"GPU busy with another shot\"; concurrent auto output therefore depends on timing), reporting result.renderer_fallback and a top-level adjusted row {field: \"renderer\", got, used: \"cpu\", why: \"renderer_fallback\"}. cpu: deterministic 0-VRAM path. gpu: fail if GPU unavailable."
+          "description": "auto (default, --renderer / FORMFRAME_RENDERER): prefer OpenGL 3.3+. CPU-compatible jobs may fall back on probe, capacity, busy GPU or feature constraints. result.renderer_fallback explains the choice. GPU-only features require a usable GPU. cpu: deterministic CPU rendering. gpu: fail on unavailable GPU. Diagnostic zebra/curvature passes route to CPU and a displaced explicit gpu request also records adjusted."
         },
         "format": {
           "title": "mp4 video, or png_seq: a directory of <pass>_<frame>.png",
@@ -12871,6 +12871,11 @@
     "result_shot": {
       "type": "object",
       "properties": {
+        "vfx_effects": {"type": "object", "description": "Expanded VFX preset report, including requested fragments."},
+        "trajectory_out": {"type": "string", "description": "Path to the exported or reused trajectory."},
+        "physics_links": {"type": "array", "description": "Resolved physics event bindings for the shot."},
+        "gpu_profile": {"type": "object", "description": "GPU pass timing samples and unread or skipped query counts when profiling is enabled."},
+        "frame_pacing": {"type": "object", "description": "Monotonic completion intervals for at least two frames handed to the encoder queue."},
         "trajectory_reused": {"type":"boolean","description":"True when an existing trajectory was verified byte for byte and left untouched."},
         "applied": {"type":"object","description":"Resolved camera, effects, solver facts and method limits on request."},
         "facts": { "$ref": "#/$defs/result_ui" },
@@ -12887,7 +12892,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Heavy cost, unreachable IK, missed flight target, subsurface 6-DOF or extension notes. Dry trajectory_out puts solve warnings in preview.warnings. Input advice uses metrics.warnings."
+          "description": "Heavy cost, unreachable IK, missed flight target, subsurface 6-DOF, non-ASCII chapter text on the boxes font backend or extension notes. Dry trajectory_out puts solve warnings in preview.warnings. Input advice uses metrics.warnings."
         },
         "flight_solve_ms": {
           "type": "number",
@@ -13526,7 +13531,7 @@
           "type": "boolean"
         },
         "tool_path": {
-          "description": "Instant Meshes executable. Omitted = tools/instant_meshes/ under the FormFrame install root.",
+          "description": "Instant Meshes executable. Resolution order: tool_path, FORMFRAME_INSTANT_MESHES, tools/instant_meshes/ under the FormFrame install root.",
           "type": "string"
         },
         "tool_args": {
@@ -28330,7 +28335,7 @@
     },
     "look_preset": {
       "type": "string",
-      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR/diagnostic presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast, modeling_catchlight), cinematic lens presets (cine_golden_hour, cine_anamorphic, cine_storm, cine_epic_exterior), and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim). Names ending _v2 are corrected copies of the same name without it (floor on; cine_* lens without motion blur, edge blur, distortion or oval dof; cine_golden_hour_v2 keys from the camera side with a rim; cine_epic_exterior_v2 leaves the sun azimuth to the atmosphere default); the old names keep their values; in tool preset look each _v2 description starts 'Supersedes <old>.' Presets can enable atmosphere, fog, god rays, or color lift that remain visible with default_lights:false.",
+      "description": "Film and lighting defaults. Explicit fields win. _v2 names preserve the originals as separate presets. Fog and sky can remain with default_lights:false. FORMFRAME_PRESETS_DIR adds JSON packs. List via formframe tool preset look --json.",
       "enum": ["studio_pbr", "cinematic_agx", "night_interior", "daylight_exterior", "clay_turntable", "preview_fast", "modeling_catchlight", "cine_golden_hour", "cine_anamorphic", "cine_storm", "cine_epic_exterior", "ink_wash_drama", "stylized_cel", "dark_fantasy_rim", "cinematic_agx_v2", "night_interior_v2", "daylight_exterior_v2", "ink_wash_drama_v2", "dark_fantasy_rim_v2", "cine_golden_hour_v2", "cine_anamorphic_v2", "cine_storm_v2", "cine_epic_exterior_v2"]
     },
     "npr_cel_ramp": {
@@ -29234,7 +29239,7 @@
     },
     "material_preset": {
       "type": "string",
-      "description": "Declarative PBR procedural material preset for material_overrides (any explicit shader/color/scalar field overrides preset defaults).",
+      "description": "Declarative PBR procedural material preset for material_overrides (any explicit shader/color/scalar field overrides preset defaults). FORMFRAME_PRESETS_DIR adds validated JSON packs at process startup. List names with formframe tool preset material --json.",
       "enum": ["concrete_dry", "concrete_wet", "weathered_plaster", "plaster_clean", "brushed_steel", "painted_steel", "warm_wood", "dark_wood", "clear_glass", "frosted_glass", "mirror", "matte_fabric", "hero_metal", "foliage", "rough_stone", "packed_earth"]
     },
     "mesh_health_report": {
@@ -32469,6 +32474,8 @@
       "type": "object",
       "description": "Shell diagnostic grid, resolved parameters and measured or estimated coverage.",
       "properties": {
+        "renderer_fallback": {"type": "string", "description": "GPU failure that caused automatic CPU fallback."},
+        "renderer": {"type": "string", "description": "Renderer that produced the grid, matching renderer_used."},
         "op": {"const": "shell", "description": "Operation name."},
         "renderer_used": {"type": "string", "description": "Renderer that produced the grid."},
         "mode": {"type": "string", "description": "Quality mode used."},
@@ -32709,7 +32716,7 @@
             "auto"
           ],
           "default": "auto",
-          "description": "auto (default): GPU first, silent CPU fallback; cpu: deterministic; gpu: error if no GPU."
+          "description": "auto (default): GPU first, with the CPU fallback reason in result.renderer_fallback. cpu: deterministic. gpu: error if unavailable. result.renderer and result.renderer_used identify the backend used."
         },
         "export": {
           "description": "glTF path for the shelled model export; omit = no export.",
@@ -33218,6 +33225,7 @@
     }
   },
   "x-cli": {
+    "environment": "FORMFRAME_PRESETS_DIR selects declarative JSON packs. External processes use FORMFRAME_FFMPEG, FORMFRAME_FFPROBE and FORMFRAME_INSTANT_MESHES executable paths, FORMFRAME_PATH_DIR and FORMFRAME_NEDO_HOME runtime directories. Set overrides before starting the daemon.",
     "job_preferences": "All jobs support --prefer quality or --prefer speed via submit, direct commands and stream. Dry-run shows recommendations per job and batch step. Empty patches preserve settings. --override wins.",
     "shot_preferences": "submit --dry-run returns result.recommendations. Use --prefer speed --scope preview for review, --prefer quality for delivery. Explicit --override wins. Omit --prefer to keep the original settings.",
     "world": "shot state_out writes the end-frame world (actors/lights/materials/triggers); the next cut reads it with initial_state (+ actors[].inherit_state). material_keys and proximity_triggers drive lights/emission per frame on CPU and GPU; events_out/result.events give enter/exit frames for SFX/subtitle sync.",
@@ -33396,19 +33404,19 @@
         ]
       }
     },
-    "describe": "formframe tool index --json (~1.8 KB) | formframe tool domain <domain> --json | formframe tool describe --op <op> --json (one-level field summary; --fields a.b expands a sub-field; --full restores the full op schema) | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json without --op)",
+    "describe": "formframe init | formframe tool index --json (built-in map <= 2560 bytes) | formframe tool domain <domain> --json | formframe tool describe --op <op> --json (--fields a.b expands a sub-field, --fields @facet expands a group, --full returns the full op schema) | formframe tool template <op> --minimal --json | formframe tool describe --json (full schema)",
     "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
     "stream": "formframe stream --help (shared daemon, per-client JSONL, save/use, unset/splice/patch, pick/get)",
     "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--pin|--no-pin] [--pipe NAME]",
-    "output": "{result,metrics,adjusted?} or {error,metrics,adjusted?}; a CLI-level failure (arguments, job file, connection) prints {error} and exits 1. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
+    "output": "{result,metrics,adjusted?} or {error,metrics?,adjusted?,hint?,did_you_mean?}. QA verdicts exit 0, execution or validation errors exit 1. metrics.warnings includes Windows job assignment error 5 when worker limits remain active without the job cap. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read completed results with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
     "batch": "@id is the previous product; @id.cameras the cameras path; @id.result.field selects receipt JSON. Outputs isolated by action/version.",
     "tracks": "joints maps joint names to [x,y,z] arrays per frame; null means occluded. NPY is little-endian F x J x 3, named by mapping.joint_names.",
     "views": "Each named view accepts {joints:{name:[[u,v,confidence],null,...]}} or an existing pipeline numpy.savez NPZ (img_c,vis_c,fps).",
     "timing": "tell_s and hit_s are measured from start; recovery_s is the duration after hit.",
     "human": "--human prints a short Korean summary on stderr. --json keeps stdout machine-readable.",
     "thresholds": "Each metric has warn, optional fail and direction (max or min). A request table replaces the built-in one per key; null leaves a metric unrated. fall, popping, floating, com_drift and mesh_penetration_cm have no built-in entry outside output_mode gate. unmeasured, unrated and not_applicable metrics do not change status and are listed in the result arrays of those names. score_measured_100 weights measured pass/warn/fail as 1/.5/0.",
-    "cache": "SHA-256 of request, executable, relevant input and codec files. A single version is immutable. Timing/resource logs are measured separately from the deterministic products.",
+    "cache": "SHA-256 of request, executable, referenced external preset definitions, relevant input and codec files. A single version is immutable. Timing/resource logs are measured separately from the deterministic products.",
     "transport": "Local Windows named pipe, little-endian uint32 length + UTF-8 request and response. Multi-shot workers may open the pipe directly without starting a CLI client.",
     "quality": "A standalone clip export also produces <stem>.metrics.json; the batch layout puts the first score in metrics.json. Apparel accepts a closed animated body_mesh or a bone capsule.",
     "multiview": "NPZ automatically chooses per-frame detections, rejects inverted/outlying upright panels, resolves bilateral joints, and reports raw fit residuals before adaptive filtering. meters_per_unit converts the 0.05 m panel gate.",

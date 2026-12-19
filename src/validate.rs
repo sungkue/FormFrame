@@ -257,7 +257,11 @@ fn fields_dyn_inner(
                     .map(|m| m.keys().map(String::as_str).collect())
                     .unwrap_or_default();
                 let mut msg = format!("{name}: unknown field '{k}'");
-                msg.push_str(&crate::discovery::field_hint_text(k, s, defs, ""));
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(name), k) {
+                    msg.push_str(&format!("; did you mean '{}'?", alias.target));
+                } else {
+                    msg.push_str(&crate::discovery::field_hint_text(k, s, defs, ""));
+                }
                 if !valid_keys.is_empty() {
                     let preview: Vec<&str> = valid_keys.iter().copied().take(8).collect();
                     msg.push_str(&format!(
@@ -752,20 +756,14 @@ fn field_hints_spec(query: &str, node: &SchemaSpec) -> Vec<String> {
 }
 
 fn format_alias_heal(a: &crate::spec::capability::SelfHealAlias, root_op: &str) -> HealInfo {
-    let hint = if a.target.starts_with("--") {
-        format!("{}; example: {}", a.note, a.snippet)
-    } else if a.op.is_none() {
-        format!(
-            "{}; example: {}; run: formframe {} spec",
-            a.note, a.snippet, a.target
-        )
-    } else {
-        let hint_op = a.op.unwrap_or(root_op);
-        format!(
-            "{}; example: {}; run: formframe tool describe --op {hint_op} --fields {} --json",
-            a.note, a.snippet, a.target
-        )
-    };
+    let mut hint = format!("{} Example: {}", a.note, a.snippet);
+    if !a.target.starts_with("--") {
+        let command = match a.op {
+            Some(_) => format!("tool describe --op {root_op} --fields {} --json", a.target),
+            None => format!("{} spec", a.target),
+        };
+        hint.push_str(&format!("; run: formframe {command}"));
+    }
     HealInfo {
         did_you_mean: Some(a.target.to_owned()),
         hint,
@@ -773,8 +771,12 @@ fn format_alias_heal(a: &crate::spec::capability::SelfHealAlias, root_op: &str) 
 }
 
 fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<HealInfo>) {
-    let alias_heal = crate::spec::capability::lookup_alias(Some(root_op), k)
-        .map(|a| format_alias_heal(a, root_op));
+    if let Some(alias) = crate::spec::capability::lookup_alias(Some(root_op), k) {
+        return (
+            format!("; did you mean '{}'?", alias.target),
+            Some(format_alias_heal(alias, root_op)),
+        );
+    }
     if LIGHT_GUESSES.contains(&k.to_ascii_lowercase().as_str()) {
         let props = props_of_spec(s, 0);
         let lights: Vec<&str> = LIGHT_FIELDS
@@ -782,19 +784,16 @@ fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<He
             .filter(|f| props.contains_key(f))
             .collect();
         if !lights.is_empty() {
-            return (
-                format!("; lighting fields: {}", lights.join(", ")),
-                alias_heal,
-            );
+            return (format!("; lighting fields: {}", lights.join(", ")), None);
         }
     }
     let hints = field_hints_spec(k, s);
     if hints.is_empty() {
-        return (String::new(), alias_heal);
+        return (String::new(), None);
     }
     let quoted: Vec<String> = hints.iter().map(|h| format!("'{h}'")).collect();
     let text = format!("; did you mean {}?", quoted.join(", "));
-    let heal = alias_heal.or_else(|| {
+    let heal = {
         let first = &hints[0];
         Some(HealInfo {
             did_you_mean: Some(first.clone()),
@@ -802,7 +801,7 @@ fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<He
                 "use '{first}' (run: formframe tool describe --op {root_op} --fields {first} --json)"
             ),
         })
-    });
+    };
     (text, heal)
 }
 
@@ -1691,7 +1690,13 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             if job_control && k == "dry_run" {
                 continue;
             }
-            if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
+            if !open && spec["properties"][k.as_str()] == J::Null {
+                // Closed extension schemas already emitted the error in fields_dyn_inner.
+                // Carry the same structured correction as the compiled validator.
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(op), k) {
+                    heal.get_or_insert_with(|| format_alias_heal(alias, op));
+                }
+            } else if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
                 let valid_keys: Vec<&str> = spec["properties"]
                     .obj()
                     .map(|m| {
@@ -1702,11 +1707,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                     })
                     .unwrap_or_default();
                 let mut msg = format!("{op}: unknown field '{k}'");
-                msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
-                if heal.is_none()
-                    && let Some(a) = crate::spec::capability::lookup_alias(Some(op), k)
-                {
-                    heal = Some(format_alias_heal(a, op));
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(op), k) {
+                    msg.push_str(&format!("; did you mean '{}'?", alias.target));
+                    heal.get_or_insert_with(|| format_alias_heal(alias, op));
+                } else {
+                    msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
                 }
                 let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
                 if !preview.is_empty() {

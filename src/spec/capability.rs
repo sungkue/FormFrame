@@ -354,12 +354,16 @@ pub fn pack_affordances(candidates: &[&str]) -> Option<J> {
             break;
         }
     }
-    while !items.is_empty() {
-        let serialized = format!(r#","affordances":{}"#, J::Arr(items.clone()).dump());
-        if serialized.len() <= MAX_AFFORDANCES_BYTES {
-            return Some(J::Arr(items));
+    let mut bytes = r#","affordances":[]"#.len();
+    for (i, item) in items.iter().enumerate() {
+        bytes += usize::from(i != 0) + item.dump().len();
+        if bytes > MAX_AFFORDANCES_BYTES {
+            items.truncate(i);
+            break;
         }
-        items.pop();
+    }
+    if !items.is_empty() {
+        return Some(J::Arr(items));
     }
     None
 }
@@ -380,28 +384,28 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         alias: "slow_motion",
         op: Some("shot"),
         target: "time_scale_keys",
-        snippet: r#""time_scale_keys":[{"frame":0,"scale":0.25}]"#,
+        snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
         note: "Use time_scale_keys on shot for slow motion or speed ramps (@time_warp_hitstop).",
     },
     SelfHealAlias {
         alias: "slowmo",
         op: Some("shot"),
         target: "time_scale_keys",
-        snippet: r#""time_scale_keys":[{"frame":0,"scale":0.25}]"#,
+        snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
         note: "Use time_scale_keys on shot for slow motion or speed ramps (@time_warp_hitstop).",
     },
     SelfHealAlias {
         alias: "time_warp",
         op: Some("shot"),
         target: "time_scale_keys",
-        snippet: r#""time_scale_keys":[{"frame":0,"scale":0.25}]"#,
+        snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
         note: "Use time_scale_keys on shot for time warping (@time_warp_hitstop).",
     },
     SelfHealAlias {
         alias: "speed_ramp",
         op: Some("shot"),
         target: "time_scale_keys",
-        snippet: r#""time_scale_keys":[{"frame":0,"scale":1.0},{"frame":12,"scale":0.25}]"#,
+        snippet: r#""time_scale_keys":[{"t":0,"scale":1.0},{"t":0.5,"scale":0.25}]"#,
         note: "Use time_scale_keys on shot for speed ramps (@time_warp_hitstop).",
     },
     // Fur / hair / moss shells
@@ -438,42 +442,42 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         alias: "fog_2d",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d with volumetric:true for ground mist or moving smoke.",
     },
     SelfHealAlias {
         alias: "ground_fog",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d with volumetric:true for ground fog (distant haze is shot.fog).",
     },
     SelfHealAlias {
         alias: "ground_mist",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d with volumetric:true (template: ground_mist).",
     },
     SelfHealAlias {
         alias: "dry_ice",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d with volumetric:true for dry ice vapor.",
     },
     SelfHealAlias {
         alias: "fluid_2d",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d for 2.5D fluid smoke/mist (@action_vfx_fluid).",
     },
     SelfHealAlias {
         alias: "smoke_2d",
         op: Some("shot"),
         target: "vfx_fluid_2d",
-        snippet: r#""vfx_fluid_2d":{"volumetric":true}"#,
+        snippet: r#""vfx_fluid_2d":[{"volumetric":true}]"#,
         note: "Use shot.vfx_fluid_2d for 2.5D moving smoke (@action_vfx_fluid).",
     },
     // Lens & camera
@@ -510,14 +514,14 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         alias: "subtitles",
         op: Some("shot"),
         target: "ui.subtitles",
-        snippet: r#""ui":{"subtitles":[]}"#,
+        snippet: r#""ui":{"subtitles":{"lines":[{"text":"Hello","t0":0,"t1":1}]}}"#,
         note: "Subtitles live under shot.ui.subtitles.",
     },
     SelfHealAlias {
         alias: "captions",
         op: Some("shot"),
         target: "ui.subtitles",
-        snippet: r#""ui":{"subtitles":[]}"#,
+        snippet: r#""ui":{"subtitles":{"lines":[{"text":"Hello","t0":0,"t1":1}]}}"#,
         note: "Captions live under shot.ui.subtitles.",
     },
     SelfHealAlias {
@@ -575,14 +579,14 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         alias: "cloth",
         op: Some("shot"),
         target: "cloth_sway",
-        snippet: r#""cloth_sway":{}"#,
+        snippet: r#""cloth_sway":{"material":"silk"}"#,
         note: "Use shot.cloth_sway or shot.actors[].cloth_sway (for offline bake, clip-edit.bake_physics).",
     },
     SelfHealAlias {
         alias: "cape",
         op: Some("shot"),
         target: "cloth_sway",
-        snippet: r#""cloth_sway":{}"#,
+        snippet: r#""cloth_sway":{"material":"silk"}"#,
         note: "Use shot.cloth_sway or shot.actors[].cloth_sway (for offline bake, clip-edit.bake_physics).",
     },
     // Legacy removed ops / params
@@ -590,74 +594,58 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         alias: "forma",
         op: None,
         target: "make-model",
-        snippet: r#"{"op":"make-model"}"#,
+        snippet: r#"{"op":"make-model","parts":{"box":{"box":{"size":[1,1,1]}}},"output":"model.glb"}"#,
         note: "Legacy 'forma' op was replaced by 'make-model'.",
     },
     SelfHealAlias {
         alias: "csg",
         op: None,
         target: "make-model",
-        snippet: r#"{"op":"make-model"}"#,
+        snippet: r#"{"op":"make-model","parts":{"box":{"box":{"size":[1,1,1]}}},"output":"model.glb"}"#,
         note: "Use op 'make-model' for procedural CSG/modeling.",
     },
     SelfHealAlias {
         alias: "SkirtHz",
         op: Some("shot"),
         target: "actors.cloth_sway",
-        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gust"}"#,
+        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gain"}"#,
         note: "Removed legacy key; active keys in actors.cloth_sway are material, gravity, SkirtWindDrag, WindMode.",
     },
     SelfHealAlias {
         alias: "SleeveSag",
         op: Some("shot"),
         target: "actors.cloth_sway",
-        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gust"}"#,
+        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gain"}"#,
         note: "Removed legacy key; active keys in actors.cloth_sway are material, gravity, SkirtWindDrag, WindMode.",
     },
     SelfHealAlias {
         alias: "YawRateMax",
         op: Some("shot"),
         target: "actors.cloth_sway",
-        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gust"}"#,
+        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gain"}"#,
         note: "Removed legacy key; active keys in actors.cloth_sway are material, gravity, SkirtWindDrag, WindMode.",
     },
     SelfHealAlias {
         alias: "SkirtDamping",
         op: Some("shot"),
         target: "actors.cloth_sway",
-        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gust"}"#,
+        snippet: r#""cloth_sway":{"material":"silk","gravity":9.81,"SkirtWindDrag":1.0,"WindMode":"gain"}"#,
         note: "Removed legacy key; active keys in actors.cloth_sway are material, gravity, SkirtWindDrag, WindMode.",
     },
     SelfHealAlias {
         alias: "event_sfx",
         op: Some("edit"),
         target: "event_audio",
-        snippet: r#""event_audio":[]"#,
+        snippet: r#""event_audio":{"sounds":{"hit":{"audio":"hit.wav"}}}"#,
         note: "Use edit.event_audio for event-triggered audio cues.",
     },
 ];
 
-/// Case-insensitive lookup preferring an op-specific alias over a global (`op: None`) alias.
+/// An operation alias cannot be used as a field correction (or vice versa).
 pub fn lookup_alias(op: Option<&str>, term: &str) -> Option<&'static SelfHealAlias> {
-    if let Some(op_name) = op
-        && let Some(hit) = SELF_HEALING_ALIASES
-            .iter()
-            .find(|a| a.op == Some(op_name) && a.alias.eq_ignore_ascii_case(term))
-    {
-        return Some(hit);
-    }
     SELF_HEALING_ALIASES
         .iter()
-        .find(|a| a.op.is_none() && a.alias.eq_ignore_ascii_case(term))
-        .or_else(|| {
-            if op.is_none() {
-                SELF_HEALING_ALIASES
-                    .iter()
-                    .find(|a| a.alias.eq_ignore_ascii_case(term))
-            } else {
-                None
-            }
-        })
+        .find(|a| a.op == op && a.alias.eq_ignore_ascii_case(term))
 }
 
 #[cfg(test)]
@@ -766,6 +754,34 @@ mod tests {
         }
         for tag in all_facet_tags() {
             assert!(map.contains(tag), "missing facet '{tag}' in map");
+        }
+    }
+
+    #[test]
+    fn alias_examples_validate_against_live_templates() {
+        for alias in SELF_HEALING_ALIASES {
+            if alias.target.starts_with("--") {
+                continue;
+            }
+            let job = if let Some(op) = alias.op {
+                let mut job = crate::discovery::template(Some(op), true).unwrap();
+                let patch = crate::parse(format!("{{{}}}", alias.snippet).as_bytes()).unwrap();
+                // Camera hints extend the standalone plate's position and target.
+                if let J::Obj(map) = &mut job {
+                    for (k, v) in patch.obj().unwrap() {
+                        if let (Some(J::Obj(existing)), J::Obj(extra)) = (map.get_mut(k), v) {
+                            existing.extend(extra.clone());
+                        } else {
+                            map.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                job
+            } else {
+                crate::parse(alias.snippet.as_bytes()).unwrap()
+            };
+            crate::validate::request_template(&job)
+                .unwrap_or_else(|e| panic!("{}: {e}", alias.alias));
         }
     }
 

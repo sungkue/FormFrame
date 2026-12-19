@@ -4,10 +4,10 @@ FormFrame is written in pure Rust with **zero external `crates.io` dependencies*
 
 ## Subprocess Isolation Boundary & External Runtime Tools (Not Bundled)
 
-Optional external tools are invoked strictly as isolated, user-installed OS subprocesses. They are never bundled in this repository or linked into the `formframe` / `ff-path` binaries, and remain governed by their own licenses:
+Optional external tools are invoked strictly as isolated, user-installed OS subprocesses. The repository includes worker source and setup scripts. External runtimes remain under their own licenses and run outside the `formframe` and `ff-path` binaries.
 
-- **FFmpeg / FFprobe** (`ffmpeg`, `ffprobe`): Used as external CLI subprocesses for video/audio encoding, decoding, and multi-shot cutscene editing (`edit`), discovered on `PATH` or via `FORMFRAME_FFMPEG`.
-- **Instant Meshes** (optional, `retopo` `mode: "instant_meshes"`): Optional external executable if explicitly installed by the user via `tool_path` or at `<root>/tools/instant_meshes/Instant Meshes.exe` (Windows) / `tools/instant_meshes/Instant Meshes` (macOS/Linux).
+- **FFmpeg / FFprobe** (`ffmpeg`, `ffprobe`): Used as external CLI subprocesses for video/audio encoding, decoding, and multi-shot cutscene editing (`edit`), discovered on `PATH` or via `FORMFRAME_FFMPEG` and `FORMFRAME_FFPROBE`.
+- **Instant Meshes** (optional, `retopo` `mode: "instant_meshes"`): Optional external executable if explicitly installed by the user via `tool_path`, `FORMFRAME_INSTANT_MESHES` or at `<root>/tools/instant_meshes/Instant Meshes.exe` (Windows) / `tools/instant_meshes/Instant Meshes` (macOS/Linux).
 - **NeDO** (optional CUDA cloth worker, `shot` `cloth_sway` / `clip-edit` `bake_physics`): Optional external Python/CUDA worker located via `FORMFRAME_NEDO_HOME` or `~/.formframe/nedo-home.txt`.
 - **Photoreal Path Runtime (`pathtrace/`)** (optional OptiX/Metal worker, `--photoreal on`): Optional external path-tracing runtime located via `FORMFRAME_PATH_DIR` or adjacent to the CLI executable (fed by the in-tree `ff-path` exporter binary).
 

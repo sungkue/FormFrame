@@ -5,6 +5,7 @@ use crate::discovery::suggest_closest;
 use crate::{J, R, V, fail_hint};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
+#[path = "spec_route.rs"]
 pub(crate) mod route;
 
 const SHAPE_KEYS: [&str; 15] = [

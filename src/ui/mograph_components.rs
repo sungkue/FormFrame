@@ -1,6 +1,9 @@
 //! Compile semantic layers into the same geometry and text as hand-authored layers.
+#[path = "mograph_components_data.rs"]
 mod data;
+#[path = "mograph_components_logic.rs"]
 mod logic;
+#[path = "mograph_components_symbols.rs"]
 mod symbols;
 
 use super::check as fields;

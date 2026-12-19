@@ -41,4 +41,6 @@ formframe init
 
 Ask your agent to “Render a turntable of my GLB and check that the model stays in frame.” Run `formframe guide` for [CLI usage](docs/GUIDE.md).
 
+Run `formframe tool index --json` to discover operations, facets and preset families. Add look and material [JSON packs](docs/ARCHITECTURE.md#extension-boundaries) through `FORMFRAME_PRESETS_DIR` without rebuilding.
+
 [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [AGPL-3.0-or-later](LICENSE) · [Commercial license](LICENSE-COMMERCIAL.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)

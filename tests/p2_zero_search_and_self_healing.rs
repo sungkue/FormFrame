@@ -209,6 +209,11 @@ fn facet_drilldown_expands_groups_and_reports_errors() {
 fn self_healing_validation_hints_and_missing_file_contract() {
     let cases: &[(&str, &str, Option<&str>)] = &[
         (
+            r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"forma":true}"#,
+            "format",
+            Some("describe"),
+        ),
+        (
             r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"slow_motion":true}"#,
             "time_scale_keys",
             Some("describe"),
@@ -256,6 +261,13 @@ fn self_healing_validation_hints_and_missing_file_contract() {
         let dym = j["did_you_mean"]
             .s()
             .unwrap_or_else(|_| panic!("missing did_you_mean for {job}: {}", j.dump()));
+        if let Some((_, suggestion)) = j["error"].s().unwrap().split_once("did you mean '") {
+            assert_eq!(
+                suggestion.split_once(char::from(39)).unwrap().0,
+                dym,
+                "{job}"
+            );
+        }
         assert_eq!(dym, want_dym, "job={job}, reply={}", j.dump());
         let hint = j["hint"]
             .s()
@@ -355,6 +367,7 @@ fn all_42_minimal_templates_pipe_into_submit_dry_run_cleanly() {
     assert_eq!(passed_zero.len() + missing_input_only.len(), 42);
     for op in [
         "make-model",
+        "shot",
         "edit",
         "sound",
         "job-status",
@@ -369,12 +382,34 @@ fn all_42_minimal_templates_pipe_into_submit_dry_run_cleanly() {
     }
     assert_eq!(
         passed_zero.len(),
-        7,
+        8,
         "unexpected zero-exit set: {passed_zero:?}"
     );
     assert_eq!(
         missing_input_only.len(),
-        35,
+        34,
         "unexpected missing-input set: {missing_input_only:?}"
     );
+}
+
+#[test]
+fn minimal_shot_needs_no_asset_or_edits() {
+    let dir = TempDir::new("p5_empty");
+    let template = run_cli(
+        &["tool", "template", "shot", "--minimal", "--json"],
+        None,
+        Some(dir.path()),
+    );
+    assert!(template.status.success());
+    let response = run_cli(
+        &["submit", "--dry-run", "--json", "-"],
+        Some(std::str::from_utf8(&template.stdout).unwrap()),
+        Some(dir.path()),
+    );
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stdout)
+    );
+    assert!(dir.path().read_dir().unwrap().next().is_none());
 }

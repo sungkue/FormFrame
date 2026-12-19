@@ -1,6 +1,10 @@
+#[path = "build_finish.rs"]
 pub mod finish;
+#[path = "build_mesh.rs"]
 pub mod mesh;
+#[path = "build_pattern.rs"]
 pub mod pattern;
+#[path = "build_sdf.rs"]
 pub mod sdf;
 
 use super::types::{Dir, RawMesh};

@@ -23,25 +23,10 @@ pub(crate) struct DualClock<'a> {
     fps: f64,
 }
 
-#[allow(dead_code)]
-pub(crate) type TimelineEval<'a> = DualClock<'a>;
-
 impl<'a> DualClock<'a> {
     #[inline]
     pub(crate) fn new(clock: &'a Clock, fps: f64) -> Self {
         Self { clock, fps }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn inner(&self) -> &'a Clock {
-        self.clock
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn fps(&self) -> f64 {
-        self.fps
     }
 
     /// Evaluates both clocks at output `frame` using the exact legacy float evaluation order.
@@ -91,7 +76,7 @@ mod tests {
         )
         .unwrap();
         let clock = Clock::from_job(&job).unwrap();
-        let dual: TimelineEval<'_> = DualClock::new(&clock, fps);
+        let dual = DualClock::new(&clock, fps);
 
         // Bit-for-bit parity with legacy Clock calls across before, during, and after hitstop.
         for f in 0..=20 {
@@ -151,7 +136,5 @@ mod tests {
             assert_eq!(tick.sim_t.to_bits(), tick.fx_t.to_bits());
             assert_eq!(tick.fx_key_frame.to_bits(), (f as f64).to_bits());
         }
-        assert!(std::ptr::eq(dual.inner(), &clock));
-        assert_eq!(dual.fps(), fps);
     }
 }

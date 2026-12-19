@@ -16,7 +16,7 @@ struct Layout {
 
 impl Layout {
     fn new(rows: u32, start: u32, end: u32, flip: bool) -> Self {
-        // Mirrors `Lathe::emit` in modeler/build/mesh.rs, which skips the degenerate pole triangles.
+        // Mirrors `Lathe::emit` in modeler/build_mesh.rs, which skips the degenerate pole triangles.
         let emit = |step: usize| {
             let kept: Vec<u32> = (0..rows).step_by(step).collect();
             let id = |row: u32, col: u32| row * COLS + col - start;

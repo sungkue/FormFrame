@@ -1,7 +1,11 @@
 //! Authored vectors stay in height units until the final screen transform.
+#[path = "mograph_vector_line.rs"]
 mod line;
+#[path = "mograph_vector_path.rs"]
 mod path;
+#[path = "mograph_vector_raster.rs"]
 mod raster;
+#[path = "mograph_vector_svg.rs"]
 mod svg;
 use super::{Affine, Surface};
 use crate::{R, color, fail, json::*};

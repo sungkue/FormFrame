@@ -96,14 +96,14 @@ impl Volume {
         let program = |body: &str| {
             gl.compile_program(
                 shaders::FULLSCREEN_VS,
-                &format!("{}\n{body}", include_str!("volume.glsl")),
+                &format!("{}\n{body}", include_str!("pipeline/volume.glsl")),
             )
         };
-        self.step = program(include_str!("burn.glsl"))?;
+        self.step = program(include_str!("pipeline/burn.glsl"))?;
         self.draw = program(concat!(
             "uniform int u_tone, u_tone_mode;\n",
-            include_str!("../tone.glsl"),
-            include_str!("plume.glsl")
+            include_str!("tone.glsl"),
+            include_str!("pipeline/plume.glsl")
         ))?;
         let [w, h] = self.size;
         gl.active_texture(0);

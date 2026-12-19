@@ -36,6 +36,8 @@
 
 고급 옵션은 [CLI](docs/CLI.md) 해당 항목만. local/ai가 있으면 제작 판단은 PLAYBOOK.md의 해당 절, 입출력 문제는 GUIDE.md에서 찾는다.
 
+실행 중인 빌드의 확장 연산자와 패싯은 `formframe tool index --json`으로 확인한다. `FORMFRAME_PRESETS_DIR`을 설정했다면 `tool preset look --json`과 `tool preset material --json`에서 추가된 이름을 확인한다. 검증 오류는 `did_you_mean`과 `hint`를 참고하고, QA는 종료 코드가 0이어도 판정과 `omitted_count`, `affordances`를 확인한다.
+
 <!-- BEGIN OPSPEC CAPABILITY MAP -->
 ```text
 Capability Map (6 domains, 42 ops)

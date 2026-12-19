@@ -1,3 +1,4 @@
+#[path = "atmosphere_pt_sky.rs"]
 pub mod pt_sky;
 use super::CameraBasis;
 use crate::{R, fail, json::*};

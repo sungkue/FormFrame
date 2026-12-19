@@ -1614,15 +1614,21 @@ mod tests {
         // Each child sees one immutable pack without changing the test runner's environment.
         const CHILD: &str = "FORMFRAME_TEST_PRESET_DIGEST";
         if std::env::var_os(CHILD).is_some() {
-            let job = parse(br#"{"op":"shot","frame":0,"look_preset":"my_look","material_overrides":[{"match":"*","preset":"my_mat"}]}"#)?;
+            let job = parse(br#"{"op":"shot","frame":0,"look_preset":"my_look","material_overrides":[{"match":"*","preset":"valley"}]}"#)?;
             let look = crate::discovery::preset(&["look", "my_look"])?;
-            let mat = crate::discovery::preset(&["material", "my_mat"])?;
+            let mat = crate::discovery::preset(&["material", "valley"])?;
             let applied = crate::film::apply_look_preset(&job)?;
             assert_eq!(applied["exposure"].f()?, look["defaults"]["exposure"].f()?);
             assert_eq!(
                 mat["fields"]["roughness"].f()?,
-                crate::material::material_presets()["my_mat"]["fields"]["roughness"].f()?
+                crate::material::material_presets()["valley"]["fields"]["roughness"].f()?
             );
+            let terrain = parse(br#"{"terrain":{"preset":"valley"}}"#)?;
+            assert_eq!(crate::preset_pack::signature(&terrain)?, None);
+            let nested = parse(
+                br#"{"instances":[{"material_overrides":[{"match":"*","preset":"valley"}]}]}"#,
+            )?;
+            assert!(crate::preset_pack::signature(&nested)?.is_some());
             println!("\nkey={}", digest(&job)?);
             return Ok(());
         }
@@ -1636,7 +1642,7 @@ mod tests {
                     "my_look":{{"defaults":{{"exposure":{exposure}}}}},
                     "unused_look":{{"defaults":{{"exposure":{unused}}}}}
                 }},
-                "material_preset":{{"my_mat":{{"fields":{{"roughness":{roughness}}}}}}}
+                "material_preset":{{"valley":{{"fields":{{"roughness":{roughness}}}}}}}
             }}"#
             );
             fs::write(dir.join("pack.json"), pack)?;

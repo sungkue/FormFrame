@@ -41,8 +41,8 @@ Run these examples from the repository root using the binary built from the same
 
 ### Requirements
 - Build on Windows x64, macOS (Apple Silicon or Intel) or Linux with a Rust toolchain supporting the 2024 edition. The build uses no external Cargo crates.
-- For video and audio processing, including the MP4 cutscene demo, install `ffmpeg` and `ffprobe` 5.1+ on `PATH`. To select a specific pair, set `FORMFRAME_FFMPEG` to the `ffmpeg` executable with `ffprobe` alongside it.
-- The `retopo` mode `instant_meshes` requires a separate Instant Meshes executable (`tool_path`). The default `skin_aware` mode is built in.
+- For video and audio processing, including the MP4 cutscene demo, install `ffmpeg` and `ffprobe` 5.1+ on `PATH`. To select a specific pair, set `FORMFRAME_FFMPEG` to the `ffmpeg` executable with `ffprobe` alongside it. Set `FORMFRAME_FFPROBE` to select a different probe executable.
+- The `retopo` mode `instant_meshes` requires a separate Instant Meshes executable (`tool_path` takes priority over `FORMFRAME_INSTANT_MESHES`). The default `skin_aware` mode is built in.
 - The integration tests in `tests/pipeline.rs` also require Python 3.
 
 ### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
@@ -89,9 +89,11 @@ fn main() {
 }
 ```
 
+Check `formframe::EXT_API_VERSION` for Rust hook compatibility. Registered operators appear in `tool index --json` even in custom domains. To add look or material presets without rebuilding, point `FORMFRAME_PRESETS_DIR` at a directory of [JSON packs](ARCHITECTURE.md#extension-boundaries).
+
 The registry supports `CustomOpHandler`, `SceneSynthesisHook`, `PhysicsStepHook`, `RenderPassHook`, `GateScoreHook`, and `CliHook`. Built-in capabilities include glTF JPEG/PBR textures, Mixamo/Unity/Unreal rig recognition, `score` fall/stretch controls, deformed-skin BVH penetration and grip QA, anomaly crops and compact gate output, `inspect.deep`, first-person `shot` cameras, `clip-edit.reach_ik` grip/prop locking, QEM `mesh-polish`, `clip-edit.append_clips`, inertial transitions and additive layers, `shot` ribbon trails and particle sub-emitters, and `formframe::noise` with GLSL 330.
 
-Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a small plain still, another concurrent shot already holds the single GPU worker; sequences, videos, `720p+`, `atmosphere`, `terrain`, `instances`, and `vfx_particles` stills wait up to `FORMFRAME_GPU_WAIT_S` seconds, default `60`, while `custom_shader`, `screen_shaders` and dynamic `shell` scenes wait without a timeout); `shot` reports the reason in `renderer_fallback` (`"GPU busy with another shot"` or `"GPU busy for {N} s"`). `gpu` fails when unavailable; `custom_shader` and `screen_shaders` require a GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. The `shell` operation falls back without `renderer_fallback` and reports its actual renderer. Inspect `formframe tool describe --op shot --fields renderer --json`.
+Default `auto` probes OpenGL 3.3+ first and falls back to CPU without error when the GPU is unavailable (or the frame exceeds its max texture size, `zebra`/`curvature` passes are requested, or, for a small plain still, another concurrent shot already holds the single GPU worker; sequences, videos, `720p+`, `atmosphere`, `terrain`, `instances`, and `vfx_particles` stills wait up to `FORMFRAME_GPU_WAIT_S` seconds, default `60`, while `custom_shader`, `screen_shaders` and dynamic `shell` scenes wait without a timeout); `shot` reports the reason in `renderer_fallback` (`"GPU busy with another shot"` or `"GPU busy for {N} s"`). `gpu` fails when unavailable; `custom_shader` and `screen_shaders` require a GPU even in `auto`. Explicit `cpu` provides bit-deterministic CPU rendering. On an automatic GPU fallback, `shell` reports `renderer_fallback` alongside `renderer` and `renderer_used`. A device chosen by `auto` does not count as a renderer adjustment. Inspect `formframe tool describe --op shot --fields renderer --json`.
 
 ---
 

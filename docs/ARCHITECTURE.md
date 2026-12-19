@@ -47,7 +47,7 @@
 - `src/autotune.rs`, `src/probe.rs`, `src/explore.rs`, `src/override_merge.rs`, `src/shader_contract.rs`, `src/contract_types.rs` — `shot` CLI layer: `--override` fragments over a read-only scene, `--scope` outputs, `--final`, `--out-patch`, `--allow`, the `explore` sweep sheet with `--pick-cell`; first-frame probe numbers (codes only for limits the request gives in `probe_thresholds`), GLSL uniform reflection and shader check, and the contract types they share.
 - `src/tx.rs` — Motion-edit checkpoints (`DeltaSnapshot`, `TxStore`) and `undo`.
 - `src/json.rs`, `src/math.rs`, `src/image.rs`, `src/tracks.rs`, `src/timeline.rs` — Core value types: JSON `J`, vectors/quaternions/matrices, RGB image and PNG writer, 2D/3D track tables (`.npy`), time maps and easing.
-- `src/spec/` (`mod.rs`, `modeling.rs`, `rigging.rs`, `motion.rs`, `lookdev.rs`, `cinematic.rs`, `pipeline.rs`, `shared.rs`, `docs.rs`, bootstrapped by `tools/bootstrap_spec.py`) — Forward single source of truth (SSOT) for all 42 built-in operations, 6 domains, presets, and `SchemaSpec` definitions. Emits `job.schema.json` losslessly (`emit_job_schema` / `emit_job_schema_pretty`) and verifies/syncs `AGENTS.md`, `docs/REFERENCE.md`, `docs/ARCHITECTURE.md`, and `job.schema.json` via `docs::check_docs_sync` and `docs::sync_docs_and_schema` (enforced by `tests/p1_doc_drift_gate.rs`).
+- `src/spec/` (`mod.rs`, `modeling.rs`, `rigging.rs`, `motion.rs`, `lookdev.rs`, `cinematic.rs`, `pipeline.rs`, `shared.rs`, `docs.rs`) — Forward single source of truth (SSOT) for all 42 built-in operations, 6 domains, presets, and `SchemaSpec` definitions. Emits `job.schema.json` losslessly (`emit_job_schema` / `emit_job_schema_pretty`) and verifies/syncs `AGENTS.md`, `docs/REFERENCE.md`, `docs/ARCHITECTURE.md`, and `job.schema.json` via `docs::check_docs_sync` and `docs::sync_docs_and_schema` (enforced by `tests/p1_doc_drift_gate.rs`).
 - `src/ops.rs` — Thin dispatch/lookup shim over `crate::spec::OPS` (`ops::lookup` resolves a name to a built-in `OpSpec` row or a registered extension op for dispatch, validation, discovery, and batch planning), plus top-level path fields and manifest relative-path resolution.
 - `src/validate.rs` + `src/bind.rs` — Precompiled zero-parse schema-driven request validation (`additionalProperties: false` directly from `src/spec/` without parsing `job.schema.json` at runtime) and preflight input checks / typed binding helpers.
 - [Server](../src/server.rs) handles shared IPC, concurrent jobs, per-path model loading and LRU eviction. Idle expiry is opt-in. The startup lock only covers cold starts.
@@ -82,7 +82,7 @@
 - `src/pal/egl.rs` — Linux EGL context and capability probing.
 - `src/pal/stub.rs` — Unsupported-platform GPU backend.
 - `src/gpu/pipeline.rs` — OpenGL rendering pipeline and resources; `render_frame_inner` builds one `FrameCtx` per frame and calls the passes in order.
-- `src/gpu/pipeline/{lighting,geometry,overlay,post,readback}.rs` — One function per render pass: shadow and local-light setup, backdrop / opaque / blend geometry, extension, fluid, ghost and VFX overlays, resolve and post chain, PBO readback.
+- `src/gpu/pipeline_{lighting,geometry,overlay,post,readback}.rs` — One function per render pass: shadow and local-light setup, backdrop / opaque / blend geometry, extension, fluid, ghost and VFX overlays, resolve and post chain, PBO readback.
 - `src/gpu/shaders.rs` — OpenGL shader sources.
 - `src/pal/gl.rs` — OpenGL types, constants and dynamically loaded functions.
 - `src/gpu/shell.rs` — GPU shell rendering.
@@ -113,7 +113,7 @@
 
 A separate binary depends on the public `formframe` library, fills `ExtensionRegistry`, and calls `run_cli_with_extensions(Some(registry))`. Hooks participate in the same CLI and pipe protocol; an empty registry behaves like the public `None` entrypoint. `run_cli_with_registry` is a compatibility alias.
 
-The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GPU shots. The [renderer selector](../src/shot/renderer.rs) controls how long a job waits and when it falls back to CPU. Explicit `gpu`, `custom_shader` and `screen_shaders` require a usable GPU. A `shot` records `renderer_fallback` when applicable. Inspect `formframe tool describe --op shot --fields renderer --json`.
+[BackendCaps and RenderExecutionMeta](../src/backend_caps.rs) describe device capabilities and write the backend fields for `shot` and `shell`. These are internal types. The default `auto` probes OpenGL. A [GPU lease](../src/gpu/mod.rs) serializes GPU shots. The [renderer selector](../src/shot/renderer.rs) controls how long a job waits and when it falls back to CPU. Explicit `gpu`, `custom_shader` and `screen_shaders` require a usable GPU. A `shot` records `renderer_fallback` when applicable. Inspect `formframe tool describe --op shot --fields renderer --json`.
 
 #### Extension boundaries
 
@@ -151,7 +151,7 @@ Start a new CLI process after editing files. The merged pack content participate
 - `src/sound/` — Native audio synthesis and mixing. Inspect `formframe tool index --op sound --with-result --json` for the job interface.
 - `src/parallel.rs` — Elastic work-stealing pool (`enter_job`, fair-share permits, mid-pass `should_yield_worker`) + ordered parallel map.
 - `src/system.rs` — Cross-platform memory budgets, child tracking/termination, CPU% measurement, Windows Job Object CPU cap (`DEFAULT_CPU_PCT=80`) & `trim_working_set`, Unix `getrusage`/`kill`.
-- `src/replay.rs` — Frame replay spooler (Win32 Cabinet LZMS compression on Windows; unlinked temp spool file on Unix/macOS).
+- `src/replay.rs` — Frame replay spooler (Win32 Cabinet compression via `src/pal/spool.rs` on Windows; unlinked temp spool file on Unix/macOS).
 
 ### OpSpec Domain & Operation Inventory
 
@@ -174,11 +174,11 @@ Start a new CLI process after editing files. The merged pack content participate
 |---|---|---|---|---|
 | **Core operations** | CPU and optional OpenGL via WGL | CPU | CPU and optional OpenGL via EGL | Backend availability also depends on drivers and the requested features. Inspect `formframe tool describe --op shot --fields renderer --json`. |
 | **Procedural Modeling (`op: "make-model"`)** | Full | Full | Full | Built-in pure Rust (`src/modeler/`), no external tool |
-| **Daemon IPC Transport** | Named pipe (`\\.\pipe\formframe-v1.shared-<id>`) | Unix socket (`/tmp/ff-<UID>/shared-<id>.sock`) | Same as Linux | Requests include an 8-byte compatibility tag before the 4-byte length-prefixed JSON frame |
+| **Daemon IPC Transport** | Named pipe (`\\.\pipe\formframe-v1.shared-<id>`) | Unix socket (`/tmp/ff-<UID>/shared-<id>.sock`) | Same as macOS | Requests include an 8-byte compatibility tag before the 4-byte length-prefixed JSON frame |
 | **H.264 automatic selection** | Hardware probe then software fallback | Same | Same | [Media policy](../src/media.rs) selects software when hardware is disabled or width is below 160 or height below 64. Explicit codec requests follow their own availability checks. |
-| **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Minimal ASCII bitmap fallback | Zero external font crates |
+| **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Placeholder boxes for all characters | Non-ASCII chapter text triggers a warning on the boxes backend |
 | **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | Soft thread count + idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` defaults to `0` (idle expiry off; positive seconds enable idle eviction on all platforms); `FORMFRAME_CACHE_MB` defaults to 25% of physical RAM (`0` disables RAM cache) |
-| **Replay Spool Compression** | Win32 `cabinet.dll` MSZIP/LZMS | Raw unlinked temp file | Raw unlinked temp file | Transparent to callers |
+| **Replay Spool Compression** | Win32 `cabinet.dll` (algorithm 3) | Raw unlinked temp file | Raw unlinked temp file | Transparent to callers |
 
 ---
 
@@ -187,14 +187,14 @@ Start a new CLI process after editing files. The merged pack content participate
 | Change | Owner | Check before merging |
 |---|---|---|
 | Add a built-in operation | Define the operation, `SchemaSpec`, and doc metadata once in `src/spec/` (`modeling`/`rigging`/`motion`/`lookdev`/`cinematic`/`pipeline.rs`) and register its row in `crate::spec::OPS` (`src/spec/mod.rs`). Run `formframe::spec::docs::sync_docs_and_schema` to update `job.schema.json`, `AGENTS.md`, `docs/REFERENCE.md`, and `docs/ARCHITECTURE.md` deterministically. | [Doc drift gate](../tests/p1_doc_drift_gate.rs) checks `src/spec/` parity against `job.schema.json` and all docs. [Discovery](../tests/modular_discovery.rs) compares the actual operation sets. [Schema semantics](../tests/schema_semantics.rs) checks units, field summaries and result types. |
-| Register an extension | [ExtensionRegistry](../src/ext.rs) owns registration. The first handler for a name takes precedence over later registrations and the built-in handler. Register under an existing discovery domain. | [Extension tests](../tests/open_core_extensions.rs) exercise overrides, template generation, validation, scene hooks and dispatch. |
+| Register an extension | [ExtensionRegistry](../src/ext.rs) owns registration. The first handler for a name takes precedence over later registrations and the built-in handler. Use a built-in domain or supply a custom domain ID. Check both the global index and the domain card. | [Extension tests](../tests/open_core_extensions.rs) exercise overrides, template generation, validation, scene hooks and dispatch. |
 | Change a render rule | [Frame preparation](../src/shot/frames.rs) combines keyed lights at the absolute frame with emitter lights at the shot-relative index. [Views](../src/shot/views.rs) also resolves keyed lights for exported tracks. | Compare a nonzero start frame, a cut and an attached emitter across CPU and GPU. Preserve the light track's separate semantics. See [temporal continuity](../tests/temporal_continuity.rs) and [GPU coverage](../tests/gpu_renderer.rs). |
 | Change encoding or tool selection | [Media](../src/media.rs) selects the executables, caches tool identities and probes encoders. [Batch receipts](../src/batch.rs) use those same paths and identities. Each consumer owns its stream format and child lifetime. | Check the CPU and small-frame fallback, automatic hardware probing, explicit codec arguments and cache invalidation. Test a complete [cutscene](../examples/cutscene-vfx-batch.json) with FFmpeg. |
 | Change the job language | [Job script evaluation](../src/job_script.rs) produces the same request as JSON. The modeling language has its own [parser](../src/modeler/script.rs) and [built-in signatures](../src/modeler/mod.rs). | Check the request with `--dry-run` and compare the resulting outputs. Verify `formframe make-model spec` against the parser. |
 
 ### Dependencies and test boundaries
 
-The Rust package has zero Cargo dependencies and builds 100% `--offline`. The `layout: "rules"` interpreter is a source module. Built-in procedural modeling (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`) lives in `src/modeler/`; `src/bin/ff-path.rs` exports scenes for the optional isolated `pathtrace` runtime. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. External runtime tools run strictly as isolated user-installed OS subprocesses: FFmpeg/FFprobe (`PATH` or `FORMFRAME_FFMPEG`), optional [Instant Meshes](../src/retopo.rs) (`retopo` `mode: "instant_meshes"`, `tool_path` or `<root>/tools/instant_meshes/Instant Meshes[.exe]`), optional NeDO CUDA cloth worker (`FORMFRAME_NEDO_HOME` / `~/.formframe/nedo-home.txt`), and optional `pathtrace` OptiX/Metal worker (`FORMFRAME_PATH_DIR`). The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
+The Rust package has zero Cargo dependencies and builds 100% `--offline`. The `layout: "rules"` interpreter is a source module. Built-in procedural modeling (`tree`, `grass`, `rock`, `car`, `house`, `korean_house`, `street`) lives in `src/modeler/`; `src/bin/ff-path.rs` exports scenes for the optional isolated `pathtrace` runtime. [The build script](../build.rs) preserves the schema's historical wire layout. Removing it needs a byte-level compatibility decision. External runtime tools run strictly as isolated user-installed OS subprocesses: FFmpeg/FFprobe (`PATH`, `FORMFRAME_FFMPEG`, `FORMFRAME_FFPROBE`), optional [Instant Meshes](../src/retopo.rs) (`retopo` `mode: "instant_meshes"`, `tool_path`, `FORMFRAME_INSTANT_MESHES` or `<root>/tools/instant_meshes/Instant Meshes[.exe]`), optional NeDO CUDA cloth worker (`FORMFRAME_NEDO_HOME` / `~/.formframe/nedo-home.txt`), and optional `pathtrace` OptiX/Metal worker (`FORMFRAME_PATH_DIR`). The [pipeline tests](../tests/pipeline.rs) run [Python fixtures](../tests/verify.py). The executable does not need Python.
 
 The schema defines the accepted job fields. Operation metadata describes what runs. The effective operation list supplies the index, domain cards, search, domain schemas and template list. Preserve the existing domain IDs and payload limits. When adding a domain, compare names and coverage against the schema. A count alone misses a duplicate paired with an omission.
 
@@ -214,11 +214,11 @@ These are proposals. Keep the CLI, job schema, JSON error shapes, output ownersh
 
 [Runtime evaluation](../src/server.rs) combines scheduling, model loading, execution and undo. Move the model execution branch behind a private method only after tests cover read-only analysis, a failed edit and a successful undo. Keep permit acquisition and release in the caller. A failed model operation must leave the prior asset and transaction state intact.
 
-### Next, share frame inputs across renderers
+### Keep frame evaluation shared across renderers
 
 [Scene loading](../src/shot/scene.rs), [output planning](../src/shot/output_plan.rs) and [renderer selection](../src/shot/renderer.rs) already have distinct owners. Parse shared request values once after scene hooks have expanded the job. Reuse the existing frame-output variants to represent stills, sequences and video. Preserve validation order so a bad job fails before any output is published.
 
-[GPU preparation](../src/shot.rs) and [CPU rendering](../src/shot/frames.rs) each evaluate motion and actor state. Extend their shared frame context one value at a time, starting with time, visibility and material selection. Keep backend-specific precision, resource lifetimes and post-processing local. Compare camera tracks, event timing, motion blur at cuts, CPU pixel hashes and the existing GPU tolerance tests before moving the next value. Keep one frame in flight per existing worker slot to avoid retaining a whole animation in memory.
+Both [render paths](../src/shot/frames.rs) already evaluate [FrameIR](../src/shot/frame_ir.rs) per frame, borrowing static scene data. [DualClock](../src/shot/clock.rs) applies speed ramps to both clocks and hitstops only to actor simulation. Keep backend-specific precision, resource lifetimes and post-processing local. Compare camera tracks, event timing, motion blur at cuts, CPU pixel hashes and the existing GPU tolerance tests before moving the next value. Keep one frame in flight per existing worker slot to avoid retaining a whole animation in memory.
 
 ### Defer backend API and package changes until there is a second consumer
 

@@ -4,6 +4,7 @@
 //! An anchor is a rigid world motion applied to the prop's own placement, sampled per frame at actor
 //! seconds f/fps and interpolated.
 
+#[path = "handling_family.rs"]
 mod family;
 use super::{CastRef, Item, Script, Verb};
 use crate::{

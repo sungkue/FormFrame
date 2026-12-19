@@ -149,7 +149,16 @@ pub fn print_response(j: &J, mut res: J) -> R<()> {
                 / 1e6
         );
     }
-    println!("{}", res.reply_text());
+    let text = if j["op"].s().ok() == Some("score")
+        && crate::gate::is_gate(j)
+        && matches!(res["result"]["status"].s(), Ok("PASS" | "WARN" | "FAIL"))
+        && res["error"] == J::Null
+    {
+        crate::gate::score_reply_text(&mut res)
+    } else {
+        res.reply_text()
+    };
+    println!("{text}");
     if res["error"] != J::Null {
         std::process::exit(1);
     }

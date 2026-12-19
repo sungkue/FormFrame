@@ -1,6 +1,9 @@
 //! Bake a rigid grasp in hand space, closing the digits before the opposing thumb.
+#[path = "contact_grip_separation.rs"]
 mod separation;
+#[path = "contact_grip_stability.rs"]
 mod stability;
+#[path = "contact_grip_thumb.rs"]
 mod thumb;
 use crate::{body::Body, kinematics::axis, math::*, model::Model};
 

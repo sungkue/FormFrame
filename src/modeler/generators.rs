@@ -4,12 +4,19 @@ use crate::{
     kinematics::{axis, vec3},
     math::V,
 };
+#[path = "generators_car.rs"]
 mod car;
+#[path = "generators_grass.rs"]
 mod grass;
+#[path = "generators_houses.rs"]
 mod houses;
+#[path = "generators_profiles.rs"]
 mod profiles;
+#[path = "generators_scan_leaf.rs"]
 mod scan_leaf;
+#[path = "generators_street.rs"]
 mod street;
+#[path = "generators_trees.rs"]
 mod trees;
 
 fn rock(seed: u32, style: &str) -> String {

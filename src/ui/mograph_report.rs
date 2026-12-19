@@ -1,4 +1,5 @@
 use super::*;
+#[path = "mograph_report_intervals.rs"]
 mod intervals;
 pub(super) use intervals::LayoutRuns;
 

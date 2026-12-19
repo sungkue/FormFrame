@@ -72,25 +72,31 @@ fn allowed(family: &str, key: &str) -> bool {
     }
 }
 fn insert(packs: &mut Packs, doc: J) -> R<()> {
-    if doc.obj()?.is_empty() {
+    let J::Obj(doc) = doc else {
+        return fail("expected a preset pack object");
+    };
+    if doc.is_empty() {
         return fail("empty preset pack");
     }
-    for (family, entries) in doc.obj()? {
+    for (family, entries) in doc {
         let group = match family.as_str() {
             LOOK => "defaults",
             MATERIAL => "fields",
             _ => return Err(format!("unknown preset family {family}").into()),
         };
-        let existing = builtin(family);
+        let J::Obj(entries) = entries else {
+            return Err(format!("{family} must be an object of named presets").into());
+        };
+        let existing = builtin(&family);
         let target = packs.entry(family.clone()).or_default();
-        for (name, entry) in entries.obj()? {
+        for (name, entry) in entries {
             if name.is_empty()
                 || name.len() > 96
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                || existing[name] != J::Null
-                || target.contains_key(name)
+                || existing[&name] != J::Null
+                || target.contains_key(&name)
             {
                 return Err(format!("invalid or duplicate {family} name {name}").into());
             }
@@ -108,13 +114,13 @@ fn insert(packs: &mut Packs, doc: J) -> R<()> {
                 return fail("empty preset fields");
             }
             for (key, v) in fields {
-                if !allowed(family, key) {
+                if !allowed(&family, key) {
                     return Err(format!("unsupported {family}.{name}.{key}").into());
                 }
-                crate::validate::preset_field(family, key, v)
+                crate::validate::preset_field(&family, key, v)
                     .map_err(|e| format!("{name}: {e}"))?;
             }
-            target.insert(name.clone(), entry.clone());
+            target.insert(name, entry);
         }
     }
     Ok(())
@@ -189,15 +195,16 @@ pub(crate) fn identity() -> u64 {
     })
 }
 pub(crate) fn signature(job: &J) -> R<Option<String>> {
-    fn visit(v: &J, used: &mut BTreeMap<String, &'static J>) {
+    fn visit(v: &J, material_rule: bool, used: &mut BTreeMap<String, &'static J>) {
         match v {
             J::Obj(obj) => {
                 for (key, value) in obj {
                     let family = match key.as_str() {
-                        "preset" => MATERIAL,
+                        // Terrain, hands and audio have independent preset namespaces.
+                        "preset" if material_rule => MATERIAL,
                         LOOK => LOOK,
                         _ => {
-                            visit(value, used);
+                            visit(value, key == "material_overrides", used);
                             continue;
                         }
                     };
@@ -210,7 +217,7 @@ pub(crate) fn signature(job: &J) -> R<Option<String>> {
             }
             J::Arr(items) => {
                 for item in items {
-                    visit(item, used)
+                    visit(item, material_rule, used)
                 }
             }
             _ => {}
@@ -221,7 +228,7 @@ pub(crate) fn signature(job: &J) -> R<Option<String>> {
         return Ok(None);
     }
     let mut used = BTreeMap::new();
-    visit(job, &mut used);
+    visit(job, false, &mut used);
     if used.is_empty() {
         return Ok(None);
     }
