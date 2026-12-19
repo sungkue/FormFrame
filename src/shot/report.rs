@@ -253,10 +253,6 @@ pub(super) fn report(
     let mut result = obj([
         ("frames", num(end - start + 1)),
         ("encoder", st(codec[0])),
-        (
-            "renderer",
-            st(if renderer.is_gpu() { "gpu" } else { "cpu" }),
-        ),
         ("width", num(w)),
         ("height", num(h)),
         ("passes", arr(names.iter().map(|n| st(n)))),
@@ -272,10 +268,30 @@ pub(super) fn report(
             },
         ),
     ]);
-    if let Renderer::Gpu { caps, .. } = renderer {
-        result["gpu_device"] = st(&format!("{} ({})", caps.renderer, caps.version));
-        result["depth_mode"] = st(caps.depth_mode.name());
-    }
+    let requested_raw = j["renderer"].s().ok();
+    let requested = requested_raw
+        .and_then(|s| crate::gpu::parse_renderer_mode(s).ok())
+        .unwrap_or_else(|| {
+            crate::gpu::parse_renderer_mode(crate::system::default_renderer())
+                .unwrap_or(crate::gpu::RendererMode::Auto)
+        });
+    let exec_meta = match renderer {
+        Renderer::Gpu { caps, .. } => crate::backend_caps::RenderExecutionMeta {
+            requested,
+            executed: crate::backend_caps::BackendId::OpenGl,
+            fallback_reason: None,
+            gpu_device: Some(format!("{} ({})", caps.renderer, caps.version)),
+            depth_mode: Some(caps.depth_mode.name()),
+        },
+        Renderer::Cpu { fallback } => crate::backend_caps::RenderExecutionMeta {
+            requested,
+            executed: crate::backend_caps::BackendId::Cpu,
+            fallback_reason: fallback.clone(),
+            gpu_device: None,
+            depth_mode: None,
+        },
+    };
+    exec_meta.write_shot_fields(requested_raw, &mut result);
     if let Some(ms) = flight_solve_ms {
         result["flight_solve_ms"] = J::Num(ms);
     }
@@ -294,16 +310,6 @@ pub(super) fn report(
             ("combustion_restores", J::Num(rc.combustion_restores as f64)),
         ]));
         result["volumetric_scale"] = J::Num(rendered.volumetric_scale as f64);
-    }
-    if let Renderer::Cpu {
-        fallback: Some(reason),
-    } = renderer
-    {
-        result["renderer_fallback"] = st(reason);
-        // `auto` (given or the default) chose; only a `gpu` request was not honoured
-        if j["renderer"].s().ok() == Some("gpu") {
-            crate::system::adjusted("renderer", st("gpu"), st("cpu"), "renderer_fallback");
-        }
     }
     if let Some(c) = film.combustion
         && plan.frames.is_some()
@@ -619,10 +625,15 @@ pub(super) fn auto(scene: &Scene, cameras: &Views) -> Option<J> {
     // a frame cut from the one before renders without motion blur
     if film.lens.is_some_and(|l| l.motion_blur.is_some()) {
         let radius = super::scene::bounds_sphere(scene.lo, scene.hi).1;
+        let first_cut = cameras
+            .before_start
+            .as_ref()
+            .is_some_and(|v| super::is_camera_cut(v, &views[0], radius));
         let cuts = views
             .windows(2)
             .filter(|v| super::is_camera_cut(&v[0], &v[1], radius))
-            .count();
+            .count()
+            + usize::from(first_cut);
         if cuts > 0 {
             out["motion_blur_cut_frames"] =
                 obj([("value", num(cuts)), ("source", st("camera_cut"))]);
@@ -683,6 +694,9 @@ fn subject_defocus(
 /// Solver outcomes (`ik_report`, `look_at_report`, `flight_6dof_report`, `motion_6dof_report`)
 /// and their result warnings, written alike into a run's result and a dry run's preview.
 pub(super) fn solve_reports(scene: &Scene, world: &World, out: &mut J) -> R<()> {
+    if let Some(w) = crate::text::chapter_warning(&scene.chapters, crate::text::BACKEND) {
+        out["warnings"].push(st(w))?;
+    }
     for (k, v) in world.motion_reports.obj()? {
         if k == "warnings" {
             for w in v.items()? {

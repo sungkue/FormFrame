@@ -36,12 +36,18 @@ pub(crate) fn texture_cap(j: &J) -> R<usize> {
     Ok(cap)
 }
 
+#[derive(Hash, Eq, PartialEq)]
 pub(crate) struct Texture {
     w: usize,
     h: usize,
     rgba: Vec<u8>,
 }
 impl Texture {
+    pub(crate) fn from_rgba(w: usize, h: usize, rgba: Vec<u8>) -> Self {
+        debug_assert_eq!(rgba.len(), w * h * 4);
+        Self { w, h, rgba }
+    }
+
     pub(crate) fn dims_rgba(&self) -> (usize, usize, &[u8]) {
         (self.w, self.h, &self.rgba)
     }
@@ -112,7 +118,8 @@ impl Texture {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(crate::media::launch_error)?;
         let result = (|| -> R<Vec<u8>> {
             crate::system::encoder(&child)?;
             let mut input = child.stdin.take().ok_or("texture input pipe")?;
@@ -133,8 +140,9 @@ impl Texture {
         let status = child.wait()?;
         let pam = result?;
         if !status.success() {
-            return fail(
+            return crate::fail_hint(
                 "material image decoding failed; check image encoding or the working-memory budget",
+                crate::media::FF_HINT,
             );
         }
         let end = pam
@@ -1232,6 +1240,84 @@ impl PaintPatch {
         self.emission.is_none() && self.color.is_none() && self.rough.is_none()
     }
 }
+fn embedded_image(m: &Model, id: usize) -> R<&[u8]> {
+    let img = m.doc["images"]
+        .items()?
+        .get(id)
+        .ok_or("invalid image index")?;
+    let view = m.doc["bufferViews"]
+        .items()?
+        .get(img["bufferView"].u()?)
+        .ok_or("invalid texture buffer view")?;
+    let offset = view["byteOffset"].opt_u(0)?;
+    let bytes = m
+        .bin
+        .get(
+            offset
+                ..offset
+                    .checked_add(view["byteLength"].u()?)
+                    .ok_or("texture size overflow")?,
+        )
+        .ok_or("short texture buffer")?;
+    Ok(bytes)
+}
+
+// All instance groups in one shot share the same texture cap. Retain just a
+// reference to the GLB so a hash collision can never substitute another image.
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct InstanceTextures {
+    entries: BTreeMap<(usize, u64), (std::sync::Arc<Model>, usize, std::sync::Arc<Texture>)>,
+}
+
+impl InstanceTextures {
+    pub(crate) fn load(
+        &mut self,
+        m: &std::sync::Arc<Model>,
+        j: &J,
+        remaining: usize,
+    ) -> R<Materials> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let cap = texture_cap(j)?;
+        let mut keys = Vec::new();
+        let mut decoded = BTreeMap::new();
+        // Ignore malformed or unused views here. The loader validates every
+        // referenced view. Bound hashing even if many views alias the same data.
+        let mut left = m.bin.len();
+        let images = m.doc["images"].list().unwrap_or_default();
+        for (id, image) in images.iter().enumerate() {
+            if image["uri"] != J::Null {
+                continue;
+            }
+            let Ok(bytes) = embedded_image(m, id) else {
+                continue;
+            };
+            if bytes.is_empty() || bytes.len() > left {
+                continue;
+            }
+            left -= bytes.len();
+            let mut hasher = DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            let key = (cap, hasher.finish());
+            if let Some((source, index, texture)) = self.entries.get(&key)
+                && embedded_image(source, *index)? == bytes
+            {
+                decoded.insert(id, texture.clone());
+            } else {
+                keys.push((id, key));
+            }
+        }
+        let paint = Materials::load_for(m, j, None, remaining, false, &mut decoded)?;
+        for (id, key) in keys {
+            if let Some(tex) = decoded.get(&id) {
+                self.entries.insert(key, (m.clone(), id, tex.clone()));
+            }
+        }
+        Ok(paint)
+    }
+}
+
 impl Materials {
     pub fn has_custom_shaders(&self) -> bool {
         !self.custom_shaders.is_empty()
@@ -1318,8 +1404,8 @@ impl Materials {
     pub(crate) fn uv_set(&self, id: usize, set: usize) -> Option<&[[f64; 2]]> {
         self.paints.get(id)?.uv.get(set).map(Vec::as_slice)
     }
-    pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &Texture)> {
-        self.images.iter().map(|(&id, tex)| (id, &**tex))
+    pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &std::sync::Arc<Texture>)> {
+        self.images.iter().map(|(&id, tex)| (id, tex))
     }
     /// Lower-cased `[material, node, mesh]` names used by `match` patterns, one row per mesh.
     pub(crate) fn mesh_names(m: &Model) -> Vec<[String; 3]> {
@@ -1422,6 +1508,7 @@ impl Materials {
     }
     /// `eye`: unit direction from `p` toward the camera. `exposure`: open-sky fraction at `p`, asked only
     /// for rain films.
+    #[allow(clippy::too_many_arguments)]
     pub fn procedural(
         &self,
         id: usize,
@@ -1613,25 +1700,9 @@ impl Materials {
                 {
                     wrap = [s["wrapS"].opt_u(10497)?, s["wrapT"].opt_u(10497)?]
                 }
+                #[allow(clippy::map_entry)]
                 if !sources.contains_key(&id) {
-                    let img = m.doc["images"]
-                        .items()?
-                        .get(id)
-                        .ok_or("invalid image index")?;
-                    let view = m.doc["bufferViews"]
-                        .items()?
-                        .get(img["bufferView"].u()?)
-                        .ok_or("invalid texture buffer view")?;
-                    let offset = view["byteOffset"].opt_u(0)?;
-                    let bytes = m
-                        .bin
-                        .get(
-                            offset
-                                ..offset
-                                    .checked_add(view["byteLength"].u()?)
-                                    .ok_or("texture size overflow")?,
-                        )
-                        .ok_or("short texture buffer")?;
+                    let bytes = embedded_image(m, id)?;
                     sources.insert(id, bytes);
                 }
                 let set = info["texCoord"].opt_u(0)?;
@@ -2480,6 +2551,12 @@ mod tests {
         assert_eq!(materials.count(), n);
         assert!(load(materials.footprint()).is_ok());
         assert!(load(materials.footprint() - 1).is_err());
+        let m = std::sync::Arc::new(m);
+        let mut pool = InstanceTextures::default();
+        let a = pool.load(&m, &J::Null, 1 << 20).unwrap();
+        let b = pool.load(&m, &J::Null, 1 << 20).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a.images[&0], &b.images[&0]));
+        assert!(pool.load(&m, &J::Null, materials.footprint() - 1).is_err());
     }
 
     /// Specular share of a unit mirror's, for a black-diffuse surface on a Y-up plane.

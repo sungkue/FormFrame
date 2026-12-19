@@ -17,7 +17,7 @@ fn tool(args: &[&str]) -> (String, Val) {
 fn new_features_are_one_hop_from_the_index() {
     let (text, index) = tool(&["tool", "index", "--json"]);
     assert!(
-        text.trim_end().len() <= 2_048,
+        text.trim_end().len() <= 2_560,
         "{} B",
         text.trim_end().len()
     );

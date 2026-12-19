@@ -46,12 +46,19 @@ fn facet(m: &mut RawMesh, pts: &[V], n: V) {
 }
 
 /// Chamfer a raw box in place, keeping its exact bounds. Other or tiny meshes are left alone.
-/// UVs are zeroed for the following `grain_uv::apply`.
-pub(super) fn soften(mesh: &mut RawMesh, seed: u32) {
-    let Some(b) = sharp_box(mesh) else { return };
-    if (0..3).any(|i| b[1][i] - b[0][i] < MIN_SIDE) {
-        return;
+/// UVs are zeroed for the following `grain_uv::apply`. Returns whether the mesh was chamfered.
+pub(super) fn soften(mesh: &mut RawMesh, seed: u32) -> bool {
+    let Some(b) = sharp_box(mesh) else {
+        return false;
+    };
+    let thin = (0..3)
+        .map(|i| b[1][i] - b[0][i])
+        .fold(f64::INFINITY, f64::min);
+    if thin < MIN_SIDE {
+        return false;
     }
+    // Heavy beams wear wider than slats; one common factor keeps the INSET ratio.
+    let scale = (thin / 0.04).clamp(1.0, 3.0);
     let inset = |corner: usize, k: usize, a: usize| {
         // splitmix64 finalizer over (seed, slot)
         let slot = (corner * 9 + k * 3 + a + 1) as u64;
@@ -59,7 +66,7 @@ pub(super) fn soften(mesh: &mut RawMesh, seed: u32) {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let t = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
-        INSET.0 + (INSET.1 - INSET.0) * t
+        scale * (INSET.0 + (INSET.1 - INSET.0) * t)
     };
     let sign = |corner: usize, i: usize| if corner >> i & 1 == 1 { 1.0 } else { -1.0 };
     // Corner vertex lying on face k: on the bound along k, pulled in along the other two axes.
@@ -105,6 +112,106 @@ pub(super) fn soften(mesh: &mut RawMesh, seed: u32) {
         );
     }
     *mesh = out;
+    true
+}
+
+/// Minimum mean distance between wear stations along a board, in meters.
+const STATION_GAP: f64 = 0.3;
+const MAX_STATIONS: usize = 4;
+
+/// Split the long edges of a board from `soften` or `wear_edges` at a few shared stations and vary
+/// the edge width there. Faces stay on their planes, so bounds hold; short boards are left alone.
+/// shortcut: only edges along the longest axis vary, extend to the second axis for wide panels.
+pub(super) fn vary_edges(m: &mut RawMesh, seed: u32) {
+    use super::grain_uv::hash01;
+    let Some(bb) = m.aabb() else { return };
+    let (lo, hi) = (bb.min.a(), bb.max.a());
+    let side: [f64; 3] = std::array::from_fn(|i| hi[i] - lo[i]);
+    let grain = (1..3).fold(0, |g, i| if side[i] > side[g] { i } else { g });
+    let thin = side.into_iter().fold(f64::INFINITY, f64::min);
+    let count = ((side[grain] / STATION_GAP.max(8.0 * thin)) as usize).min(MAX_STATIONS);
+    if count == 0 {
+        return;
+    }
+    let stations: Vec<f64> = (1..=count)
+        .map(|s| {
+            let jitter = 0.6 * (hash01(4, s as u32, seed) - 0.5);
+            lo[grain] + side[grain] * (s as f64 + jitter) / (count + 1) as f64
+        })
+        .collect();
+    let mid = 0.5 * (lo[grain] + hi[grain]);
+    let mut rails = std::collections::HashMap::<[u32; 2], Vec<u32>>::new();
+    let old = std::mem::take(&mut m.tris);
+    // Both board builders emit each quad as two consecutive triangles fanned from one vertex.
+    for pair in old.chunks(2) {
+        let quad = match *pair {
+            [[a, b, c], [d, e, f]] if a == d && c == e => Some([a, b, c, f]),
+            [[a, b, c], [d, e, f]] if a == d && b == f => Some([a, e, f, c]),
+            _ => None,
+        };
+        // Rotate the loop to low, high, high, low along the grain, keeping its winding.
+        let long = quad.and_then(|q| {
+            let high = q.map(|i| m.pos[i as usize].a()[grain] > mid);
+            (0..4)
+                .map(|r| [r, r + 1, r + 2, r + 3].map(|i| i % 4))
+                .find(|r| r.map(|i| high[i]) == [false, true, true, false])
+                .map(|r| r.map(|i| q[i]))
+        });
+        let Some([a0, a1, b1, b0]) = long else {
+            m.tris.extend_from_slice(pair);
+            continue;
+        };
+        // Cached per vertex pair so that each face stays one welded island for `grain_uv::warp`.
+        let [a, b] = [[a0, a1], [b0, b1]].map(|ends| {
+            rails
+                .entry(ends)
+                .or_insert_with(|| split_rail(m, ends, &stations, grain, [lo, hi], seed))
+                .clone()
+        });
+        for (a, b) in a.windows(2).zip(b.windows(2)) {
+            m.tris.push([a[0], a[1], b[1]]);
+            m.tris.push([a[0], b[1], b[0]]);
+        }
+    }
+}
+
+/// Indices along one long edge line, with a new vertex per station. Scaling the distance to the
+/// physical edge depends on position only, so seam copies on neighbouring faces stay together.
+fn split_rail(
+    m: &mut RawMesh,
+    ends: [u32; 2],
+    stations: &[f64],
+    grain: usize,
+    [lo, hi]: [[f64; 3]; 2],
+    seed: u32,
+) -> Vec<u32> {
+    let [i0, i1] = ends.map(|i| i as usize);
+    let (p, q) = (m.pos[i0].a(), m.pos[i1].a());
+    let (uv0, uv1) = (m.uv[i0], m.uv[i1]);
+    let nrm = m.nrm[i0];
+    let upper: [bool; 3] = std::array::from_fn(|i| p[i] + q[i] > lo[i] + hi[i]);
+    let edge = usize::from(upper[(grain + 1) % 3]) + 2 * usize::from(upper[(grain + 2) % 3]);
+    let mut rail = vec![ends[0]];
+    for (s, &x) in stations.iter().enumerate() {
+        let t = (x - p[grain]) / (q[grain] - p[grain]);
+        let age = super::grain_uv::hash01(edge, 1000 + s as u32, seed);
+        // Mostly light wear with an occasional deeper stretch.
+        let wear = 0.6 + 1.4 * age * age;
+        rail.push(m.pos.len() as u32);
+        m.pos.push(V::from(std::array::from_fn::<f64, 3, _>(|i| {
+            if i == grain {
+                return x;
+            }
+            let bound = if upper[i] { hi[i] } else { lo[i] };
+            bound + (p[i] + (q[i] - p[i]) * t - bound) * wear
+        })));
+        m.nrm.push(nrm);
+        m.uv.push(std::array::from_fn(|i| {
+            uv0[i] + (uv1[i] - uv0[i]) * t as f32
+        }));
+    }
+    rail.push(ends[1]);
+    rail
 }
 
 #[cfg(test)]
@@ -221,15 +328,18 @@ mod tests {
 
 /// A micro-beveled box already has an edge ring. Vary its radius per physical corner,
 /// including all seam copies, without changing board dimensions or adding triangles.
-pub(super) fn wear_edges(m: &mut super::RawMesh, seed: u32) {
+/// Returns whether the mesh was such a box.
+pub(super) fn wear_edges(m: &mut super::RawMesh, seed: u32) -> bool {
     if m.pos.len() != 96 || m.nrm.len() != 96 || m.tris.len() != 108 {
-        return;
+        return false;
     }
-    let Some(bb) = m.aabb() else { return };
+    let Some(bb) = m.aabb() else {
+        return false;
+    };
     let span = bb.max - bb.min;
     let radius = super::build::mesh::micro_bevel(span.a());
     if radius <= 0.0 {
-        return;
+        return false;
     }
     let center = (bb.max + bb.min) * 0.5;
     let inner = span.a().map(|s| 0.5 * s - radius);
@@ -238,7 +348,7 @@ pub(super) fn wear_edges(m: &mut super::RawMesh, seed: u32) {
         let anchor = (p - center - n * radius).a();
         (0..3).all(|i| (anchor[i].abs() - inner[i]).abs() < radius * 1e-5)
     }) {
-        return;
+        return false;
     }
     let delta: [f64; 8] = std::array::from_fn(|i| {
         let mut h = seed ^ (i as u32).wrapping_mul(0x9e3779b9);
@@ -252,6 +362,87 @@ pub(super) fn wear_edges(m: &mut super::RawMesh, seed: u32) {
             usize::from(s[0] > 0.) + 2 * usize::from(s[1] > 0.) + 4 * usize::from(s[2] > 0.);
         *p = *p + (n - crate::V::from(s)) * delta[corner];
     }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn long_edges_vary_within_bounds_and_budget() {
+    use super::build::mesh::{build_analytic_shape, micro_bevel};
+    // Worn board plus its triangle count before the long edges were split.
+    let worn = |size: [f64; 3], bevel: f64, seed: u32| {
+        let shape = super::types::ShapeSpec::Box {
+            size,
+            bevel,
+            segs: 1,
+        };
+        let mut m = build_analytic_shape(&shape).unwrap();
+        assert!(wear_edges(&mut m, seed) || soften(&mut m, seed));
+        let tris = m.tris.len();
+        vary_edges(&mut m, seed);
+        (m, tris)
+    };
+    // Z of the vertices on the flat top face along its +Z edge.
+    let rim = |m: &RawMesh| -> Vec<f64> {
+        let on_top = m
+            .pos
+            .iter()
+            .zip(&m.nrm)
+            .filter(|(p, n)| n.1 > 0.999 && p.2 > 0.0);
+        on_top.map(|(p, _)| p.2).collect()
+    };
+    let bits =
+        |m: &RawMesh| -> Vec<[u64; 3]> { m.pos.iter().map(|p| p.a().map(f64::to_bits)).collect() };
+    let size = [2.0, 0.05, 0.14];
+    for bevel in [0.0, micro_bevel(size)] {
+        for seed in 0..32 {
+            let (m, tris) = worn(size, bevel, seed);
+            assert!(m.tris.len() > tris && m.tris.len() <= tris + 24 * MAX_STATIONS);
+            assert_eq!((m.nrm.len(), m.uv.len()), (m.pos.len(), m.pos.len()));
+            let bb = m.aabb().unwrap();
+            assert!((bb.max - bb.min - V::from(size)).len() < 1e-10);
+            for (p, n) in m.pos.iter().zip(&m.nrm) {
+                assert!(
+                    n.1 < 0.999 || (p.1 - bb.max.1).abs() < 1e-10,
+                    "top not flat"
+                );
+            }
+            for t in &m.tris {
+                let [a, b, c] = t.map(|i| m.pos[i as usize]);
+                assert!((b - a).cross(c - a).dot(m.nrm[t[0] as usize]) > 0.0);
+            }
+            let inner: Vec<f64> = m
+                .pos
+                .iter()
+                .zip(&m.nrm)
+                .filter(|(p, n)| n.1 > 0.999 && p.2 > 0.0 && p.0.abs() < 0.9)
+                .map(|(p, _)| p.2)
+                .collect();
+            let (min, max) = inner
+                .iter()
+                .fold((f64::MAX, f64::MIN), |(l, h), &z| (l.min(z), h.max(z)));
+            assert!(max - min > 1e-6, "straight edge, seed {seed}");
+            if bevel == 0.0 {
+                let key = bits(&m);
+                let edges: std::collections::HashSet<_> = m
+                    .tris
+                    .iter()
+                    .flat_map(|t| (0..3).map(|e| (t[e], t[(e + 1) % 3])))
+                    .map(|(a, b)| (key[a as usize], key[b as usize]))
+                    .collect();
+                assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))), "open");
+            }
+        }
+        assert_eq!(bits(&worn(size, bevel, 7).0), bits(&worn(size, bevel, 7).0));
+        assert_ne!(bits(&worn(size, bevel, 7).0), bits(&worn(size, bevel, 8).0));
+    }
+    // Short stock keeps its triangle count, and a thicker section wears wider.
+    let inset = |side: f64| {
+        let (m, tris) = worn([0.2, side, side], 0.0, 1);
+        assert_eq!(m.tris.len(), tris);
+        0.5 * side - rim(&m).into_iter().fold(0.0, f64::max)
+    };
+    assert!(inset(0.12) > 2.0 * inset(0.03));
 }
 
 #[cfg(test)]

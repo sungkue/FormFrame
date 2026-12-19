@@ -1,0 +1,41 @@
+float ray(float x,float w){return exp(-abs(x)/w);}
+vec4 shade_custom(){
+ float f=float(u_frame);
+ if(f<4. || f>=78.)discard;
+ vec3 p=v_world_pos;
+ vec3 view=normalize(u_view_eye-p);
+ vec3 n=normalize(v_world_norm);
+ if(dot(view,n)<0.)n=-n;
+ float l=.5+.5*dot(n,normalize(vec3(-.65,.5,.28)));
+ float flare=pow(1.-abs(dot(n,view)),2.);
+ float s=v_color.r;
+ float u=v_uv0.x, v=v_uv0.y, h=v_uv1.x;
+ float cap=v_uv1.y;
+ float rnd=ff_noise(p*3.8);
+ float side=(.5-abs(u-.5)-.5*v*cap);
+ float e=min(side,min(v,1.-v));
+ float rim=(1.-smoothstep(.001,.004+fwidth(e)*.81,e));
+ float edge=ray(side,.037)+.34*ray(1.-v,.17);
+ float shade=clamp(l*l*.58+.42*s+.34*flare+.35*h-.25,.0,1.);
+ float arc=h+.09*u+.23*p.x+.14*dot(view,vec3(1.,0.,1.))+.045*(rnd-.5)+s*2.;
+ float fac=fract(arc*1.29);
+ float bands=.39*step(.82,fac)+.38*step(.27,fac)+.23*step(.11,fac);
+ float thin=ray(fac-.819,.009)+.3*ray(fac-.795,.006);
+ float mv=ray(h-.096*sin(7.*s+4.*u)-(.063*(f-14.)-s*.46),.078);
+ float under=exp(-max(p.y,0.)*2.65);
+ vec3 c=mix(vec3(.002,.016,.109),vec3(.015,.31,.68),smoothstep(.0,.76,shade));
+ c=mix(c,vec3(.48,1.25,1.47),smoothstep(.64,1.,shade));
+ c*=.5+.58*bands+.28*rnd;
+ float signum=step(.5,s)*2.-1.;
+ float zig=(u-.5)*signum;
+ float cut=fract(h*1.21+.16*zig-.25*(1.-h)*zig+dot(n,view)*.11+s);
+ c*=.78+.22*smoothstep(.0,.12,cut);
+ c+=vec3(.024,.135,.18)*step(.81,cut)*(1.-cut)*3.9;
+ c+=vec3(.12,.38,.42)*ray(cut-.81,.007)*(.54+.38*h);
+ c+=vec3(.027,.195,.32)*(.48*thin+edge+mv*2.);
+ c+=vec3(.026,.17,.29)*ray(.16+.44*s-u,.028)*(.46+.54*h);
+ c+=vec3(.037,.27,.53)*under*(.83+s);
+ c+=rim*vec3(.38,.98,1.49)*(.28+.55*h+.36*s);
+ c+=vec3(.3,.77,.92)*(ray(1.-h,.082)*1.5+.28*cap*s);
+ return vec4(c,1.);
+}

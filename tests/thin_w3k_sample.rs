@@ -187,6 +187,24 @@ fn channels_give_columns_and_speed_in_metres_per_second() {
 }
 
 #[test]
+fn velocity_uses_only_the_part_of_the_frame_inside_the_clip() {
+    let dir = TempDir::new("sample_short_clip");
+    build_action_gltf(dir.path(), "hero", [0.7, 0.5, 0.4, 1.0], 0.75);
+    let reply = ok(
+        dir.path(),
+        r#"{"op":"sample","model":"hero.gltf","clip":"Action","bones":["hips"],"fps":1,"frames":[1,2],"channels":["vel","speed"]}"#,
+    );
+    let rows = reply.get("result").get("rows").as_arr();
+    // The hips move 1.7 m over 0.30..0.60 s. Frame 1 covers 0.50..0.75 s,
+    // so the last third of the move takes 0.25 s of sampled time.
+    assert_eq!(rows.len(), 2);
+    for (row, speed) in rows.iter().zip([2.27, 0.]) {
+        assert_eq!(row.as_arr()[2].as_f64(), speed);
+        assert_eq!(row.as_arr()[5].as_f64(), speed);
+    }
+}
+
+#[test]
 fn actor_samples_in_world_space_and_reports_fields_it_does_not_evaluate() {
     let dir = hero();
     let model = ok(
@@ -248,6 +266,21 @@ fn requests_that_cannot_run_name_the_field() {
         r#"{"op":"sample","model":"hero.gltf","clip":"Action","bones":["hips"],"frames":[5,3],"summary":true}"#,
     );
     assert!(msg.contains("sample.frames[1]"), "{msg}");
+    let msg = err(
+        d,
+        r#"{"op":"sample","model":"hero.gltf","clip":"Action","bones":[],"summary":true}"#,
+    );
+    assert!(
+        msg.contains("sample.bones") && msg.contains("contact.ground_y"),
+        "{msg}"
+    );
+    let empty = ok(
+        d,
+        r#"{"op":"sample","model":"hero.gltf","clip":"Action","bones":[],"summary":true,"contact":{"ground_y":2}}"#,
+    );
+    let summary = empty.get("result").get("summary");
+    assert_eq!(summary.get("ground_y").as_f64(), 2.);
+    assert!(summary.get("rows").as_arr().is_empty());
 }
 
 #[test]

@@ -239,7 +239,7 @@ pub(crate) fn probe(path: &Path) -> R<J> {
     Ok(inspect(path)?.0)
 }
 fn probe_bytes(path: &Path) -> R<Vec<u8>> {
-    let out = system::child_output(
+    let out = crate::media::child_output(
         Command::new(crate::media::ffprobe())
             .args([
                 "-v",
@@ -253,11 +253,14 @@ fn probe_bytes(path: &Path) -> R<Vec<u8>> {
             .arg(path),
     )?;
     if !out.status.success() {
-        return fail(&format!(
-            "ffprobe {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        return crate::fail_hint(
+            format!(
+                "ffprobe {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            crate::media::FF_HINT,
+        );
     }
     Ok(out.stdout)
 }
@@ -408,7 +411,7 @@ impl Video {
     }
     fn decode(&mut self, source: usize) -> R<Image> {
         if self.process.is_none() {
-            self.process = Some(self.decoder.spawn()?);
+            self.process = Some(self.decoder.spawn().map_err(crate::media::launch_error)?);
             system::encoder(self.process.as_ref().unwrap())?;
         }
         let process = self.process.as_mut().unwrap();
@@ -425,7 +428,7 @@ impl Video {
             self.decoded += 1;
         }
         if self.decoded == self.count && !process.wait()?.success() {
-            return fail("video decoder failed");
+            return crate::fail_hint("video decoder failed", crate::media::FF_HINT);
         }
         Ok(image)
     }

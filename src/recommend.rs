@@ -2,6 +2,7 @@
 mod media;
 mod model;
 mod physics;
+pub(crate) mod pro;
 
 use crate::{J, R, fail, obj, st};
 

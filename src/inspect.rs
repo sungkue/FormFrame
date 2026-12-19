@@ -86,6 +86,14 @@ impl Model {
         if let Some(warnings) = crate::mesh_health::analyze_model(self).compact_warnings_json() {
             out["mesh_health_warnings"] = warnings;
         }
+        let has_health_warn = out["mesh_health_warnings"] != J::Null;
+        attach_model_affordances(
+            &self.doc,
+            &self.names,
+            joints.len(),
+            has_health_warn,
+            &mut out,
+        );
         Ok(out)
     }
     pub fn inspect(&self, rig_roles: &J) -> R<J> {
@@ -122,7 +130,7 @@ impl Model {
                     ("tris", num(group.iter().map(|m| m.triangles.len()).sum())),
                 ])
             }));
-            Ok(obj([
+            let mut out = obj([
                 ("bounds_min", nums(lo.a())),
                 ("bounds_max", nums(hi.a())),
                 ("height", J::Num(hi.1 - lo.1)),
@@ -134,7 +142,9 @@ impl Model {
                 ("mesh_nodes", meshes),
                 ("clips", clips),
                 ("fast_path", J::Bool(true)),
-            ]))
+            ]);
+            attach_model_affordances(&self.doc, &self.names, joints.len(), false, &mut out);
+            Ok(out)
         } else {
             self.inspect_inner(false, rig_roles)
         }
@@ -197,10 +207,20 @@ impl Model {
             ("body", body.summary(self)),
             ("materials", Self::summarize_materials(&self.doc)),
         ]);
+        let mut has_health_warn = false;
         if with_health {
             let health = crate::mesh_health::analyze_model(self);
+            has_health_warn = health.compact_warnings_json().is_some();
             out["mesh_health"] = health.to_json();
         }
+        let skin_joint_count = skin.iter().filter(|&&v| v).count();
+        attach_model_affordances(
+            &self.doc,
+            &self.names,
+            skin_joint_count,
+            has_health_warn,
+            &mut out,
+        );
         Ok(out)
     }
 
@@ -659,7 +679,7 @@ impl Model {
 
         if compact {
             let (key_bones, limb_axes) = role_axes(&m, &body, &hints);
-            return Ok(obj([
+            let mut out = obj([
                 ("bounds_min", nums(lo)),
                 ("bounds_max", nums(hi)),
                 ("height", J::Num(hi[1] - lo[1])),
@@ -675,7 +695,9 @@ impl Model {
                 ("textures", arr(tex_meta)),
                 ("clips", arr(clips)),
                 ("fast_path", J::Bool(true)),
-            ]));
+            ]);
+            attach_model_affordances(&m.doc, &m.names, joints.len(), false, &mut out);
+            return Ok(out);
         }
 
         let nodes = arr(m.order.iter().map(|&i| {
@@ -701,7 +723,7 @@ impl Model {
             }
             row
         }));
-        Ok(obj([
+        let mut out = obj([
             ("bounds_min", nums(lo)),
             ("bounds_max", nums(hi)),
             ("height", J::Num(hi[1] - lo[1])),
@@ -714,7 +736,9 @@ impl Model {
             ("materials", materials_summary),
             ("textures", arr(tex_meta)),
             ("fast_path", J::Bool(true)),
-        ]))
+        ]);
+        attach_model_affordances(&m.doc, &m.names, joints.len(), false, &mut out);
+        Ok(out)
     }
 }
 /// Roles shown in `limb_axes` (when their bone has axis hints); `true`: also in `key_bones`.
@@ -794,4 +818,146 @@ fn decode_b64_prefix(enc: &str) -> R<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+fn name_tokens(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            let prev = chars[i - 1];
+            let camel = (prev.is_ascii_lowercase() && ch.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && ch.is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase()));
+            let digit_boundary = prev.is_ascii_digit() != ch.is_ascii_digit();
+            if camel || digit_boundary {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn has_keyword(s: &str, keywords: &[&str]) -> bool {
+    name_tokens(s).iter().any(|tok| {
+        let base = tok.strip_suffix('s').unwrap_or(tok.as_str());
+        keywords.iter().any(|&kw| {
+            tok == kw || base == kw || (kw.len() >= 4 && (tok.starts_with(kw) || tok.ends_with(kw)))
+        })
+    })
+}
+
+pub(crate) fn is_weapon_name(s: &str) -> bool {
+    const KW: &[&str] = &[
+        "weapon", "sword", "blade", "katana", "dagger", "axe", "spear", "lance", "staff", "hammer",
+        "scythe", "bow", "gun", "rifle", "shield",
+    ];
+    has_keyword(s, KW)
+}
+
+pub(crate) fn is_cloth_name(s: &str) -> bool {
+    const KW: &[&str] = &[
+        "cape", "cloak", "cloth", "skirt", "dress", "robe", "coat", "sleeve", "scarf", "ribbon",
+        "fabric", "silk", "banner", "curtain",
+    ];
+    has_keyword(s, KW)
+}
+
+fn attach_model_affordances(
+    doc: &J,
+    names: &[String],
+    skin_joint_count: usize,
+    has_health_warn: bool,
+    out: &mut J,
+) {
+    let mut has_prim = false;
+    let mut has_shell_mask = false;
+    let mut has_skin_attr = false;
+    let mut has_weapon = names.iter().any(|n| is_weapon_name(n));
+    let mut has_cloth = names.iter().any(|n| is_cloth_name(n));
+
+    if let Ok(meshes) = doc["meshes"].list() {
+        for mesh in meshes {
+            if let Ok(mn) = mesh["name"].s() {
+                has_weapon |= is_weapon_name(mn);
+                has_cloth |= is_cloth_name(mn);
+            }
+            if let Ok(prims) = mesh["primitives"].list() {
+                for prim in prims {
+                    has_prim = true;
+                    if let Ok(attrs) = prim["attributes"].obj() {
+                        if attrs.contains_key("_SHELL_MASK") {
+                            has_shell_mask = true;
+                        }
+                        if attrs
+                            .keys()
+                            .any(|k| k.starts_with("JOINTS_") || k.starts_with("WEIGHTS_"))
+                        {
+                            has_skin_attr = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_opaque = true;
+    if let Ok(mats) = doc["materials"].list() {
+        for mat in mats {
+            if let Ok(mn) = mat["name"].s() {
+                has_cloth |= is_cloth_name(mn);
+            }
+            let alpha = mat["alphaMode"].s().unwrap_or("OPAQUE");
+            if alpha != "OPAQUE" || mat["extensions"]["KHR_materials_transmission"] != J::Null {
+                all_opaque = false;
+            }
+        }
+    }
+
+    let anims_empty = doc["animations"].list().is_ok_and(|a| a.is_empty());
+    let has_skin =
+        skin_joint_count > 0 || has_skin_attr || doc["skins"].list().is_ok_and(|s| !s.is_empty());
+    let is_static_photoreal = anims_empty && !has_skin && has_prim && all_opaque;
+
+    let mut cands = Vec::with_capacity(8);
+    if has_shell_mask {
+        cands.push("shot.shell_dynamics");
+    }
+    if has_health_warn {
+        cands.push("mesh-qa");
+        cands.push("mesh-polish");
+    }
+    if has_weapon {
+        cands.push("shot.vfx_trails");
+        cands.push("trigger:on_hitstop");
+    }
+    if has_cloth {
+        cands.push("shot.cloth_sway");
+        cands.push("clip-edit.bake_physics");
+    }
+    if has_weapon {
+        cands.push("shot.ghost_trail");
+    }
+    if is_static_photoreal {
+        cands.push("shot --photoreal on");
+    }
+    if has_skin && anims_empty {
+        cands.push("clip-edit:@keyposes_ik");
+    }
+
+    if let Some(aff) = crate::spec::capability::pack_affordances(&cands) {
+        out["affordances"] = aff;
+    }
 }

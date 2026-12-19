@@ -2,7 +2,7 @@ use crate::{
     R,
     json::*,
     math::V,
-    mesh_health::{analyze_model_parts, tri_aspect_ratio, tri_min_angle_rad},
+    mesh_health::{analyze_model_parts, tri_aspect_ratio, tri_min_angle_rad, weld_parts},
     model::{Model, World},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -78,43 +78,17 @@ const BEVEL: Bevel = Bevel {
 fn analyze_welded(m: &Model, world: &World, razor_angle_deg: f64, bevel: Bevel) -> WeldedAnalysis {
     let mut positions = Vec::with_capacity(m.meshes.len());
     let mut normals = Vec::with_capacity(m.meshes.len());
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
     for mesh in &m.meshes {
-        let pts = mesh.skin(world);
-        for p in &pts {
-            let a = p.a();
-            for k in 0..3 {
-                lo[k] = lo[k].min(a[k]);
-                hi[k] = hi[k].max(a[k]);
-            }
-        }
-        positions.push(pts);
+        positions.push(mesh.skin(world));
         normals.push(mesh.skin_normals(world));
     }
-    let diag = if lo[0].is_finite() {
-        (V::from(hi) - V::from(lo)).len().max(1e-4)
-    } else {
-        1.0
-    };
-    let weld_scale = 1e4 / diag.max(1e-4);
-
-    let mut weld_map = BTreeMap::<[i64; 3], usize>::new();
-    let mut welded_pos = Vec::new();
-    let mut welded_verts = Vec::with_capacity(m.meshes.len());
-    for pts in &positions {
-        let mut ids = Vec::with_capacity(pts.len());
-        for &p in pts {
-            let key = quantize_with_scale(p, weld_scale);
-            let id = *weld_map.entry(key).or_insert_with(|| {
-                let next = welded_pos.len();
-                welded_pos.push(p);
-                next
-            });
-            ids.push(id);
-        }
-        welded_verts.push(ids);
-    }
+    let (diag, welded_pos, welded_verts) = weld_parts(
+        positions
+            .iter()
+            .zip(&m.meshes)
+            .map(|(p, mesh)| (p.as_slice(), mesh.triangles.as_slice())),
+    );
+    let diag = diag.max(1e-4);
 
     let mut tris = Vec::new();
     let mut tri_offset = Vec::with_capacity(m.meshes.len());
@@ -1282,6 +1256,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                         pos,
                     )
                 })),
+                Check::NotWatertight if health.boundary_edges == 0 => continue,
                 Check::NotWatertight => {
                     let n = health.boundary_edges as f64;
                     issues.push(
@@ -1427,6 +1402,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     "Restore clean rest areas (rest surface is {rest_pct:.1}%, limit {lim}%)"
                 ),
             )),
+            Check::NotWatertight if health.boundary_edges == 0 => continue,
             Check::NotWatertight => suggested_patches.push(patch(
                 check,
                 &worst_part(2),

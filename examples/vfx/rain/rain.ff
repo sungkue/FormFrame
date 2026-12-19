@@ -1,0 +1,8 @@
+name = "first"
+effects = 1
+camera = dict(pos=[-.58,1.74,4.15],target=[0,.21,0],fov_deg=29)
+keys = [dict(frame=0),dict(frame=59,pos=[.62,2.15,4.12],target=[0,.07,0])]
+shot(width=960,height=540,renderer="gpu",camera=camera,camera_keys=keys,
+     output=name,format="png_seq",start_frame=0,end_frame=59,fps=30,
+     frames_report=dict(rows=2,frames=[4,8,10,12,14,16,20,24,28,31,36,42,49],sheet=dict(cols=3,width=1200)),
+     screen_shaders=[dict(glsl="rain.glsl",t0=0,t1=2,uniforms=dict(wet=effects,day=0))])

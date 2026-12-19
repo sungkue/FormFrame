@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
 //! Every value a shot reports (state_out, trajectory_out, camera_out, light_track_out,
 //! events_out) is the value its frame was rendered with: a moving job renders and reports, and
 //! a static job rebuilt only from the reported numbers renders the same pixels.

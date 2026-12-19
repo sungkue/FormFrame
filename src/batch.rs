@@ -93,6 +93,12 @@ fn digest_as(job: &J, description: &J) -> R<String> {
         hash.add(engine.as_ref().unwrap().as_bytes())?;
     }
     hash.add(description.dump().as_bytes())?;
+    // Shared by batch receipts, cross-version reuse and --frame-cache. Built-ins
+    // are covered by the executable above. External defaults live outside it.
+    if let Some(signature) = crate::preset_pack::signature(job)? {
+        hash.add(b"\0formframe:presets:v1\0")?;
+        hash.add(signature.as_bytes())?;
+    }
     fn hash_input_path(h: &mut Hash, p: &str) -> R<()> {
         // Built-in meshes are part of the executable already hashed above.
         if p.starts_with('@') || p.starts_with("builtin:") {
@@ -373,10 +379,7 @@ fn unique_actions(j: &J) -> R<&[J]> {
                     continue;
                 }
                 let id = step["id"].s()?;
-                #[cfg(windows)]
-                let key = path.to_lowercase();
-                #[cfg(not(windows))]
-                let key = path;
+                let key = crate::pal::paths::text_key(path);
                 if let Some(first) = writers.insert(key, id) {
                     return fail(&format!(
                         "step {id}: duplicate output path: {path} (already written by step {first})"
@@ -674,17 +677,12 @@ fn run_action(
                 if action["thresholds"] != J::Null {
                     score["thresholds"] = action["thresholds"].clone()
                 }
-                for k in [
-                    "output_mode",
-                    "max_issues",
-                    "allow_fall",
-                    "allow_bone_stretch",
-                    "humanoid_rig",
-                ] {
+                for k in ["output_mode", "max_issues", "humanoid_rig"] {
                     if action[k] != J::Null {
                         score[k] = action[k].clone();
                     }
                 }
+                crate::quality::QaExemptions::propagate_batch_score(action, s, &mut score);
                 if s["async"] == J::Bool(true) {
                     score["async"] = J::Bool(true);
                 }
@@ -940,8 +938,7 @@ fn step_run(
     }
     // batch-level marks reach every op that takes marks; the step's own entries win
     if let Ok(shared) = action["marks"].obj()
-        && crate::validate::op_schema(&op)
-            .is_ok_and(|(spec, _)| spec["properties"]["marks"] != J::Null)
+        && crate::spec::find_op(&op).is_some_and(|s| s.has_field("marks"))
     {
         let mut marks = shared.clone();
         marks.extend(step["marks"].obj().cloned().unwrap_or_default());
@@ -1612,6 +1609,72 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn digest_tracks_only_referenced_external_presets() -> R<()> {
+        // Each child sees one immutable pack without changing the test runner's environment.
+        const CHILD: &str = "FORMFRAME_TEST_PRESET_DIGEST";
+        if std::env::var_os(CHILD).is_some() {
+            let job = parse(br#"{"op":"shot","frame":0,"look_preset":"my_look","material_overrides":[{"match":"*","preset":"valley"}]}"#)?;
+            let look = crate::discovery::preset(&["look", "my_look"])?;
+            let mat = crate::discovery::preset(&["material", "valley"])?;
+            let applied = crate::film::apply_look_preset(&job)?;
+            assert_eq!(applied["exposure"].f()?, look["defaults"]["exposure"].f()?);
+            assert_eq!(
+                mat["fields"]["roughness"].f()?,
+                crate::material::material_presets()["valley"]["fields"]["roughness"].f()?
+            );
+            let terrain = parse(br#"{"terrain":{"preset":"valley"}}"#)?;
+            assert_eq!(crate::preset_pack::signature(&terrain)?, None);
+            let nested = parse(
+                br#"{"instances":[{"material_overrides":[{"match":"*","preset":"valley"}]}]}"#,
+            )?;
+            assert!(crate::preset_pack::signature(&nested)?.is_some());
+            println!("\nkey={}", digest(&job)?);
+            return Ok(());
+        }
+        let dir =
+            std::env::temp_dir().join(format!("formframe-preset-digest-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let key = |exposure: f64, roughness: f64, unused: f64| -> R<String> {
+            let pack = format!(
+                r#"{{
+                "look_preset":{{
+                    "my_look":{{"defaults":{{"exposure":{exposure}}}}},
+                    "unused_look":{{"defaults":{{"exposure":{unused}}}}}
+                }},
+                "material_preset":{{"valley":{{"fields":{{"roughness":{roughness}}}}}}}
+            }}"#
+            );
+            fs::write(dir.join("pack.json"), pack)?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "batch::tests::digest_tracks_only_referenced_external_presets",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FORMFRAME_PRESETS_DIR", &dir)
+                .output()?;
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(
+                output.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("key="))
+                .expect("child digest")
+                .to_owned())
+        };
+        let base = key(1.5, 0.2, 1.0)?;
+        assert_ne!(base, key(1.6, 0.2, 1.0)?);
+        assert_ne!(base, key(1.5, 0.3, 1.0)?);
+        assert_eq!(base, key(1.5, 0.2, 2.0)?);
+        fs::remove_file(dir.join("pack.json"))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
     #[test]
     fn digest_ignores_non_file_strings_and_hashes_relative_inputs() -> R<()> {
         let dir =

@@ -180,6 +180,7 @@ fn tubes(mesh: &RawMesh) -> Vec<Tube> {
     out
 }
 
+#[allow(clippy::manual_is_multiple_of)]
 fn tube(mesh: &RawMesh, run: Range<usize>, tris: usize) -> Option<Tube> {
     let v = |i: usize| mesh.uv[i][1];
     let cols = run.clone().take_while(|&i| v(i) == v(run.start)).count();

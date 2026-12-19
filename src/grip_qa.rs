@@ -591,7 +591,7 @@ impl GripConstraintSet {
             let mut any_fa = false;
             let mut failed_frames = Vec::new();
             let mut peak_frame = spec.active_start;
-            let mut peak_score = -1.0f64;
+            let mut peak_score = (0, -1.0, false);
             let mut focus_pos = [0.0; 3];
             let mut fix = GripFix::PalmClearance;
 
@@ -611,15 +611,22 @@ impl GripConstraintSet {
                 if any_fail {
                     failed_frames.push(f);
                 }
-                let score = s.drift_cm.max(s.pen_cm) + s.angle_deg * 0.25;
-                if (any_fail && peak_score < 1e9) || score > peak_score {
-                    let norm_score = if any_fail { 1e9 + score } else { score };
-                    if norm_score > peak_score {
-                        peak_score = norm_score;
-                        peak_frame = f;
-                        focus_pos = s.focus_pos;
-                        fix = s.fix;
-                    }
+                // Match grip_failure: failed distances outrank angles, with penetration
+                // winning equal distances. Keep the composite score for passing checks.
+                let score = if s.failed_pen {
+                    (2, s.pen_cm, true)
+                } else if s.failed_dist {
+                    (2, s.drift_cm, false)
+                } else if s.failed_angle {
+                    (1, s.angle_deg, false)
+                } else {
+                    (0, s.drift_cm.max(s.pen_cm) + s.angle_deg * 0.25, false)
+                };
+                if score > peak_score {
+                    peak_score = score;
+                    peak_frame = f;
+                    focus_pos = s.focus_pos;
+                    fix = s.fix;
                 }
             }
 

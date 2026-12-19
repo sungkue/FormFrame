@@ -1,0 +1,24 @@
+fps = 30
+n = 108
+def eye(f):
+    u = f/n
+    a = radians(-36 + 108*u)
+    return [6.9*sin(a), 2.16+.72*sin(pi*u), 6.9*cos(a)]
+camera = dict(pos=eye(0),target=[0,1.4,0],fov_deg=34)
+path = [dict(frame=f,pos=eye(f)) for f in range(n+1)]
+fire = dict(pos=[0,.355,0],width=2.76,resolution=112,steps=224,t0=0,t1=2.26,
+            fuel=.93,smoke=2.48,wind=[.24,0,-.06],turbulence=2.2,light=1.95)
+embers = dict(kind="embers",pos=[0,.46,0],spawn=dict(shape="ring",normal=[0,1,0],radius=.43),
+              t0=.16,t1=2.31,count=208,stretch_s=.009,seed=701,life_s=.77,life_jitter=.16,
+              gravity=[.48,.18,-.12],speed=2.9,speed_jitter=[.51,1.21],dir=[0,1,0],spread_deg=24,
+              size_keys=[[0,0],[.15,.014],[.65,.008],[1,0]],size_jitter=.63,
+              blend="add",color=[[1,.68,.14],[1,.029,.001]],intensity=4,opacity=.93,
+              light=dict(follow="emission",reference_energy=.002,range=2.3,intensity=.43,scatter=.08))
+rim = dict(pos=[-.4,1.3,-2.1],color=[.11,.32,1],intensity=2.4,range=5)
+shot(output="combustion",format="png_seq",start_frame=0,end_frame=n-1,width=1280,height=720,fps=fps,
+     renderer="gpu",model="hearth.glb",camera=camera,camera_keys=path,quality="fast",ssaa=2,
+     lighting="dramatic",appearance="material",exposure=.53,pbr=True,tonemap=True,tonemap_mode="aces",
+     point_lights=[rim],floor=False,shadows=False,background=[6,9,21],
+     bloom=dict(threshold=1.3,radius=10,intensity=.22),vfx_combustion=fire,vfx_particles=[embers],
+     screen_shaders=[dict(glsl="slate.glsl",t0=0,t1=n/fps)],
+     frames_report=dict(rows=1,frames=[0,6,14,28,42,58,70,80,97],sheet=dict(cols=3,width=1440)))

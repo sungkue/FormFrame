@@ -4,6 +4,7 @@
 //! An anchor is a rigid world motion applied to the prop's own placement, sampled per frame at actor
 //! seconds f/fps and interpolated.
 
+#[path = "handling_family.rs"]
 mod family;
 use super::{CastRef, Item, Script, Verb};
 use crate::{
@@ -630,6 +631,7 @@ impl Track {
                 .all(|a| (a.len() - axes[0].len()).abs() < axes[0].len() * 0.001)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pad(
         &self,
         c: &CastRef,
@@ -1331,6 +1333,7 @@ pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::c
 /// holders' performances are installed: the hands are sampled from their final poses. A throw aims
 /// at `script.marks["<prop>:contact"]` when defined; the measured `<prop>:floor` is defined into
 /// `script.marks` when the prop comes to rest on the floor.
+#[allow(clippy::type_complexity)]
 pub(crate) fn install_props(
     script: &mut Script,
     cast: &[CastRef],

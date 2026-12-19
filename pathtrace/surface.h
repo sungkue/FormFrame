@@ -1,6 +1,25 @@
 #pragma once
 
-struct Surface {float3 p,ng,n,base,emission; float metal,rough,thin;};
+struct Surface {float3 p,ng,n,base,emission; float metal,rough,thin,eps;};
+
+// A hit names a global triangle and, on RTX, the instance that placed it.
+#ifdef __METAL_VERSION__
+typedef unsigned HitId; // The Mac host rejects instanced scenes.
+D float3 toWorld(HitId,float3 p){return p;}
+#else
+struct HitId {
+ unsigned primitive,instance;
+ D operator unsigned() const{return primitive;}
+};
+D float3 linear(const Transform &m,float3 v){
+ return add(mul(m.x,v.x),add(mul(m.y,v.y),mul(m.z,v.z)));
+}
+D float3 toWorld(HitId id,float3 p){
+ if(!params.transforms)return p;
+ const Transform &m=params.transforms[id.instance];
+ return add(linear(m,p),m.t);
+}
+#endif
 
 D bool validSide(const Surface &s,float3 wi){
  float ng=dot(s.ng,wi),ns=dot(s.n,wi);
@@ -12,17 +31,31 @@ D float3 surf_lerp(float3 a,float3 b,float3 c,float u,float v) {
 }
 
 // wo points from the hit toward the viewer. Returned ng and n both face wo.
-D Surface surface(unsigned id,float u,float v,float3 wo) {
+D Surface surface(HitId id,float u,float v,float3 wo) {
  const uint4 tri=params.triangles[id]; // xyz = vertex indices, w = material
  const Vertex &a=params.vertices[tri.x], &b=params.vertices[tri.y], &c=params.vertices[tri.z];
  const Mat &m=params.materials[tri.w];
  const float w=1.f-u-v;
  const float tu=w*a.uv.x+u*b.uv.x+v*c.uv.x;
  const float tv=w*a.uv.y+u*b.uv.y+v*c.uv.y;
- const float3 e1=sub(b.p,a.p), e2=sub(c.p,a.p);
+ float3 e1=sub(b.p,a.p), e2=sub(c.p,a.p);
+ float3 ni=surf_lerp(a.n,b.n,c.n,u,v);
 
  Surface s;
- s.p=surf_lerp(a.p,b.p,c.p,u,v);
+ s.p=toWorld(id,surf_lerp(a.p,b.p,c.p,u,v));
+ s.eps=0.f;
+#ifndef __METAL_VERSION__
+ if(params.transforms){
+  const Transform &world=params.transforms[id.instance];
+  e1=linear(world,e1);e2=linear(world,e2);
+  // Inverse transpose. Dividing by the signed determinant keeps mirrored normals outward.
+  const Transform cofactor={cross(world.y,world.z),cross(world.z,world.x),cross(world.x,world.y)};
+  ni=mul(linear(cofactor,ni),1.f/dot(world.x,cofactor.x));
+  // Traversal maps rays back to object space, so rounding follows the largest
+  // coordinate and translation even on an axis where the hit itself is near zero.
+  s.eps=(sqrtf(dot(s.p,s.p))+sqrtf(dot(world.t,world.t)))*(1.f/524288.f);
+ }
+#endif
  s.emission=m.emission;
  s.metal=m.metallic;
  s.rough=m.roughness;
@@ -38,7 +71,6 @@ D Surface surface(unsigned id,float u,float v,float3 wo) {
  }
 
  s.ng=norm(cross(e1,e2));
- const float3 ni=surf_lerp(a.n,b.n,c.n,u,v);
  const float3 ns=dot(ni,ni)>1e-12f ? norm(ni) : s.ng;
  s.n=ns;
 

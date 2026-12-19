@@ -109,15 +109,17 @@ def _digest(path):
     return h.hexdigest()
 
 
-def _embedded(path):
+def _embedded_lod(path):
     # External glTF resources have independent lifetimes. Let the exporter
     # resolve and validate them on every run.
     with path.open('rb') as f:
         magic,version,size,length,kind = struct.unpack('<4sIII4s',f.read(20))
         if (magic,version,kind) != (b'glTF',2,b'JSON') or length > size-20 or size != path.stat().st_size:
-            return False
+            return None
         doc = json.loads(f.read(length))
-        return all('uri' not in item for field in ('buffers','images') for item in doc.get(field,[]))
+        if any('uri' in item for field in ('buffers','images') for item in doc.get(field,[])):
+            return None
+        return any(m.get('name','').startswith('leaf_broadleaf_') for m in doc.get('materials',[]))
 
 
 def _stamp(path):
@@ -127,12 +129,16 @@ def _stamp(path):
 
 def _key(exporter,source,job,env):
     geometry = {k:v for k,v in job.items() if k not in ('camera','camera_keys')}
-    paths = {source.parent / a['model'] for a in [job,*job.get('actors',[])]}
+    paths = {source.parent / a['model'] for a in [*([job] if 'model' in job else []),*job.get('actors',[]),*job.get('instances',[])]}
     before = {p:_stamp(p) for p in [exporter,*paths]}
-    if not all(_embedded(p) for p in paths):
+    lod = {p:_embedded_lod(p) for p in paths}
+    if None in lod.values():
         return None,None
-    # Only these two variables affect ff-path's exported scene.
     flags = [env.get(k) == '1' for k in ('FORMFRAME_PT_PHOTO','FORMFRAME_PT_NIGHT')]
+    # An instanced canopy can be simplified based on the entire camera path.
+    if flags[0] and any(lod[source.parent/g['model']] for g in job.get('instances',[])) and (job.get('camera') or job.get('camera_keys')):
+        geometry = job
+        flags.extend(env.get(k) for k in ('FORMFRAME_PT_WIDTH','FORMFRAME_PT_HEIGHT'))
     inputs = [geometry, flags, [_digest(p) for p in [exporter,*sorted(paths)]]]
     return hashlib.sha256(json.dumps(inputs,sort_keys=True).encode()).hexdigest(),before
 

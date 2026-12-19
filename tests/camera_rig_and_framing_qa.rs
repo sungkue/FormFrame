@@ -813,9 +813,47 @@ fn follow_uses_world_time_and_locks_chase_axes() {
 }
 
 #[test]
+fn camera_points_follow_the_current_pose_until_frozen() {
+    let dir = test_dir("camera_bind");
+    build_sword_fighter_gltf(&dir, "fighter");
+    let frames = camera_track(
+        &dir,
+        "live",
+        4,
+        r#""label":"hero","beats":[{"t0":0,"t1":1,"clip":"@rest","from":[0,0,0,0],"to":[3,0,0,0]}],
+           "camera":{"pos":{"actor":0,"bone":"head","offset":[0,0,4]},"target":{"actor":"hero","bone":"head"}},
+           "camera_keys":[{"frame":0,"curve":"step"},
+             {"frame":2,"curve":"step","pos":{"actor":"hero","bone":"head","offset":[0,0,6]},"target":{"actor":0,"bone":"head"}},
+             {"frame":4,"target":{"actor":"hero","bone":"head","at":0.25}}]"#,
+    );
+    for (i, row) in frames.iter().enumerate() {
+        let x = i as f64 / 10.;
+        assert_vec3(
+            vec3(row.get("pos")),
+            [x, 1.66, if i < 2 { 4. } else { 6. }],
+            "eye",
+        );
+        assert_vec3(
+            vec3(row.get("target")),
+            [if i == 4 { 0.75 } else { x }, 1.66, 0.],
+            "aim",
+        );
+    }
+}
+
+#[test]
 fn camera_keys_keep_omitted_fields_and_key_up_and_roll() {
     let dir = test_dir("camera_keys_hold");
     build_sword_fighter_gltf(&dir, "fighter");
+
+    let vertical = camera_track(
+        &dir,
+        "vertical",
+        2,
+        r#""camera":{"pos":[0,10,0],"target":[0,0,0],"up":[0,0,-1]},
+           "camera_keys":[{"frame":0},{"frame":2,"distance":10}]"#,
+    );
+    assert_vec3(vec3(vertical[2].get("pos")), [0., 10., 0.], "vertical eye");
 
     // An omitted field keeps the previous key's value, not the camera block's.
     let frames = camera_track(

@@ -308,6 +308,89 @@ fn ground_and_body_contacts_switch_independently() {
 }
 
 #[test]
+fn simultaneous_impacts_do_not_kick_the_middle_ball_sideways() {
+    let dir = cube("symmetric_impacts");
+    // Two mirrored corners reflect the outer steel balls toward the lighter glass ball.
+    let mut job = parse(br#"{
+        "op":"shot","renderer":"cpu","fps":120,"start_frame":1,"end_frame":84,
+        "applied":true,"framing_qa":true,"passes":[],
+        "actors":[
+            {"label":"A","model":"cube.glb","offset":[-0.7134,0.12,-0.000001],"physical_material":"steel"},
+            {"label":"B","model":"cube.glb","offset":[0,0.12,-0.473401],"physical_material":"glass"},
+            {"label":"C","model":"cube.glb","offset":[0.7134,0.12,-0.000001],"physical_material":"steel"}
+        ],
+        "direct":{"physics":{"floor":false,"gravity":false,"friction":false,"restitution":1,
+            "sphere_radius_m":0.12,"velocity":[0,0,1.2],"sweep_static":true,"colliders":[
+                {"min":[0.7982528137423858,0,0.0848528137423857],"max":[0.88,0.25,0.17]},
+                {"min":[-0.88,0,0.0848528137423857],"max":[-0.7982528137423858,0.25,0.17]}
+            ]}}
+    }"#).unwrap();
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        job["direct"]["physics"]["actors"] = arr(order.map(num));
+        let r = submit(&dir, &job.dump());
+        let facts = &r["applied"]["physics"];
+        let v = facts["last_velocity_mps"].items().unwrap();
+        assert!(v[1].numbers::<3>().unwrap()[0].abs() < 1e-8, "{v:?}");
+        let hits = r["events"].items().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["impulse_ns"], hits[1]["impulse_ns"]);
+        let before: f64 = facts["bodies"]
+            .items()
+            .unwrap()
+            .iter()
+            .map(|row| 0.5 * row.items().unwrap()[4].f().unwrap() * 1.2_f64.powi(2))
+            .sum();
+        let after: f64 = facts["last_kinetic_j"].numbers::<3>().unwrap().iter().sum();
+        assert!((before - after).abs() < 0.001);
+    }
+}
+
+#[test]
+fn liquid_cohesion_and_viscosity_conserve_mixed_mass_momentum() {
+    let dir = cube("liquid_momentum");
+    let r = submit(
+        &dir,
+        r#"{"op":"shot","renderer":"cpu","fps":60,"end_frame":60,
+        "passes":[],"applied":true,"framing_qa":true,
+        "actors":[{"model":"cube.glb","offset":[-0.15,1,0],"physical_material":"steel"},
+                  {"model":"cube.glb","offset":[0.15,1,0],"physical_material":"glass"}],
+        "direct":{"physics":{"floor":false,"gravity":false,"liquid_radius_m":0.1,"cohesion":0.1,"viscosity":0.08}}}"#,
+    );
+    let v = r["applied"]["physics"]["last_velocity_mps"]
+        .items()
+        .unwrap();
+    let [a, b] = [0, 1].map(|i| v[i].numbers::<3>().unwrap()[0]);
+    assert!(a > 0. && b < 0.);
+    assert!((a * 7850. + b * 2500.).abs() < 0.001);
+}
+
+#[test]
+fn offset_box_impact_lies_on_both_faces() {
+    let dir = cube("impact_patch");
+    submit(
+        &dir,
+        r#"{"op":"make-model","parts":{"cap":{"mat":"steel","box":{"size":[0.1,0.2,0.2]}}},"output":"cap.glb"}"#,
+    );
+    let result = submit(
+        &dir,
+        r#"{"op":"shot","renderer":"cpu","fps":60,"end_frame":36,
+        "passes":[],"events_out":"hits.json",
+        "actors":[{"model":"cube.glb","offset":[0,0.5,0]},
+                  {"model":"cap.glb","label":"cap","offset":[0.325,1.5,0]}],
+        "direct":{"physics":{"restitution":0,"friction":false}},
+        "vfx_particles":[{"kind":"sparks","count":3,"trigger":{"kind":"on_impact","actor":1}}]}"#,
+    );
+    let event = &result["events"].items().unwrap()[0];
+    assert_eq!(event["other"], st("cap"));
+    let [x, y, _] = event["pos"].numbers::<3>().unwrap();
+    assert!((x - 0.325).abs() < 1e-5 && (y - 1.).abs() < 0.001);
+    assert_eq!(
+        result["vfx_triggers"].items().unwrap()[0]["fired_frames"],
+        arr([event["frame"].clone()])
+    );
+}
+
+#[test]
 fn overflow_rejects_unrepresentable_facts_before_writing_events() {
     let dir = cube("physics_finite");
     for (name, options, error) in [

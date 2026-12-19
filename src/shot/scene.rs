@@ -25,8 +25,8 @@ pub(super) struct Scene<'j> {
     pub(super) flight_solve_ms: Option<f64>,
     pub(super) lo: [f64; 3],
     pub(super) hi: [f64; 3],
-    pub(super) terrain_built: Option<crate::environment::TerrainBuilt>,
-    pub(super) instance_groups: Vec<crate::environment::InstanceGroupBuilt>,
+    pub(super) terrain_built: Option<Arc<crate::environment::TerrainBuilt>>,
+    pub(super) instance_groups: Arc<[crate::environment::InstanceGroupBuilt]>,
     pub(super) has_optics: bool,
     pub(super) env_far: f64,
     /// `shot.auto` parsed from the job as written (all off without `auto`).
@@ -210,15 +210,7 @@ impl<'j> Scene<'j> {
         if budget > mem_limit {
             return over_budget("the frame buffers and glyphs", budget, mem_limit);
         }
-        let specs: Vec<&J> = std::iter::once(j)
-            .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
-            .chain(j["actors"].list()?)
-            .collect();
-        let labels: Vec<String> = specs
-            .iter()
-            .enumerate()
-            .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
-            .collect();
+        let (specs, labels) = crate::shot_world::actor_specs(j)?;
         let (mut anchored, mut flights, flight_solve_ms) =
             initial_anchors(j, &specs, &labels, fps, false)?;
         let all_anchored = anchored.iter().all(Option::is_some);
@@ -560,19 +552,23 @@ impl<'j> Scene<'j> {
             .atmosphere
             .map_or([-0.55f32, 0.45, -0.70], |a| a.sun_dir);
         let terrain_built = terrain_cfg.as_ref().map(|t| {
-            crate::environment::build_terrain_mesh(t, [center.0, center.2], terrain_sun_dir)
+            Arc::new(crate::environment::build_terrain_mesh(
+                t,
+                [center.0, center.2],
+                terrain_sun_dir,
+            ))
         });
-        let instance_groups = if !zero {
-            crate::environment::parse_instance_groups(
+        let instance_groups: Arc<[crate::environment::InstanceGroupBuilt]> = if !zero {
+            Arc::from(crate::environment::parse_instance_groups(
                 j,
-                terrain_cfg.as_ref(),
+                terrain_cfg.as_ref().zip(terrain_built.as_deref()),
                 [center.0, center.2],
                 &mut |p| load(p),
                 mem_limit,
                 &mut budget,
-            )?
+            )?)
         } else {
-            Vec::new()
+            Arc::from([])
         };
         let has_optics = actors.iter().any(|a| {
             a.paint.as_ref().is_some_and(Materials::has_optics)
@@ -591,7 +587,7 @@ impl<'j> Scene<'j> {
             }
         }
         let mut env_far = terrain_cfg.map_or(0.0f64, |t| t.radius * 1.45);
-        for ig in &instance_groups {
+        for ig in instance_groups.iter() {
             let sx = f64::from(ig.crown_center_ext[3]) * 2.0 + 50.0;
             for it in &ig.items {
                 let dx = f64::from(it.mat[12]) - center.0;

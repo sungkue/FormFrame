@@ -12,6 +12,7 @@ pub struct BakeCache<K, T> {
     ready: Condvar,
 }
 
+#[allow(clippy::type_complexity)]
 struct State<K, T> {
     baking: Vec<(Arc<K>, Arc<OnceLock<Arc<T>>>)>,
     entries: BTreeMap<u64, (u64, Ticket<(Arc<K>, Arc<T>)>)>,

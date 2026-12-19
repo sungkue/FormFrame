@@ -143,6 +143,12 @@ impl Space {
                 ));
             }
         };
+        let c = f("speed_of_sound_mps", 343.)?;
+        if !c.is_finite() || c <= 0. {
+            return fail(&format!(
+                "{at}.speed_of_sound_mps must be positive and finite"
+            ));
+        }
         Ok(Self {
             distance_m: match v["distance_m"] {
                 J::Null => None,
@@ -154,7 +160,7 @@ impl Space {
             rolloff: f("rolloff", 1.)?,
             air_k: f("air_k", 43000.)?,
             delay,
-            c: f("speed_of_sound_mps", 343.)?,
+            c,
             pan_scale: f("pan_scale", 1.)?,
             xfade_s: f("cut_xfade_s", 0.01)?,
             occluders,
@@ -628,14 +634,35 @@ impl Scene {
         Some(geo(tr, k, tr.actor(a, t), t, 0.))
     }
 
-    /// Actor `label` heard at `t`: emission time from two fixed-point steps of tau = d(t - tau)/c.
+    /// Solve c*tau = d(t - tau) for one direct arrival. Fast motion can make
+    /// fixed-point iteration diverge. Multiple arrivals are outside this delay-line model.
     fn heard(&self, label: &str, t: f64, c: f64) -> Option<Geo> {
         let (k, tr) = self.active(t)?;
         let a = tr.find(label)?;
-        let lp = tr.ear(t).0;
-        let mut tau = (tr.actor(a, t).0 - lp).len() / c;
-        for _ in 0..2 {
-            tau = (tr.actor(a, t - tau).0 - lp).len() / c;
+        let lp = cr(&tr.cam_pos, tr.u(t)).0;
+        // Before the first frame the actor holds its initial position.
+        let mut hi = (t - tr.t0).max((tr.actors[a].1[0] - lp).len() / c);
+        let mut lo = 0.;
+        let mut tau = 0.;
+        for i in 0..48 {
+            let (p, v) = cr(&tr.actors[a].1, tr.u(t - tau));
+            let d = p - lp;
+            let dist = d.len();
+            let residual = dist - c * tau;
+            if residual.abs() <= c * 1e-9 {
+                break;
+            }
+            if residual > 0. {
+                lo = tau;
+            } else {
+                hi = tau;
+            }
+            let next = tau + residual / (c + d.dot(v) * tr.fps / dist);
+            tau = if i < 8 && next > lo && next <= hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
         }
         Some(geo(tr, k, tr.actor(a, t - tau), t, tau))
     }
@@ -651,9 +678,68 @@ impl Scene {
             .is_some_and(|tr| tr.cuts.iter().any(|&c| c > from && c <= to))
     }
 
+    /// First envelope arrival of each supersonic flyby. For a straight segment,
+    /// minimize emission time + range / c and retain tangencies on this segment.
+    /// Sample the moving listener at arrival, excluding jumps across camera cuts.
+    fn boom_samples(&self, label: &str, c: f64, sr: f64, n: usize) -> Vec<usize> {
+        let mut times = Vec::new();
+        for (shot, tr) in self
+            .trajs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, tr)| Some((k, tr.as_ref()?)))
+        {
+            let Some(index) = tr.find(label) else {
+                continue;
+            };
+            for (i, p) in tr.actors[index].1.windows(2).enumerate() {
+                let v = (p[1] - p[0]) * tr.fps;
+                let speed = v.len();
+                if speed <= c || !speed.is_finite() {
+                    continue;
+                }
+                let axis = v * (1. / speed);
+                let beta = ((speed / c).powi(2) - 1.).sqrt();
+                let start = tr.t0 + i as f64 / tr.fps;
+                let mut arrival = start;
+                for _ in 0..12 {
+                    let d = cr(&tr.cam_pos, tr.u(arrival)).0 - p[0];
+                    let along = d.dot(axis);
+                    let offset = (d - axis * along).len();
+                    let next = start + (along + offset * beta) / speed;
+                    if (next - arrival).abs() * sr < 0.25 {
+                        let emission = (along - offset / beta) / speed;
+                        if emission >= 0.
+                            && emission < 1. / tr.fps
+                            && next >= 0.
+                            && next * sr < n as f64
+                            && !self.cut_in(shot, start, next)
+                            && self.active(next).is_some_and(|(k, _)| k == shot)
+                        {
+                            times.push((next * sr).round() as usize);
+                        }
+                        break;
+                    }
+                    arrival = next;
+                }
+            }
+        }
+        times.sort_unstable();
+        // Coalesce coincident tangencies of adjacent piecewise linear frames.
+        times.dedup_by(|a, b| ((*a - *b) as f64) < BOOM_S * sr);
+        times
+    }
+
     /// The path of a `follow` layer over `n` samples, scanned per control block: where the delay
     /// read jumps (shot change, `camera.cut`, |dtau/dt| >= 0.9) and each segment's least delay.
-    pub(super) fn follow(&self, label: &str, space: &Space, sr: f64, n: usize) -> Follow {
+    pub(super) fn follow(
+        &self,
+        label: &str,
+        space: &Space,
+        boom: bool,
+        sr: f64,
+        n: usize,
+    ) -> Follow {
         let dt = CTL as f64 / sr;
         let (mut breaks, mut segs, mut min) = (vec![], vec![], f64::INFINITY);
         let (mut prev, mut absent, mut throttle) = (None::<(f64, usize)>, false, true);
@@ -681,6 +767,11 @@ impl Scene {
         }
         segs.push(min);
         let mut path = Follow {
+            booms: if boom {
+                self.boom_samples(label, space.c, sr, n)
+            } else {
+                Vec::new()
+            },
             label: label.into(),
             breaks,
             segs,
@@ -703,7 +794,9 @@ impl Scene {
     }
 }
 
+const BOOM_S: f64 = 0.12;
 pub(super) struct Follow {
+    booms: Vec<usize>,
     pub(super) label: String,
     /// control blocks where the delay read jumps
     breaks: Vec<usize>,
@@ -951,7 +1044,13 @@ impl<'a> Ear<'a> {
 
     /// One frame: delayed, air-filtered signal after distance gain, and the send tap taken
     /// before distance gain.
-    pub(super) fn tick(&mut self, x: [f64; 2], ch: usize) -> ([f64; 2], f64) {
+    pub(super) fn tick(
+        &mut self,
+        x: [f64; 2],
+        ch: usize,
+        sample: usize,
+        gain: f64,
+    ) -> ([f64; 2], f64) {
         let mut y = x;
         if let Kind::Follow {
             lines,
@@ -977,6 +1076,22 @@ impl<'a> Ear<'a> {
                 *xf = (i + 1 < path.xfade).then_some((old, i + 1));
             }
             *d += *dd;
+        }
+        // A bipolar N-wave at listener time, after the delay line, before air and occlusion.
+        if let Kind::Follow { path, .. } = &self.kind
+            && !path.booms.is_empty()
+        {
+            let i = path.booms.partition_point(|&at| at <= sample);
+            if i > 0 {
+                let elapsed = (sample - path.booms[i - 1]) as f64 / self.sr;
+                if elapsed < BOOM_S {
+                    let ramp = elapsed.min(BOOM_S - elapsed).min(0.001) * 1000.;
+                    let pulse = gain * ramp * (1. - 2. * elapsed / BOOM_S);
+                    for out in &mut y[..ch] {
+                        *out += pulse;
+                    }
+                }
+            }
         }
         if self.air_on {
             for (out, a) in y.iter_mut().zip(&mut self.air) {
@@ -1029,6 +1144,69 @@ mod tests {
         let got: Vec<(&str, f64)> = sc.events.iter().map(|e| (e.name.as_str(), e.t)).collect();
         assert_eq!(got, [("0:hit", 2.5), ("line1", 3.)]);
         assert!(sc.has_events);
+        Ok(())
+    }
+
+    #[test]
+    fn flyby_boom_arrives_at_cone_and_subsonic_stays_quiet() -> R<()> {
+        let mut scene = Scene::parse(&parse(br#"{"shots":[]}"#)?, &mut Notes::default())?;
+        let c = 343.;
+        let sr = 8000.;
+        for mach in [0.8, 1., 2.] {
+            let path = (0..9)
+                .map(|k| V(c * mach * (k as f64 - 4.), c, 0.))
+                .collect();
+            scene.trajs = vec![Some(Traj {
+                t0: 0.,
+                fps: 1.,
+                cam_pos: vec![V::default(); 9],
+                cam_target: vec![V(1., 0., 0.); 9],
+                cam_up: vec![V::Y; 9],
+                cuts: vec![],
+                actors: vec![("plane".into(), path, vec![0.; 9])],
+            })];
+            let space = Space::parse(&J::Null, "space", sr)?;
+            let path = scene.follow("plane", &space, true, sr, 64000);
+            if mach <= 1. {
+                assert!(path.booms.is_empty());
+                continue;
+            }
+            let at = ((4. + 3f64.sqrt() / 2.) * sr).round() as usize;
+            assert_eq!(path.booms, [at]);
+            let mut ear = Ear::new(&Place::Follow, &scene, &space, Some(&path), 1, sr);
+            assert_eq!(ear.tick([0.; 2], 1, at - 1, 1.).0[0], 0.);
+            assert!(ear.tick([0.; 2], 1, at + 10, 1.).0[0] > 0.);
+            assert!(
+                scene
+                    .follow("plane", &space, false, sr, 64000)
+                    .booms
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_sources_obey_propagation_delay_across_mach_one() -> R<()> {
+        let mut scene = Scene::parse(&parse(br#"{"shots":[]}"#)?, &mut Notes::default())?;
+        let c = 343.;
+        for mach in [-0.8, 0.99, 1., 1.2] {
+            let path = (0..9)
+                .map(|k| V(c * (0.5 + mach * (k as f64 - 6.)), 0., 0.))
+                .collect();
+            scene.trajs = vec![Some(Traj {
+                t0: 0.,
+                fps: 1.,
+                cam_pos: vec![V::default(); 9],
+                cam_target: vec![V(1., 0., 0.); 9],
+                cam_up: vec![V::Y; 9],
+                cuts: vec![],
+                actors: vec![("plane".into(), path, vec![0.; 9])],
+            })];
+            let g = scene.heard("plane", 6., c).unwrap();
+            assert!((g.tau - 0.5 / (1. + mach)).abs() < 1e-8);
+            assert!((g.dist / c - g.tau).abs() < 1e-8);
+        }
         Ok(())
     }
 

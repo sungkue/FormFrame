@@ -52,9 +52,6 @@ fn hero(dir: &Path) {
 
 const STILL: &str = r#"{"op":"shot","model":"hero.gltf","clip":"Action","frame":3,"width":64,"height":64,"renderer":"cpu","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40},"output":"still.png"}"#;
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 /// Old request unchanged: a job with no time expression, mark or bind gets no `marks`, no
 /// `adjusted`, and the same pixels and at least the same result keys as the pre-wave build.
 #[test]
@@ -70,11 +67,13 @@ fn a_job_without_expressions_runs_as_before() {
     // a plain dry run stays plan-only
     assert_eq!(plan.get("result").get("preview"), &Val::Null, "{plan:?}");
 
-    let base = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    if !Path::new(&base).is_file() {
+    let Some(base) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let base_dir = TempDir::new("r2_08_plain_base");
     hero(base_dir.path());
     let (ok, old) = submit(&base, base_dir.path(), STILL, false);

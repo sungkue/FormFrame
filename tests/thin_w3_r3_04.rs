@@ -37,8 +37,6 @@ fn submit(exe: &str, dir: &Path, job: &str) -> Val {
 /// CPU still with sparks in front of the actor: the sprite path that now counts fragments.
 const STILL: &str = r#"{"op":"shot","model":"hero.gltf","clip":"Action","frame":6,"width":96,"height":64,"renderer":"cpu","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40},"vfx_particles":[{"kind":"sparks","pos":[0,1,0.5],"t0":0,"count":40,"speed":2,"life_s":0.5,"seed":3}],"output":"still.png"}"#;
 
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 #[test]
 fn old_cpu_still_with_sprites_is_unchanged() {
     let dir = TempDir::new("r3_04_old");
@@ -47,11 +45,13 @@ fn old_cpu_still_with_sprites_is_unchanged() {
     for key in ["ui", "vfx_effects", "screen_shaders"] {
         assert_eq!(reply.get("result").get(key), &Val::Null, "result.{key}");
     }
-    let base = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    if !Path::new(&base).is_file() {
+    let Some(base) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let base_dir = TempDir::new("r3_04_old_base");
     build_action_gltf(base_dir.path(), "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
     submit(&base, base_dir.path(), STILL);

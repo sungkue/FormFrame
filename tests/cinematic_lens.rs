@@ -63,13 +63,13 @@ fn cine_presets_and_lens_motion_blur_cut_reset() {
     // Motion blur pan + hard step cut verification
     let seq_mb = tmp.path().join("seq_mb");
     let seq_no = tmp.path().join("seq_no");
-    let make_pan_job = |out_dir: &Path, mb: &str| {
+    let make_pan_job = |out_dir: &Path, mb: &str, start: usize| {
         format!(
             r#"{{
                 "op":"shot",
                 "model":"{model_s}",
                 "format":"png_seq",
-                "start_frame":0,
+                "start_frame":{start},
                 "end_frame":3,
                 "width":160,
                 "height":96,
@@ -88,11 +88,9 @@ fn cine_presets_and_lens_motion_blur_cut_reset() {
         )
     };
 
-    run_json(&make_pan_job(
-        &seq_mb,
-        r#"{"motion_blur":{"shutter":1.5,"samples":16,"max_px":48}}"#,
-    ));
-    run_json(&make_pan_job(&seq_no, r#"{}"#));
+    let blur = r#"{"motion_blur":{"shutter":1.5,"samples":16,"max_px":48}}"#;
+    run_json(&make_pan_job(&seq_mb, blur, 0));
+    run_json(&make_pan_job(&seq_no, r#"{}"#, 0));
 
     // Frame 0 has no previous frame -> identical with/without motion blur
     assert_eq!(
@@ -121,6 +119,29 @@ fn cine_presets_and_lens_motion_blur_cut_reset() {
         decode_png_rgb24(&seq_no.join("rgb_0003.png")),
         "hard camera cut must reset motion blur"
     );
+    for start in [1, 3] {
+        let slice = tmp.path().join(format!("from_{start}"));
+        let result = run_json(&make_pan_job(&slice, blur, start));
+        assert!(result.contains("motion_blur_cut_frames"));
+        assert!(!slice.join(format!("rgb_{:04}.png", start - 1)).exists());
+        for f in start..=3 {
+            let name = format!("rgb_{f:04}.png");
+            assert_eq!(
+                decode_png_rgb24(&slice.join(&name)),
+                decode_png_rgb24(&seq_mb.join(&name)),
+                "motion blur at frame {f} differs when starting at {start}"
+            );
+        }
+    }
+    // The camera has no direction before the requested interval.
+    let single = tmp.path().join("valid_frame.png");
+    run_json(&format!(
+        r#"{{"op":"shot","model":"{model_s}","frame":1,"width":80,"height":64,
+             "camera_keys":[{{"frame":0,"pos":[0,0,0],"target":[0,0,0]}},{{"frame":1,"pos":[0,1,4]}}],
+             "lens":{blur},"output":"{}"}}"#,
+        single.to_string_lossy().replace('\\', "\\\\")
+    ));
+    assert!(single.exists());
 }
 
 #[test]
@@ -343,7 +364,7 @@ fn actor_velocity_motion_blur_stationary_camera_and_cpu_gpu_parity() {
         "CPU actor_velocity:true expected pronounced motion blur on fast-moving actor, MAE={diff_cpu:.3}"
     );
 
-    // Single-frame render ("frame": 2) uses stationary-camera fallback and still blurs the moving actor
+    // Single-frame render ("frame": 2) still blurs the moving actor.
     let single_p = tmp.path().join("single_f2_cpu.png");
     run_json(&format!(
         r#"{{

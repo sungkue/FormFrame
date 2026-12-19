@@ -204,7 +204,11 @@ fn dir_from_angles(yaw_rad: f64, pitch_rad: f64) -> V {
 fn angles_from_offset(offset: V) -> (f64, f64, f64) {
     let d = offset.len().max(1e-6);
     let u = offset * (1.0 / d);
-    let pitch = u.1.clamp(-0.999999, 0.999999).asin();
+    let pitch = if u.1.abs() > 0.999999 {
+        offset.1.atan2(offset.0.hypot(offset.2))
+    } else {
+        u.1.asin()
+    };
     let yaw = u.0.atan2(u.2);
     (yaw.to_degrees(), pitch.to_degrees(), d)
 }
@@ -382,7 +386,13 @@ impl<'j> CameraState<'j> {
     }
 
     /// `self` with the fields `key` names. `shot_size` first resets target, eye and fov to its framing.
-    fn apply(mut self, key: &'j J, subject: &SubjectFrame, aspect: f64) -> R<Self> {
+    fn apply(
+        mut self,
+        key: &'j J,
+        subject: &SubjectFrame,
+        aspect: f64,
+        point: &mut impl FnMut(&J, &str) -> R<V>,
+    ) -> R<Self> {
         let previous_side = self.shoulder_side;
         self.shoulder_side = key["shoulder_side"].s().unwrap_or(previous_side);
         let preset = key["shot_size"].s().ok();
@@ -422,10 +432,10 @@ impl<'j> CameraState<'j> {
         }
         let previous_target = self.target;
         if key["target"] != J::Null {
-            self.target = key["target"].numbers::<3>()?.into();
+            self.target = point(&key["target"], "camera.target")?;
         }
         if key["pos"] != J::Null {
-            self.eye = Eye::At(key["pos"].numbers::<3>()?.into());
+            self.eye = Eye::At(point(&key["pos"], "camera.pos")?);
             self.shoulder_orbit = None;
         } else if ["yaw_deg", "pitch_deg", "distance"]
             .iter()
@@ -530,6 +540,22 @@ pub(crate) fn evaluate_camera(
     auto: Option<&Framing>,
     moves: &[CameraMove],
 ) -> R<View> {
+    evaluate_posed_camera(j, frame, fps, subject, follow, w, h, auto, moves, &|_| None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_posed_camera(
+    j: &J,
+    frame: f64,
+    fps: f64,
+    subject: &SubjectFrame,
+    follow: V,
+    w: usize,
+    h: usize,
+    auto: Option<&Framing>,
+    moves: &[CameraMove],
+    pose: &dyn Fn(usize) -> Option<(crate::model::World, M)>,
+) -> R<View> {
     let keys = j["camera_keys"].list()?;
     let cam = &j["camera"];
     let aspect = (w.max(1) as f64) / (h.max(1) as f64);
@@ -563,7 +589,25 @@ pub(crate) fn evaluate_camera(
         start.fov = fr.fov_deg;
         start.screen_offset = fr.screen_offset;
     }
-    let start = start.apply(cam, subject, aspect)?;
+    // Both ends of a key span follow the current actor pose. Frozen binds already arrived as arrays.
+    let mut poses = std::collections::BTreeMap::new();
+    let mut point = |value: &J, field: &str| -> R<V> {
+        match crate::bind::parse_pos(value, field)? {
+            crate::bind::Pos::At(p) => Ok(p),
+            crate::bind::Pos::Bound(b) => {
+                let (world, place) = poses
+                    .entry(b.actor)
+                    .or_insert_with(|| pose(b.actor))
+                    .as_ref()
+                    .ok_or_else(|| format!("{field}: no actor {}", b.actor))?;
+                if b.bone.is_some_and(|i| i >= world.len()) {
+                    return fail(&format!("{field}: bone out of range for actor {}", b.actor));
+                }
+                Ok(crate::bind::point(&b, world, *place, None))
+            }
+        }
+    };
+    let start = start.apply(cam, subject, aspect, &mut point)?;
     let now = if keys.is_empty() {
         start
     } else {
@@ -571,10 +615,10 @@ pub(crate) fn evaluate_camera(
         let (ia, ib) = (next.saturating_sub(1), next.min(keys.len() - 1));
         let mut a = start;
         for key in &keys[..=ia] {
-            a = a.apply(key, subject, aspect)?;
+            a = a.apply(key, subject, aspect, &mut point)?;
         }
         let b = if ib > ia {
-            a.apply(&keys[ib], subject, aspect)?
+            a.apply(&keys[ib], subject, aspect, &mut point)?
         } else {
             a
         };
@@ -672,6 +716,9 @@ pub(crate) fn evaluate_camera(
             target = target - shift;
             if projection == "ortho" {
                 eye = eye - shift;
+            } else {
+                // Rotate the whole basis so a diagonal shift preserves both NDC coordinates.
+                up = Q::arc(back0, eye - target).rot(up0);
             }
         }
     }
@@ -786,6 +833,7 @@ pub(crate) fn evaluate_camera(
     .fit_depth(subject.center, subject.radius, 0.0))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn camera(
     j: &J,
@@ -1378,8 +1426,9 @@ mod tests {
             br#"{
               "camera": {
                 "target": [0, 1, 0],
+                "fov_deg": 90,
                 "orbit_arc": {"yaw_start_deg": -60, "yaw_end_deg": 120, "pitch_deg": 10, "distance": 4.0, "start_frame": 0, "end_frame": 30},
-                "screen_offset": [0.33, -0.15]
+                "screen_offset": [0.8, -0.8]
               }
             }"#,
         )?;
@@ -1403,11 +1452,11 @@ mod tests {
             let ndc_x = 2.0 * px.0 / 320.0 - 1.0;
             let ndc_y = 1.0 - 2.0 * px.1 / 240.0;
             assert!(
-                (ndc_x - 0.33).abs() < 0.02,
+                (ndc_x - 0.8).abs() < 1e-10,
                 "screen_offset x mismatch: {ndc_x}"
             );
             assert!(
-                (ndc_y + 0.15).abs() < 0.02,
+                (ndc_y + 0.8).abs() < 1e-10,
                 "screen_offset y mismatch: {ndc_y}"
             );
         }

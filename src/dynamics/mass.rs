@@ -259,6 +259,7 @@ impl MassOptions {
 }
 
 // Validate winding locally and label disconnected shells during the same edge scan.
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 fn closed_shells(triangles: &[[usize; 3]], n: usize) -> Option<Vec<usize>> {
     if triangles.is_empty() || triangles.len() % 2 != 0 || n > 1 << 31 {
         return None;

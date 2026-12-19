@@ -1,3 +1,9 @@
+#![allow(
+    clippy::let_and_return,
+    clippy::needless_range_loop,
+    clippy::needless_borrow,
+    clippy::cloned_ref_to_slice_refs
+)]
 //! `locomotion` (clip-edit base-pose source and shot actor field): planted gait, COM, turns, actions and
 //! their measurements. Expected values come from the stated physics (Froude similarity, centripetal
 //! acceleration, ballistic flight) and from the rig's own rest geometry, never from a previous run.

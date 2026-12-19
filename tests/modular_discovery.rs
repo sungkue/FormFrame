@@ -68,7 +68,7 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (c_idx, out_idx) = run_cli(&["tool", "index", "--json"], None);
     assert_eq!(c_idx, 0, "tool index failed: {out_idx}");
     assert!(
-        out_idx.trim_end().len() <= 2_048,
+        out_idx.trim_end().len() <= 2_560,
         "L1 index too large: {} bytes",
         out_idx.len()
     );

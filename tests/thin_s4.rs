@@ -1,3 +1,4 @@
+#![allow(clippy::explicit_auto_deref)]
 mod common;
 use common::{
     TempDir,

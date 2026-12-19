@@ -14,6 +14,8 @@ pub struct Trajectory6Dof {
     pub t0: f64,
     pub duration_s: f64,
     pub samples: Vec<(f64, Tr)>,
+    // Intermediate RK4 orientations where one arc would miss a turn or a change of rate.
+    turns: Vec<(f64, Q)>,
     pub bounds_min: V,
     pub bounds_max: V,
     pub report: J,
@@ -46,9 +48,27 @@ impl Trajectory6Dof {
         let (t1, b) = self.samples[i];
         let span = (t1 - t0).max(1e-12);
         let u = ((tc - t0) / span).clamp(0.0, 1.0);
+        let q = if self.turns.is_empty() {
+            a.q.slerp(b.q, u)
+        } else {
+            let (left, right) = self
+                .turns
+                .split_at(self.turns.partition_point(|(t, _)| *t <= tc));
+            let (ta, qa) = left
+                .last()
+                .copied()
+                .filter(|(t, _)| *t > t0)
+                .unwrap_or((t0, a.q));
+            let (tb, qb) = right
+                .first()
+                .copied()
+                .filter(|(t, _)| *t < t1)
+                .unwrap_or((t1, b.q));
+            qa.slerp(qb, (tc - ta) / (tb - ta))
+        };
         Tr {
             t: a.t.lerp(b.t, u),
-            q: a.q.slerp(b.q, u),
+            q,
             s: a.s.lerp(b.s, u),
         }
     }
@@ -1291,10 +1311,14 @@ fn eval_sample(
     )
 }
 
+// For constant angular acceleration the largest error of a linear angle between two
+// samples is |Δω| Δt / 8. Aim for half the 0.1° resolution of the sample command.
+const TURN_BEND: f64 = 8. * 0.05f64.to_radians();
+
 /// RK4 sub-steps per DT step so that h·λ <= 1 for the stiffest aero rate λ at this state: the
 /// drag/lift rate ρ·|v|·A·(cd + cl)/m (a light plate's drag time constant is shorter than DT) and the
 /// pitch/yaw spring sqrt(q̄·A·|cm|/I). Explicit RK4 diverges past h·λ ≈ 2.8.
-fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
+fn substeps(cfg: &SolverConfig, st: &State6, domega: V, h: f64) -> usize {
     const MAX: f64 = 4096.0;
     let rho = atmo_density(cfg, st.pos);
     let a = &cfg.aero;
@@ -1309,9 +1333,25 @@ fn substeps(cfg: &SolverConfig, st: &State6) -> usize {
     let rot = (q * a.cm_alpha.abs() / about(cfg.axes.right))
         .max(q * a.cn_beta.abs() / about(cfg.axes.up))
         .sqrt();
+    // Include acceleration from rest. A 10° RK4 turn loses less than 2e-6° at constant spin.
+    let end = st.omega + domega * h;
+    let spin = st.omega.dot(st.omega).max(end.dot(end)).sqrt() * h / 10f64.to_radians();
+    let mut n = (lin.max(rot) * DT).max(spin);
+    let bend = domega.len() * h * h / TURN_BEND;
+    if bend > 1. {
+        // Include the midpoint even when the endpoints coincide after reversing.
+        n = 2. * (n.max(bend.sqrt()) * 0.5).ceil();
+    }
     // NaN (a diverged state) takes one step and is reported below
-    ((lin.max(rot) * DT).ceil().clamp(1.0, MAX) as usize).max(1)
+    (n.ceil().clamp(1.0, MAX) as usize).max(1)
 }
+
+fn turn_budget(samples: usize) -> usize {
+    crate::system::mem_budget_bytes().saturating_sub(samples * size_of::<(f64, Tr)>())
+        / size_of::<(f64, Q)>()
+}
+
+const TURN_BUDGET_ERROR: &str = "6dof track and intermediate orientations exceed the working-memory budget; shorten duration_s or raise --mem-mb";
 
 // Save the state immediately before a fixed step, including the running QA
 // statistics. A displayed pose alone cannot reproduce later contact events.
@@ -1429,11 +1469,15 @@ pub fn solve(j: &J, qa_fps: f64, fallback_duration_s: f64) -> R<Trajectory6Dof> 
                 + k.commands.iter().map(|(_, s)| s.capacity()).sum::<usize>()
                 + b.checkpoints.capacity() * size_of::<Checkpoint>()
                 + b.trajectory.samples.capacity() * size_of::<(f64, Tr)>()
+                + b.trajectory.turns.capacity() * size_of::<(f64, Q)>()
                 + b.trajectory.report.footprint()
                 + b.trajectory.bodies.capacity() * size_of::<BodyPass>()
         },
     )?;
     crate::system::cache_event(if hit { "motion6_hit" } else { "motion6_miss" });
+    if bake.trajectory.turns.len() > turn_budget(bake.trajectory.samples.len()) {
+        return fail(TURN_BUDGET_ERROR);
+    }
     Ok(bake.trajectory.clone())
 }
 
@@ -1448,9 +1492,18 @@ fn integrate(
 ) -> R<Trajectory6Dof> {
     let steps = (cfg.duration_s / DT).ceil().max(1.0) as usize;
     let mut samples = Vec::with_capacity(steps + 1);
+    let mut turns = Vec::new();
+    let max_turns = turn_budget(steps + 1);
     let initial = cfg.initial;
     let cp = if let Some((old, n)) = resume {
         crate::system::cache_event("motion6_resume");
+        let end = (n * INTERVAL) as f64 * DT;
+        let old_turns = &old.trajectory.turns;
+        let keep = old_turns.partition_point(|(t, _)| *t < end);
+        if keep > max_turns {
+            return fail(TURN_BUDGET_ERROR);
+        }
+        turns = old_turns[..keep].to_vec();
         samples.extend_from_slice(&old.trajectory.samples[..n * INTERVAL]);
         checkpoints.extend_from_slice(&old.checkpoints[..n - 1]);
         old.checkpoints[n - 1]
@@ -1535,8 +1588,10 @@ fn integrate(
         if h <= 1e-12 {
             break;
         }
-        let n = substeps(cfg, &state);
+        let n = substeps(cfg, &state, k1.domega, h);
         let h = h / n as f64;
+        let mut anchor = state;
+        let mut anchor_t = t;
         for i in 0..n {
             let t = t + i as f64 * h;
             let k1 = if i == 0 {
@@ -1551,6 +1606,7 @@ fn integrate(
             let s4 = State6::step_combine(state, k3, h);
             let (k4, _, _) = eval_derivs(cfg, s4, t + h);
 
+            let previous = state;
             state = State6 {
                 pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
                 vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
@@ -1565,6 +1621,26 @@ fn integrate(
                     + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
                     .max(cfg.dry_mass),
             };
+            // Store the preceding RK4 pose before a half-turn or a rate change that
+            // would be lost by SLERP. Constant spin still needs only the half-turn split.
+            if anchor.q.dot(state.q) <= 0.
+                || (i > 0 && (state.omega - anchor.omega).len() * (t + h - anchor_t) > TURN_BEND)
+            {
+                if previous.q.dot(state.q) <= 0. {
+                    return fail(&format!(
+                        "6dof rotation reaches a half-turn in one RK4 substep at t = {t} s"
+                    ));
+                }
+                if turns.len() == turns.capacity() {
+                    if turns.len() == max_turns {
+                        return fail(TURN_BUDGET_ERROR);
+                    }
+                    turns.reserve_exact(turns.len().max(4).min(max_turns - turns.len()));
+                }
+                turns.push((t, previous.q));
+                anchor = previous;
+                anchor_t = t;
+            }
         }
     }
 
@@ -1597,6 +1673,16 @@ fn integrate(
     let bodies: Vec<(V, f64)> = cfg.bodies.iter().map(|b| (b.pos, b.radius)).collect();
     let passes = body_passes(samples.iter().map(|(t, tr)| (*t, tr.t)), &bodies);
 
+    let mut ticks = samples.iter().map(|(t, tr)| (*t, tr.q)).peekable();
+    let mut extra = turns.iter().copied().peekable();
+    let attitudes = std::iter::from_fn(|| {
+        let t = ticks.peek()?.0;
+        if extra.peek().is_some_and(|s| s.0 < t) {
+            extra.next()
+        } else {
+            ticks.next()
+        }
+    });
     let mut report = obj([
         ("kind", st(kind)),
         ("duration_s", J::Num(cfg.duration_s)),
@@ -1610,7 +1696,7 @@ fn integrate(
         ("arc_qa", arc.to_json()),
         (
             "attitude",
-            super::attitude(samples.iter().map(|(t, tr)| (t0 + t, tr.q))),
+            super::attitude(attitudes.map(|(t, q)| (t0 + t, q))),
         ),
         (
             "bodies",
@@ -1630,6 +1716,7 @@ fn integrate(
         t0,
         duration_s: cfg.duration_s,
         samples,
+        turns,
         bounds_min: bmin,
         bounds_max: bmax,
         report,
@@ -1649,6 +1736,49 @@ mod tests {
             let peak = traj.report["arc_qa"]["peak_spacing_m"].f()?;
             assert!((peak - 10. / fps).abs() < 1e-8, "{fps}: {peak}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_spin_keeps_its_direction_between_ticks_and_its_reported_rate() -> R<()> {
+        let mut spec = parse(br#"{"t0":0.25,"duration_s":1.603,"rot_deg":[30,0,0]}"#)?;
+        let initial = Q::from_euler_zyx_deg(V(30., 0., 0.));
+        for rate in [
+            480., 14400., 21599., -21600., 21601., -24000., 43200., 86400.,
+        ] {
+            spec["omega_deg_s"] = nums([0., 0., rate]);
+            let track = solve(&spec, 240., 2.)?;
+            assert_eq!(track.samples.len(), 194);
+            assert_eq!(track.turns.is_empty(), rate.abs() <= 21600.);
+            let peak = track.report["attitude"]["peak_rate_deg_s"].f()?;
+            assert!((peak - rate.abs()).abs() <= 1., "{rate}: {peak}");
+            for t in [0., DT / 2., DT * 0.77, 0.501, 1.6, 1.601, 1.603] {
+                let actual = track.sample(track.t0 + t).q;
+                let expected = initial * Q::from_euler_zyx_deg(V(0., 0., rate * t));
+                let err = angle_deg(actual.rot(V::Y), expected.rot(V::Y));
+                assert!(err < 0.03, "{rate} deg/s at {t}: {err}°");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_spin_reversing_within_one_tick_keeps_its_peak_and_interior_poses() -> R<()> {
+        let spec = parse(
+            br#"{"inertia":[1,1,1],"omega_deg_s":[0,0,36000],
+            "commands":[{"t":0,"torque_local":[0,0,-150796.44737231007]}]}"#,
+        )?;
+        let track = solve(&spec, 240., DT)?;
+        assert_eq!(track.samples.len(), 2);
+        assert!((1..=40).contains(&track.turns.len()));
+        for u in [0., 0.23, 0.5, 0.77, 1.] {
+            let expected = Q::from_euler_zyx_deg(V(0., 0., 300. * u * (1. - u)));
+            let err = angle_deg(track.sample(DT * u).q.rot(V::Y), expected.rot(V::Y));
+            assert!(err < 0.05, "u={u}: {err}°");
+        }
+        // The report measures a finite interval, just below the instantaneous 36000°/s.
+        let peak = track.report["attitude"]["peak_rate_deg_s"].f()?;
+        assert!((35000. ..=36000.).contains(&peak), "{peak}");
         Ok(())
     }
 
@@ -1678,7 +1808,7 @@ mod tests {
 
     #[test]
     fn late_edit_restores_motion_and_qa_from_a_common_checkpoint() -> R<()> {
-        let mut spec = parse(br#"{"kind":"free_6dof","duration_s":3.12,"commands":[{"t":0},{"t":1.5},{"t":2.9,"force_world":[0,4,0]}]}"#)?;
+        let mut spec = parse(br#"{"kind":"free_6dof","duration_s":3.12,"omega_deg_s":[0,0,24000],"commands":[{"t":0},{"t":1.5},{"t":2.9,"force_world":[0,4,0]}]}"#)?;
         let mut cfg = build_config(&spec, 1.)?;
         let old_key = SolveKey::new(&mut cfg, "free_6dof", 0., 24.);
         let mut checkpoints = Vec::new();
@@ -1704,6 +1834,8 @@ mod tests {
         )?;
         let cold = integrate(&cfg, "free_6dof", 24., 0., None, &mut Vec::new(), false)?;
         assert_eq!(resumed.report, cold.report);
+        assert!(!resumed.turns.is_empty());
+        assert_eq!(format!("{:?}", resumed.turns), format!("{:?}", cold.turns));
         assert_eq!(
             format!("{:?}", resumed.samples),
             format!("{:?}", cold.samples)
@@ -2046,6 +2178,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::err_expect)]
     fn fields_the_kind_does_not_read_are_rejected() -> R<()> {
         for (json, needle) in [
             (
@@ -2079,6 +2212,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::err_expect)]
     fn duration_is_limited_by_working_memory_not_a_fixed_cap() -> R<()> {
         assert!(build_config(&parse(br#"{"duration_s": 601}"#)?, 4.0).is_ok());
         let e = build_config(&parse(br#"{"duration_s": 1000000000}"#)?, 4.0)

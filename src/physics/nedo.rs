@@ -362,6 +362,7 @@ mod tests {
 }
 
 #[test]
+#[allow(clippy::manual_is_multiple_of)]
 fn cloth_seams_ignore_panel_index_order() {
     // Two separate three-row panels per variant, no rig weights: top edge must be the seam,
     // and mask[0] must become the normalized top-edge fraction (0, 0.5, 1) per panel.

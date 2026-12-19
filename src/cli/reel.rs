@@ -135,7 +135,7 @@ pub(super) fn report(args: &[String], ffmpeg: &Path) -> R<J> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("could not start FFmpeg ({}): {e}", ffmpeg.display()))?;
+        .map_err(|e| crate::media::launch_error(format!("{}: {e}", ffmpeg.display())))?;
     let decoded = measure(
         BufReader::new(child.stdout.take().ok_or("ffmpeg output")?),
         &q,
@@ -146,7 +146,7 @@ pub(super) fn report(args: &[String], ffmpeg: &Path) -> R<J> {
     let status = child.wait()?;
     let result = decoded?;
     if !status.success() {
-        return fail("ffmpeg reel decode failed");
+        return crate::fail_hint("ffmpeg reel decode failed", crate::media::FF_HINT);
     }
     Ok(result)
 }

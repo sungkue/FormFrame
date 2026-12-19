@@ -1,17 +1,10 @@
-#[path = "../src/json.rs"]
-pub mod json;
+#[path = "../src/media/diagnostic.rs"]
+mod media;
 #[path = "../src/cli/reel.rs"]
 mod reel;
 
-use formframe::system;
-use json::{J, num, obj, st};
+use formframe::{HintError, J, R, fail, fail_hint, num, obj, st, system};
 use std::{env, path::Path, process::ExitCode};
-
-type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-fn fail<T>(s: &str) -> R<T> {
-    Err(s.into())
-}
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).filter(|s| s != "--json").collect();
@@ -28,7 +21,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            println!("{}", obj([("error", st(&e.to_string()))]).dump());
+            let mut reply = obj([("error", st(&e.to_string()))]);
+            if let Some(error) = e.downcast_ref::<HintError>() {
+                reply["hint"] = st(&error.hint);
+            }
+            println!("{}", reply.dump());
             ExitCode::FAILURE
         }
     }

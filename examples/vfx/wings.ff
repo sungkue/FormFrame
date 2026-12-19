@@ -1,0 +1,73 @@
+camera = dict(pos=[0, 0, 6], target=[0, 0, 0], projection="ortho", ortho_scale=4)
+sky = dict(top=[4, 7, 20], horizon=[17, 24, 45], bottom=[4, 6, 16], horizon_y=.42)
+
+blue = [.14, .25, 1.]
+gold = [1., .55, .136]
+ice = [.29, .88, 1.]
+dest = [0, -.48, 0]
+hit = .75
+
+def ray(p, b, t, life, col, w, power):
+    return dict(kind="bolt", pos=p, target=b, t0=t, life_s=life, blend="add", jitter=0,
+                size=[w, .001], branches=0, color=[col, col], intensity=power,
+                alpha_keys=[[0,0],[.09,1],[1,0]])
+
+def wing(x, y, z, g, start, col, w, r, gain):
+    life = hit-start
+    dx = -x/life
+    # The solver applies gravity before each 1/120 s position step.
+    dy = (-.48-y)/life - .5*g*(life+1/120)
+    dz = -z/life
+    return dict(kind="embers", seed=8, count=1, pos=[x,y,z], spread_deg=0,
+                speed=sqrt(dx*dx+dy*dy+dz*dz), speed_jitter=[1,1], dir=[dx,dy,dz],
+                gravity=g, drag=0, t0=start, life_s=life, size=[r,r*.58], blend="add",
+                color=[col,col], intensity=gain, alpha_keys=[[0,0],[.14,1],[.955,1],[1,0]],
+                trail=dict(width_m=w, length_s=.55, alpha_power=.38))
+
+layers = []
+for side in [-1,1]:
+    for i in range(6):
+        start = .055 + i*.035
+        g = -17-1.42*i
+        x = side*(2.87-.23*i)
+        y = 1.10-.35*i
+        z = .22*sin(i)
+        col = ice if i==0 else gold if i==3 else blue
+        layers += [wing(x,y,z,g,start,col,.041 if i==0 else .025,.14 if i==0 else .087,1.04),
+                   wing(x,y,z,g,start,blue,.19 if i==0 else .116,.26,.095)]
+    for i in range(18):
+        u = i/17
+        y = .96-u*1.98+.14*sin(i*3+1.1)
+        layers += [wing(side*(2.85-u*1.22+.31*cos(i*1.1)),y,.35,-16.4-i*.36,.04+u*.176,
+                        gold if i%3==0 else ice,.011 if i%2==0 else .017,.05,.71)]
+    for i in range(12):
+        u = i/11
+        layers += [wing(side*(2.71-u*.89),1.10-u*2.31,-.02,-18.1-7.7*u,.067+u*.17,
+                        blue,.023,.059,.49)]
+    layers += [dict(kind="embers", pos=[side*1.67,.52,0], t0=.11, t1=.58,
+                    spawn=dict(shape="box",half=[.92,.82,.12]), count=83, seed=41,
+                    speed=.41, dir=[-side,-.51,0], spread_deg=49, gravity=-1.5, life_s=.55,
+                    size_keys=[[0,0],[.29,.016],[1,.001]], size_jitter=.7, blend="add",
+                    color=[gold,blue], intensity=1.05)]
+for i in range(8):
+    a = tau*i/8+.17
+    for d in [1.,.65,.34]:
+        r = d*(1.05 if i%2==0 else .45)
+        layers += [ray(dest,[r*cos(a),-.48+r*sin(a),0],hit-.109,.34,gold,.009/d,1.22-d)]
+for col,r,g in [[blue,.91,.073],[blue,.63,.12],[ice,.32,.52],[gold,.16,1.42]]:
+    layers += [dict(kind="embers", pos=dest, count=1, speed=0, gravity=0, t0=hit-.19, life_s=.66,
+                    size_keys=[[0,.05],[.28,r],[1,r*.42]], alpha_keys=[[0,0],[.28,1],[1,0]],
+                    color=[col,col], blend="add", intensity=g)]
+layers += [dict(kind="ring", normal=[0,1,.34], pos=dest, t0=hit-.03, life_s=.64,
+                color=[ice,blue], size=[.10,2.24], intensity=.54, blend="add"),
+           dict(kind="sparks", pos=dest, t0=hit-.02, seed=92, count=102, life_s=.58,
+                dir=[0,1,0], speed=5.85, spread_deg=79, gravity=-5, drag=2.1, tail_fade=.92,
+                size=[.022,0], streak_length=.023, color=[gold,blue], blend="add", intensity=1.55)]
+for i in range(2):
+    layers += [dict(kind="embers", pos=dest, t0=hit, seed=77+i, count=37, life_s=.61,
+                    dir=[0,1,0], gravity=-7, drag=2.25, spread_deg=85, speed=5.18,
+                    size=[.022,.004], color=[gold if i==0 else ice,blue], blend="add", intensity=1.7,
+                    trail=dict(width_m=.012, length_s=.13))]
+shot(output="wings", format="png_seq", width=1280, height=720, fps=60, start_frame=0, end_frame=89,
+     renderer="cpu", ssaa=2, bloom=dict(threshold=.36, radius=12, intensity=.48), camera=camera, background=sky, floor=False, vfx_particles=layers,
+     frames_report=dict(rows=1, frames=[0,12,24,34,41,45,51,65,89], sheet=dict(cols=3, width=1440)))

@@ -293,6 +293,9 @@ impl Physics {
         self.driver.clear();
         self.driver.push(t.to_bits());
         self.driver.extend(wind.a().map(f64::to_bits));
+        // Equal world probes can have different model-space displacement limits.
+        self.driver
+            .extend(p.0.into_iter().flat_map(V::a).map(f64::to_bits));
         for c in &self.chains {
             self.driver
                 .extend(p.pt(w[c.anchor].pt(c.probe)).a().map(f64::to_bits));
@@ -529,6 +532,7 @@ impl Physics {
     fn integrate(&mut self, t: f64, w: &World, p: M, wind: V) {
         self.state.u.clear();
         let mut held = Held::default();
+        let can_unplace = invertible(p);
         for c in &mut self.chains {
             let probe = p.pt(w[c.anchor].pt(c.probe));
             let delta = c.prev.map(|v| probe - v);
@@ -553,9 +557,11 @@ impl Physics {
                         c.inertia * (1. + i * 0.28),
                     );
                     let max = c.leaf * (1.8 + i * 0.4);
-                    if s.u.len() > max {
+                    let offset = if can_unplace { p.inv_dir(s.u) } else { s.u };
+                    let length = offset.len();
+                    if length > max {
                         held.capped = true;
-                        s.u = cap(s.u, max);
+                        s.u = s.u * (max / length);
                         s.du = s.du * 0.5;
                     }
                 } else {
@@ -595,7 +601,7 @@ impl Physics {
                 let axis = if let Some(next) = c.links.get(i + 1) {
                     p.dir(w[next.id].1 - origin)
                 } else {
-                    p.dir(w[l.id].dir(V::Y)).unit() * c.leaf
+                    p.dir(w[l.id].dir(V::Y).unit() * c.leaf)
                 };
                 let u = *shifts.next().unwrap();
                 if axis.len() < 1e-8 || u.len() < 1e-12 {
@@ -965,9 +971,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn secondary_checkpoints_follow_pose_and_air_edits_bit_exactly() -> R<()> {
-        let m = Model {
+    fn chain_fixture() -> R<Model> {
+        Ok(Model {
             deps: vec![],
             doc: parse(br#"{"materials":[{"name":"silk"}]}"#)?,
             bin: vec![],
@@ -984,7 +989,40 @@ mod tests {
                 };
                 5
             ],
-        };
+        })
+    }
+
+    #[test]
+    fn spring_leaf_and_displacement_cap_use_model_units() -> R<()> {
+        let m = chain_fixture()?;
+        let spec = parse(
+            br#"{"spring_chains":[{"bones":["forearm.L"],"leaf_len":0.02,"inertia":2,"max_bend_deg":180}]}"#,
+        )?;
+        // The first two placements have identical probe paths but different offset limits.
+        for s in [V(0.5, 0.5, 0.5), V(2., 0.5, 0.5), V(2., 2., 2.)] {
+            let mut solver = Physics::new(&spec, &m)?;
+            let mut w = m.world(&m.rest);
+            let mut p = Tr {
+                s,
+                q: Q::from([0., 1., 0., 0.]),
+                ..Tr::default()
+            }
+            .mat();
+            solver.advance(0., &w, p, &m)?;
+            p.1.0 = 0.09;
+            solver.advance(DT, &w, p, &m)?;
+            let u = solver.state.u[0];
+            assert!((p.inv_dir(u).len() - 0.02 * 1.8).abs() < 1e-12);
+            solver.pose(&solver.state, &mut w, p);
+            let forearm = p.dir(w[2].1 - w[1].1);
+            assert!((forearm.unit() - (p.dir(V::Y * 0.02) + u).unit()).len() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_checkpoints_follow_pose_and_air_edits_bit_exactly() -> R<()> {
+        let m = chain_fixture()?;
         let spec = parse(
             br#"{"spring_chains":[{"Bones":["forearm.L","hand.L"],"SwayAmp":0.4,"Seed":76123}]}"#,
         )?;

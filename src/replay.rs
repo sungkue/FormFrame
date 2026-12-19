@@ -1,188 +1,80 @@
-use crate::R;
+use crate::{R, fail, pal::spool};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, Write},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(windows)]
-mod platform {
-    use super::*;
-    use crate::fail;
-    use std::{ffi::c_void, os::windows::fs::OpenOptionsExt};
-    type H = *mut c_void;
-    #[link(name = "cabinet")]
-    unsafe extern "system" {
-        fn CreateCompressor(algorithm: u32, alloc: H, handle: *mut H) -> i32;
-        fn CreateDecompressor(algorithm: u32, alloc: H, handle: *mut H) -> i32;
-        fn Compress(
-            h: H,
-            input: *const u8,
-            n: usize,
-            output: *mut u8,
-            cap: usize,
-            written: *mut usize,
-        ) -> i32;
-        fn Decompress(
-            h: H,
-            input: *const u8,
-            n: usize,
-            output: *mut u8,
-            cap: usize,
-            written: *mut usize,
-        ) -> i32;
-        fn CloseCompressor(h: H) -> i32;
-        fn CloseDecompressor(h: H) -> i32;
-    }
-    pub struct Replay {
-        file: File,
-        enc: H,
-        dec: H,
-        buf: Vec<u8>,
-        pub bytes: u64,
-    }
-    impl Replay {
-        pub fn new() -> R<Self> {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(0x04000000 | 0x08000000)
-                .open(std::env::temp_dir().join(format!(
-                    "formframe-replay-{}-{}.tmp",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                )))?;
-            let mut s = Self {
-                file,
-                enc: std::ptr::null_mut(),
-                dec: std::ptr::null_mut(),
-                buf: vec![],
-                bytes: 0,
-            };
-            unsafe {
-                if CreateCompressor(3, std::ptr::null_mut(), &mut s.enc) == 0
-                    || CreateDecompressor(3, std::ptr::null_mut(), &mut s.dec) == 0
-                {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            }
-            Ok(s)
-        }
-        pub fn store(&mut self, frame: &[u8]) -> R<()> {
-            self.buf.resize(frame.len(), 0);
-            let mut n = 0;
-            let compressed = unsafe {
-                Compress(
-                    self.enc,
-                    frame.as_ptr(),
-                    frame.len(),
-                    self.buf.as_mut_ptr(),
-                    self.buf.len(),
-                    &mut n,
-                )
-            } != 0
-                && n < frame.len();
-            let data = if compressed { &self.buf[..n] } else { frame };
-            self.file
-                .write_all(&(if compressed { n as u32 } else { 0 }).to_le_bytes())?;
-            self.file.write_all(data)?;
-            self.bytes += 4 + data.len() as u64;
-            Ok(())
-        }
-        pub fn rewind(&mut self) -> R<()> {
-            self.file.rewind()?;
-            Ok(())
-        }
-        pub fn next(&mut self, frame: &mut [u8]) -> R<()> {
-            let mut hdr = [0; 4];
-            self.file.read_exact(&mut hdr)?;
-            let n = u32::from_le_bytes(hdr) as usize;
-            if n == 0 {
-                self.file.read_exact(frame)?
-            } else {
-                if n > frame.len() {
-                    return fail("bad replay frame");
-                }
-                self.file.read_exact(&mut self.buf[..n])?;
-                let mut written = 0;
-                if unsafe {
-                    Decompress(
-                        self.dec,
-                        self.buf.as_ptr(),
-                        n,
-                        frame.as_mut_ptr(),
-                        frame.len(),
-                        &mut written,
-                    )
-                } == 0
-                    || written != frame.len()
-                {
-                    return fail("replay decompression failed");
-                }
-            }
-            Ok(())
-        }
-    }
-    impl Drop for Replay {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.enc.is_null() {
-                    CloseCompressor(self.enc);
-                }
-                if !self.dec.is_null() {
-                    CloseDecompressor(self.dec);
-                }
-            }
-        }
-    }
+pub struct Replay {
+    file: File,
+    codec: spool::Codec,
+    buf: Vec<u8>,
+    pub bytes: u64,
 }
 
-#[cfg(unix)]
-mod platform {
-    use super::*;
-    use crate::fail;
-    pub struct Replay {
-        file: File,
-        pub bytes: u64,
+impl Replay {
+    pub fn new() -> R<Self> {
+        Ok(Self {
+            file: spool::open()?,
+            codec: spool::Codec::new()?,
+            buf: Vec::new(),
+            bytes: 0,
+        })
     }
-    impl Replay {
-        pub fn new() -> R<Self> {
-            let path = std::env::temp_dir().join(format!(
-                "formframe-replay-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            let _ = std::fs::remove_file(&path);
-            Ok(Self { file, bytes: 0 })
-        }
-        pub fn store(&mut self, frame: &[u8]) -> R<()> {
-            self.file.write_all(&0u32.to_le_bytes())?;
-            self.file.write_all(frame)?;
-            self.bytes += 4 + frame.len() as u64;
-            Ok(())
-        }
-        pub fn rewind(&mut self) -> R<()> {
-            self.file.rewind()?;
-            Ok(())
-        }
-        pub fn next(&mut self, frame: &mut [u8]) -> R<()> {
-            let mut hdr = [0; 4];
-            self.file.read_exact(&mut hdr)?;
-            if u32::from_le_bytes(hdr) != 0 {
+
+    pub fn store(&mut self, frame: &[u8]) -> R<()> {
+        // A zero header means that the caller's fixed-size frame follows verbatim.
+        let n = self.codec.compress(frame, &mut self.buf);
+        let data = if n == 0 { frame } else { &self.buf[..n] };
+        self.file.write_all(&(n as u32).to_le_bytes())?;
+        self.file.write_all(data)?;
+        self.bytes += 4 + data.len() as u64;
+        Ok(())
+    }
+
+    pub fn rewind(&mut self) -> R<()> {
+        self.file.rewind()?;
+        Ok(())
+    }
+
+    pub fn next(&mut self, frame: &mut [u8]) -> R<()> {
+        let mut hdr = [0; 4];
+        self.file.read_exact(&mut hdr)?;
+        let n = u32::from_le_bytes(hdr) as usize;
+        if n == 0 {
+            self.file.read_exact(frame)?;
+        } else {
+            if n >= frame.len() || n > self.buf.capacity() {
                 return fail("bad replay frame");
             }
-            self.file.read_exact(frame)?;
-            Ok(())
+            self.buf.resize(n, 0);
+            self.file.read_exact(&mut self.buf)?;
+            self.codec.decompress(&self.buf, frame)?;
         }
+        Ok(())
     }
 }
 
-pub use platform::Replay;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_round_trip_and_rewind() -> R<()> {
+        let mut replay = Replay::new()?;
+        let frames = [vec![17; 16384], vec![3, 2, 1]];
+        for frame in &frames {
+            replay.store(frame)?;
+        }
+        assert_eq!(replay.bytes, replay.file.metadata()?.len());
+        for _ in 0..2 {
+            replay.rewind()?;
+            for frame in &frames {
+                let mut restored = vec![0; frame.len()];
+                replay.next(&mut restored)?;
+                assert_eq!(&restored, frame);
+            }
+            assert!(replay.next(&mut [0]).is_err());
+        }
+        Ok(())
+    }
+}

@@ -77,9 +77,6 @@ fn magenta(px: &[[u8; 3]]) -> f64 {
 const FOG: &str = r#","fog":{"color":[255,0,255],"start":0,"end":10,"density":2}"#;
 const BLOOM: &str = r#","bloom":{"threshold":0.6,"intensity":0.5,"radius":6}"#;
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 /// Old request unchanged: CPU fog, bloom and DOF without any new field give the pre-wave bytes.
 #[test]
 fn fog_bloom_dof_shot_without_new_fields_matches_the_baseline() {
@@ -90,11 +87,13 @@ fn fog_bloom_dof_shot_without_new_fields_matches_the_baseline() {
     let dir = TempDir::new("r2_06_old");
     hero(dir.path());
     run(dir.path(), &job);
-    let base = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    if !Path::new(&base).is_file() {
+    let Some(base) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let base_dir = TempDir::new("r2_06_old_base");
     hero(base_dir.path());
     let (ok, old) = submit(&base, base_dir.path(), &job);

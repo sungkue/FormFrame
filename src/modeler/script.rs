@@ -11,6 +11,7 @@ use crate::{J, Q, R, V};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+#[derive(Clone)]
 pub struct ScriptPart {
     pub name: String,
     pub mesh: RawMesh,
@@ -19,6 +20,7 @@ pub struct ScriptPart {
     pub parent_bone: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct ScriptScene {
     pub parts: Vec<ScriptPart>,
     pub materials: BTreeMap<String, ResolvedMaterial>,
@@ -1885,6 +1887,7 @@ impl Env {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_material(
         &mut self,
         requested: &str,
@@ -2071,8 +2074,12 @@ impl Env {
                 let seeded = arg(1, "seed").is_some();
                 if name == "grain_uv" {
                     if seeded {
-                        super::board::wear_edges(&mut m.mesh, seed as u32);
-                        super::board::soften(&mut m.mesh, seed as u32);
+                        let seed = seed as u32;
+                        if super::board::wear_edges(&mut m.mesh, seed)
+                            || super::board::soften(&mut m.mesh, seed)
+                        {
+                            super::board::vary_edges(&mut m.mesh, seed);
+                        }
                     }
                     super::grain_uv::apply(&mut m.mesh);
                     if seeded {
@@ -3214,6 +3221,64 @@ impl Env {
                     *p = *p + shift;
                 }
                 Ok(Value::Mesh(m))
+            }
+            // Tree generators keep two shared prototypes until the final mesh write.
+            // Match scale | rot_z | aim | move exactly, including local UV coordinates.
+            "_sprigs" => {
+                let [Value::Mesh(left), Value::Mesh(right), Value::List(rows)] = a.as_slice()
+                else {
+                    return Err("_sprigs expects two meshes and a list of placements".into());
+                };
+                let mut raw = RawMesh::default();
+                let mut local = Vec::new();
+                let forward = V(0., 0., 1.);
+                for row in rows {
+                    let Value::List(fields) = row else {
+                        return Err("expected sprig placement".into());
+                    };
+                    let [id, scale, roll, dir, at] = fields.as_slice() else {
+                        return Err(
+                            "expected sprig (template, scale, roll, direction, position)".into(),
+                        );
+                    };
+                    let src = match number(id)? {
+                        0. => left,
+                        1. => right,
+                        _ => return Err("sprig template must be 0 or 1".into()),
+                    };
+                    let s = number(scale)?;
+                    if !s.is_finite() || s <= 0. {
+                        return Err("sprig scale must be positive and finite".into());
+                    }
+                    let spin =
+                        super::units::solve_rotation(None, Some([0., 0., number(roll)?]), forward);
+                    let aim = Q::arc(forward, vec3(dir)?);
+                    let offset = vec3(at)?;
+                    let rotate = |v| aim.rot(spin.rot(v));
+                    let base = raw.pos.len() as u32;
+                    raw.pos
+                        .extend(src.mesh.pos.iter().map(|&v| rotate(v * s) + offset));
+                    raw.nrm.extend(
+                        src.mesh
+                            .nrm
+                            .iter()
+                            .map(|v| rotate(V(v.0 / s, v.1 / s, v.2 / s).unit())),
+                    );
+                    local.extend(
+                        live_local(src)
+                            .unwrap_or(&src.mesh.pos)
+                            .iter()
+                            .map(|&v| v * s),
+                    );
+                    raw.uv.extend_from_slice(&src.mesh.uv);
+                    raw.tris
+                        .extend(src.mesh.tris.iter().map(|t| t.map(|i| i + base)));
+                }
+                let Value::Mesh(mut out) = wrap_mesh(raw) else {
+                    unreachable!()
+                };
+                out.local = Some(local);
+                Ok(Value::Mesh(out))
             }
             "union_all" | "merge" => {
                 let items: Vec<Value> = if a.len() == 1 {

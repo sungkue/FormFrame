@@ -294,9 +294,131 @@ pub(crate) fn build_gate_report(
     report
 }
 
+/// Apply the CLI budget after metrics, path adjustments and platform warnings are known.
+/// Keep internal gate rows intact for batch and clip-edit. Rows are worst-first, so
+/// remove only whole rows from the end and add them to the existing omission count.
+pub(crate) fn score_reply_text(response: &mut J) -> String {
+    const LIMIT: usize = 1_800 - 1; // println! adds LF
+    let mut text = response.reply_text();
+    // A path resolved from the caller's working directory can itself exceed
+    // the entire budget. Keep field/why and mark every abbreviated value.
+    if text.len() > LIMIT
+        && let Some(J::Arr(notes)) = response.get_mut("adjusted")
+    {
+        for note in notes {
+            for key in ["got", "used"] {
+                if let Some(value) = note.get_mut(key)
+                    && let Ok(path) = value.s()
+                    && path.len() > 256
+                {
+                    *value = st(&format!("<{} bytes omitted in gate mode>", path.len()));
+                }
+            }
+        }
+        text = response.reply_text();
+    }
+    while text.len() > LIMIT {
+        let Some(J::Arr(rows)) = response["result"].get_mut("failures") else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let original = rows.len();
+        let mut excess = text.len() - LIMIT;
+        while excess > 0
+            && let Some(row) = rows.pop()
+        {
+            excess = excess.saturating_sub(row.reply_text().len() + 1);
+        }
+        let removed = original - rows.len();
+        let previous = response["result"]["omitted_count"].opt_u(0).unwrap_or(0);
+        response["result"]["omitted_count"] = num(previous + removed);
+        text = response.reply_text();
+    }
+    // Unbounded diagnostics can exceed the budget even with zero issue rows.
+    // Retain the verdict and disclose the exact counts instead of silently
+    // discarding adjustments or claiming that the job was warning-free.
+    if text.len() > LIMIT {
+        let adjusted = response["adjusted"].list().map_or(0, <[_]>::len);
+        let warnings = response["metrics"]["warnings"].list().map_or(0, <[_]>::len);
+        let notice = format!(
+            "Gate budget omitted details (adjustments={adjusted}, warnings={warnings}). Run score without output_mode for details."
+        );
+        return obj([
+            ("result", std::mem::take(&mut response["result"])),
+            (
+                "metrics",
+                obj([
+                    ("server_pid", response["metrics"]["server_pid"].clone()),
+                    ("warnings", arr([st(&notice)])),
+                ]),
+            ),
+        ])
+        .reply_text();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn score_budget_counts_the_envelope_and_whole_utf8_rows() {
+        let rows =
+            arr((0..12).map(|i| obj([("peak_frame", num(i)), ("target", st(&"한".repeat(80)))])));
+        let mut reply = obj([
+            (
+                "result",
+                obj([
+                    ("status", st("FAIL")),
+                    ("failures", rows),
+                    ("omitted_count", num(4)),
+                ]),
+            ),
+            (
+                "metrics",
+                obj([("warnings", arr([st(&"warning".repeat(60))]))]),
+            ),
+        ]);
+        let text = score_reply_text(&mut reply);
+        assert!(text.len() < 1_800);
+        let result = &reply["result"];
+        let kept = result["failures"].items().unwrap();
+        assert!(!kept.is_empty());
+        assert_eq!(kept[0]["peak_frame"], num(0));
+        assert_eq!(result["omitted_count"], num(16 - kept.len()));
+        assert_eq!(reply["metrics"]["warnings"].items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oversized_path_does_not_hide_adjustments_or_break_gate_budget() {
+        let mut reply = obj([
+            ("result", obj([("status", st("PASS"))])),
+            (
+                "adjusted",
+                arr([obj([
+                    ("field", st("model")),
+                    ("why", st("resolved_from_cwd")),
+                    ("got", st(&"./".repeat(1000))),
+                ])]),
+            ),
+        ]);
+        let text = score_reply_text(&mut reply);
+        assert!(
+            text.len() < 1_800
+                && text.contains("resolved_from_cwd")
+                && text.contains("2000 bytes omitted")
+        );
+        reply["metrics"] = obj([("warnings", arr([st(&"x".repeat(2000))]))]);
+        let text = score_reply_text(&mut reply);
+        assert!(
+            text.len() < 1_800
+                && text.contains("PASS")
+                && text.contains("adjustments=1, warnings=1")
+        );
+    }
 
     #[test]
     fn merge_frames_collapses_runs_and_dedups() {

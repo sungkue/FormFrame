@@ -48,5 +48,31 @@ def check(bin_dir):
             assert auto_camera(scene,scene_bounds(scene),960,540,night=='1')
             assert auto_camera(scene,(-np.ones(3)*40,np.ones(3)*40),960,540,night=='1')
 
+        model['meshes'][0]['primitives'] = model['meshes'][0]['primitives'][:1]
+        (root/'blade.gltf').write_text(json.dumps(model))
+        blade = dict(model='blade.gltf', transforms=[dict(pos=[1,2,3], scale=[1,2,1])],
+                     scatter=dict(seed=42,count=8,radius=10))
+        shot = dict(model='blade.gltf',renderer='gpu',frame=0,instances=[blade],
+                    terrain=dict(preset='alpine',layout='rules',seed=22),
+                    atmosphere=dict(clouds=dict(seed=7,layout='rules',coverage=.58)),
+                    camera=dict(pos=[0,4,8],target=[0,1,0],fov_deg=60))
+        if sys.platform != 'darwin':
+            (root/'shot.json').write_text(json.dumps(shot))
+            run = subprocess.run([sys.executable,Path(__file__).with_name('render.py'),root/'shot.json',
+                                  '--bin',bin_dir,'--photoreal','--dry-run'],
+                                 check=True,capture_output=True,text=True)
+            assert json.loads(run.stdout)['settings']['lighting']=='Core atmosphere'
+        for field in ('atmosphere','renderer','frame'):
+            del shot[field]
+        (root/'geometry.json').write_text(json.dumps(shot))
+        subprocess.run([exe,root/'geometry.json',root/'grass.fft'],check=True,
+                       env=dict(os.environ,FORMFRAME_PT_PHOTO='1'))
+        data = (root/'grass.fft').read_bytes()
+        assert data[:4]==b'FFT2'
+        groups,start,count,copies=struct.unpack_from('<4I',data,len(data)-16-9*64)
+        assert (groups,count,copies)==(1,1,9) and start>1
+        mat=np.frombuffer(data,'<f4',16,len(data)-9*64).reshape(4,4).T
+        assert np.allclose(mat,[[1,0,0,1],[0,2,0,2],[0,0,1,3],[0,0,0,1]])
+
 if __name__=='__main__':
     check(Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent)

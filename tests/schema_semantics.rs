@@ -1,3 +1,4 @@
+#![allow(clippy::cloned_ref_to_slice_refs)]
 //! Schema meaning lint. QA agents twice had to measure renders to learn what a field meant (the
 //! camera fov axis, particle size and speed units, what material `match` compares, how keys
 //! interpolate). Rule: a numeric input field whose name names a length, angle, size, speed or

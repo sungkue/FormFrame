@@ -1,0 +1,12 @@
+camera = dict(pos=[0, 0, 6], target=[0, 0, 0], projection="ortho", ortho_scale=4)
+sky = dict(top=[4, 7, 20], horizon=[17, 24, 45], bottom=[4, 6, 16], horizon_y=.42)
+dust = [dict(kind="embers", pos=[0,0,0], spawn=dict(shape="ring", normal=[0,0,1], radius=.40),
+             velocity="radial", t0=.22, t1=.34, seed=706, count=62, life_s=.77, life_jitter=.19,
+             size_keys=[[0,0],[.10,.012],[.58,.008],[1,0]], size_jitter=.44,
+             gravity=[0,-1.25,0], drag=2.7, speed=3.4, speed_jitter=[.4,1.15], blend="add",
+             color=[[1,.56,.14],[1,.07,.03]], opacity=.83)]
+shot(output="lotus", format="png_seq", width=1280, height=720, fps=60, start_frame=0, end_frame=83,
+     renderer="gpu", camera=camera, background=sky, floor=False, vfx_particles=dust,
+     screen_shaders=[dict(glsl="lotus.glsl", t0=0, t1=1.4, hold=False,
+                          uniforms=dict(origin=[.5, .50], scale=.97, hue=[1., .064, .092]))],
+     frames_report=dict(rows=1, frames=[0, 9, 14, 20, 26, 35, 48, 66, 83], sheet=dict(cols=3, width=1440)))

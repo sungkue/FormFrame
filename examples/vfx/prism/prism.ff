@@ -1,0 +1,8 @@
+shot(
+    output="prism", format="png_seq", start_frame=0, end_frame=107, fps=60,
+    width=1280, height=720, renderer="gpu",
+    camera=dict(pos=[0,0,4],target=[0,0,0],fov_deg=40),
+    background=dict(top=[4,6,17],horizon=[15,18,38],bottom=[4,7,19],horizon_y=.51),
+    screen_shaders=[dict(glsl="prism.glsl",t0=0,t1=1.8,hold=False,uniforms=dict(origin=[.446,.49],gain=1))],
+    frames_report=dict(rows=12,sheet=dict(width=1440,cols=3))
+)

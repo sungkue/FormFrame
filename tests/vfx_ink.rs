@@ -1,3 +1,4 @@
+#![allow(clippy::too_many_arguments, clippy::chunks_exact_to_as_chunks)]
 mod common;
 use common::png::write_png_rgba;
 use common::run_json_res;

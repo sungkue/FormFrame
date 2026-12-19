@@ -61,7 +61,15 @@ def run():
   if not np.isfinite(near) or near<0:a.error('invalid camera near_clip')
   base=args.job.parent
   hdr=base/'env.hdr'
-  args.environment=hdr if hdr.exists() else None
+  core_sky='atmosphere' in job
+  args.environment=hdr if hdr.exists() and not core_sky else None
+  if core_sky:
+   atmosphere=job.pop('atmosphere')
+   if not isinstance(atmosphere,dict):a.error('atmosphere must be an object')
+  if job.get('renderer')=='gpu':del job['renderer']
+  if 'look_preset' in job:
+   args.gpu_look_skipped=job.pop('look_preset')
+  if metal and job.get('instances'):a.error('shared geometry instances require the OptiX worker')
   args.video=True
   size=job.pop('size',None)
   args.width=job.pop('width',size or args.width)
@@ -87,7 +95,7 @@ def run():
   while args.output.exists():
    n+=1
    args.output=base/f'{stem}-{n}'
-  for actor in [job,*job.get('actors',[])]:
+  for actor in [*([job] if 'model' in job else []),*job.get('actors',[]),*job.get('instances',[])]:
    actor['model']=str((base/actor['model']).resolve())
  elif not args.environment or not args.output or args.dry_run:
   a.error('expected job environment output')
@@ -112,7 +120,8 @@ def run():
   for name in ('FORMFRAME_PT_HAZE','FORMFRAME_PT_PHOTO','FORMFRAME_PT_NEAR','FORMFRAME_PT_NIGHT'):env.pop(name,None)
   source=args.job
   if args.photoreal:
-   env.update(FORMFRAME_PT_PHOTO='1',FORMFRAME_PT_NEAR=str(near))
+   env.update(FORMFRAME_PT_PHOTO='1',FORMFRAME_PT_NEAR=str(near),
+              FORMFRAME_PT_HEIGHT=str(args.height),FORMFRAME_PT_WIDTH=str(args.width))
    if lighting=='night':env['FORMFRAME_PT_NIGHT']='1'
    source=tmp/'shot.json'
    source.write_text(json.dumps(job),encoding='utf8')
@@ -137,7 +146,11 @@ def run():
    if frame_automatically:args.auto_camera=keys[0]
    args.medium=outdoor_air(bounds,keys)
    if args.medium:env['FORMFRAME_PT_HAZE']='1'
-   args.lighting='HDR' if args.environment else 'night' if lighting=='night' else 'daylight' if args.medium else 'studio'
+   if core_sky:
+    sky_job=dict(atmosphere=atmosphere,camera=keys[0],lighting=lighting,frame=args.first,fps=args.fps,width=args.width)
+    (tmp/'sky.json').write_text(json.dumps(sky_job),encoding='utf8')
+    subprocess.run([exporter,'--sky',tmp/'sky.json',tmp/'sky'],env=env,check=True)
+   args.lighting='Core atmosphere' if core_sky else 'HDR' if args.environment else 'night' if lighting=='night' else 'daylight' if args.medium else 'studio'
   if not keys:
    keys=[dict(job['camera'],frame=i) for i in range(args.first,args.first+args.count*args.step,args.step)]
    job['camera_keys']=keys
@@ -149,7 +162,11 @@ def run():
   if args.dry_run:
    print(json.dumps(dict(photoreal=True,frames=args.count,settings=vars(args)),default=str))
    return 0
-  setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium),night=args.photoreal and lighting=='night')
+  if args.photoreal and core_sky:
+   from prepare import write_cameras
+   write_cameras(job,tmp/'cams',args.first,args.count,args.step)
+  else:
+   setup(args.environment,tmp/'sky',job,tmp/'cams',args.first,args.count,args.step,outdoor=args.photoreal and bool(args.medium),night=args.photoreal and lighting=='night')
   # Match the exact eight float32 camera fields even with an older worker.
   poses=np.fromfile(tmp/'cams',dtype='V32',offset=4)
   env.pop('FORMFRAME_PT_HOLD',None)
@@ -179,12 +196,16 @@ def run():
       controls[:2]=[width,height]
    sink=movie(args,tmp,cameras,rotation)
   cmd=[*worker,tmp/'scene',tmp/'sky',tmp/'cams',tmp,*map(str,controls)]
-  with sink as emit, open(out/'gpu.log','w') as log:
+  with contextlib.ExitStack() as stack, open(out/'gpu.log','w') as log:
    def save(rgb,index):
     frame=args.first+index*args.step
     write(tmp/'frame.exr',args.width,args.height,rgb)
     publish(tmp/'frame.exr',out/f'{frame:04}.exr')
    done=0
+   # Open the sink once, overlapping setup with the first worker.
+   def start_sink():
+    before=time.perf_counter()
+    return stack.enter_context(sink),time.perf_counter()-before
    if args.animated:
     for idx in range(args.count):
      frame=args.first+idx*args.step
@@ -197,6 +218,7 @@ def run():
      got=False
      with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=frame_env) as proc:
       try:
+       if idx==0:emit,init=start_sink()
        for line in proc.stdout:
         log.write(line)
         log.flush()
@@ -218,6 +240,7 @@ def run():
    else:
     with subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,env=env) as proc:
      try:
+      emit,init=start_sink()
       for line in proc.stdout:
        log.write(line)
        log.flush()
@@ -251,7 +274,7 @@ def run():
     if proc.returncode:raise subprocess.CalledProcessError(proc.returncode,cmd)
    if done!=args.count:raise RuntimeError('Missing frame events. Rebuild worker and PTX together.')
    gpu=time.perf_counter()-start-prep
- report=dict(engine='FormFrame Path',backend='Metal' if metal else 'OptiX',settings=vars(args),prepare_s=prep,worker_s=gpu,total_s=time.perf_counter()-start)
+ report=dict(engine='FormFrame Path',backend='Metal' if metal else 'OptiX',settings=vars(args),prepare_s=prep,movie_init_s=init,worker_s=gpu,total_s=time.perf_counter()-start)
  if rotation:report['rotation_view']=[width,height]
  (out/'timelog.json').write_text(json.dumps(report,default=str,indent=2))
  if args.photoreal:

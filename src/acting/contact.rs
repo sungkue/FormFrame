@@ -1,22 +1,36 @@
 //! Shared actor-clock contacts. Bake only corrections, never a second copy of the skeleton.
 use super::{CastRef, Script, To, Verb, flat};
 use crate::{R, body::Body, fail, json::*, math::*, model::Model};
+#[path = "contact_elbow.rs"]
 mod elbow;
+#[path = "contact_environment.rs"]
 mod environment;
 pub(crate) use environment::{Obstacle, supporting_top};
+#[path = "contact_knee.rs"]
 mod knee;
+#[path = "contact_limits.rs"]
 pub(super) mod limits;
+#[path = "contact_manifold.rs"]
 mod manifold;
+#[path = "contact_profile.rs"]
 mod profile;
+#[path = "contact_sweep.rs"]
 mod sweep;
 use manifold::Shell;
 use profile::{Kind, Profile};
+#[path = "contact_grip.rs"]
 mod grip;
+#[path = "contact_pair.rs"]
 mod pair;
+#[path = "contact_pair_ik.rs"]
 mod pair_ik;
+#[path = "contact_response.rs"]
 mod response;
+#[path = "contact_seat.rs"]
 mod seat;
+#[path = "contact_self_hit.rs"]
 mod self_hit;
+#[path = "contact_support.rs"]
 pub(super) mod support;
 
 pub(crate) struct Pickup {
@@ -606,6 +620,7 @@ impl Track {
         record(before, p, "obstacle_clamp", &mut probe);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn low_take(
         &self,
         m: &Model,

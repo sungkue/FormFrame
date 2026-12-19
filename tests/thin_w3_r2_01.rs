@@ -405,9 +405,9 @@ fn actor0(s: &Val) -> &Val {
 
 /// The pre-wave-3 executable that the byte comparison runs against.
 fn baseline_exe() -> Option<String> {
-    let exe = std::env::var("FORMFRAME_BASELINE_EXE")
-        .unwrap_or_else(|_| r"D:\utill\fixwork\target_thin_base\release\formframe.exe".to_owned());
-    Path::new(&exe).exists().then_some(exe)
+    let exe = std::env::var_os("FORMFRAME_BASELINE_EXE")?;
+    let path = Path::new(&exe);
+    path.is_file().then(|| exe.to_string_lossy().into_owned())
 }
 
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {

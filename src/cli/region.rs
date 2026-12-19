@@ -1,5 +1,5 @@
 use super::reel::{frame_range, numbers};
-use crate::{J, R, arr, fail, num, obj, system};
+use crate::{J, R, arr, fail, num, obj};
 use std::process::Command;
 
 pub(super) fn report(args: &[String]) -> R<J> {
@@ -32,7 +32,7 @@ pub(super) fn report(args: &[String]) -> R<J> {
         x as u64 + w as u64,
         y as u64 + h as u64
     );
-    let out = system::child_output(
+    let out = crate::media::child_output(
         Command::new(crate::media::ffmpeg())
             .args([
                 "-nostdin",
@@ -59,10 +59,13 @@ pub(super) fn report(args: &[String]) -> R<J> {
             ]),
     )?;
     if !out.status.success() {
-        return fail(&format!(
-            "region decode failed, check --rect and video: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        return crate::fail_hint(
+            format!(
+                "region decode failed, check --rect and video: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            crate::media::FF_HINT,
+        );
     }
     let stats = std::str::from_utf8(&out.stdout)?;
     let values = |key: &'static str| stats.lines().filter_map(move |s| s.strip_prefix(key));
