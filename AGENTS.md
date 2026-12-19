@@ -35,3 +35,22 @@
 - 목표와 실패 조건을 먼저 정한다. 작은 샘플로 검증 → 한 요소 수정 → 같은 조건에서 비교 → 최종 범위 재검사. 영상은 핵심 동작 전·중·후와 컷 경계를 직접 본다. error·adjusted·실측·기준·누락을 구분하고 산출물 경로와 남은 문제만 보고한다. 미측정이나 종료 코드 0만으로 합격 처리하지 않는다.
 
 고급 옵션은 [CLI](docs/CLI.md) 해당 항목만. local/ai가 있으면 제작 판단은 PLAYBOOK.md의 해당 절, 입출력 문제는 GUIDE.md에서 찾는다.
+
+<!-- BEGIN OPSPEC CAPABILITY MAP -->
+```text
+Capability Map (6 domains, 42 ops)
+- modeling: make-model, mesh-polish, retopo, bake-maps, assemble, mesh-qa, shape-diff
+- rigging: rig, inspect
+- motion: sync-check, triangulate, contact-detect, mirror-fix, game-timing, retarget, align, root-motion, clip-edit, calibrate-camera, silhouette-fit, sample, undo
+- lookdev: shot, start, sheet, motion-sheet, compare, trails, shell
+- cinematic: edit, framing-qa, beat-detect, sound, reference, overlay
+- pipeline: batch, score, diff, job-status, job-wait, job-cancel, job-list
+Facets (tool describe --op <op> --fields @<facet> --json):
+- clip-edit: @secondary_physics_shell_cloth, @keyposes_ik
+- framing-qa: @camera_rig
+- score: @camera_rig, @qa_gate_dynamics
+- shot: @camera_rig, @npr_ink, @world_atmo_terrain, @procedural_mat, @action_vfx_fluid, @event_triggers, @time_warp_hitstop, @secondary_physics_shell_cloth, @state_continuity, @photoreal_static, @keyposes_ik
+Presets (tool preset <family> <name> --json): look, material, shader, terrain, shell, shot_size, lighting, quality, mass, hand_pose, grip_pose, curve, vfx_particle, vfx_effect, flight, sound, acting_verb, acting_tuning, coverage_shot, camera_move
+Photoreal: formframe shot JOB.json --photoreal on (static GLB + camera motion)
+```
+<!-- END OPSPEC CAPABILITY MAP -->

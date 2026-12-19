@@ -2918,6 +2918,21 @@ pub const FACET_RESULT_MAKE_MODEL: SchemaSpec = SchemaSpec {
     ),
     properties: &[
         FieldSpec {
+            name: "affordances",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some(
+                    "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match).",
+                ),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    ..SchemaSpec::EMPTY
+                }),
+                max_items: Some(4),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "alerts",
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),

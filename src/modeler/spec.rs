@@ -292,6 +292,7 @@ fn parse_section2d(u: &UnitContext, j: &J, ctx: &str) -> R<Vec<[f64; 2]>> {
                             Box::new(crate::HintError {
                                 error: format!("{ctx}: regular polygon sides must be integer >= 3"),
                                 hint: "Example: \"regular 3cm 6\".".into(),
+                                did_you_mean: None,
                             })
                                 as Box<dyn std::error::Error + Send + Sync>
                         })?;
@@ -537,6 +538,7 @@ pub fn parse_region_bound(u: &UnitContext, v: &J, ctx: &str) -> R<RegionBound> {
                 Box::new(crate::HintError {
                     error: format!("{ctx}: invalid region offset {after_at:?} in {s:?}"),
                     hint: "After '@', write either a 0..1 ratio (e.g. 'shin.L@0.4') or a length with unit (e.g. 'pelvis@-0.8hd', 'coat.end@-4cm').".into(),
+                    did_you_mean: None,
                 }) as Box<dyn std::error::Error + Send + Sync>
             })?
             .0;

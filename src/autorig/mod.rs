@@ -207,6 +207,7 @@ fn execute_weight_edit_only(m: &Model, j: &J) -> R<J> {
         }
         res["rig_qa"] = qa_j;
     }
+    attach_rig_affordances(&mut res, &m.names, &m.names, false);
     Ok(res)
 }
 
@@ -662,6 +663,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             }
         }
         res["rig_qa"] = qa_j;
+        attach_rig_affordances(&mut res, &m.names, &m.names, false);
         return Ok(res);
     }
 
@@ -937,5 +939,44 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         }
         res["rig_qa"] = qa_j;
     }
+    let anims_empty = saved.doc["animations"].list().is_ok_and(|a| a.is_empty());
+    attach_rig_affordances(&mut res, &bone_names, &m.names, anims_empty);
     Ok(res)
+}
+
+fn attach_rig_affordances(
+    res: &mut J,
+    bone_names: &[String],
+    mesh_names: &[String],
+    newly_bound_no_anim: bool,
+) {
+    let mut cands = Vec::with_capacity(7);
+    if res["rig_qa"] != J::Null {
+        let qa = &res["rig_qa"];
+        let bad_status = qa["status"].s().ok().is_some_and(|st| st != "pass");
+        let has_collapse = qa["max_volume_collapse_pct"].f().is_ok_and(|v| v > 0.0);
+        let has_spikes = qa["total_weight_spike_verts"].f().is_ok_and(|v| v > 0.0);
+        if bad_status || has_collapse || has_spikes {
+            cands.push("rig.weight_edit");
+            cands.push("rig.twist_bones");
+        }
+    }
+    if bone_names.iter().any(|n| crate::inspect::is_weapon_name(n)) {
+        cands.push("clip-edit.reach_ik");
+        cands.push("shot.vfx_trails");
+    }
+    if bone_names
+        .iter()
+        .chain(mesh_names.iter())
+        .any(|n| crate::inspect::is_cloth_name(n))
+    {
+        cands.push("shot.cloth_sway");
+        cands.push("clip-edit.bake_physics");
+    }
+    if newly_bound_no_anim {
+        cands.push("clip-edit:@keyposes_ik");
+    }
+    if let Some(aff) = crate::spec::capability::pack_affordances(&cands) {
+        res["affordances"] = aff;
+    }
 }

@@ -4,6 +4,7 @@
     clippy::needless_update
 )]
 
+pub mod capability;
 pub mod cinematic;
 pub mod docs;
 pub mod lookdev;

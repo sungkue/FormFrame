@@ -2083,6 +2083,14 @@
             },
             "body": {
               "$ref": "#/$defs/body_report"
+            },
+            "affordances": {
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "string"
+              },
+              "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
             }
           },
           "required": [
@@ -2155,6 +2163,14 @@
               "items": {
                 "type": "string"
               }
+            },
+            "affordances": {
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "string"
+              },
+              "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
             }
           },
           "required": [
@@ -6979,6 +6995,14 @@
     "result_score": {
       "type": "object",
       "properties": {
+        "affordances": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string"
+          },
+          "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
+        },
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
@@ -9014,6 +9038,14 @@
         },
         "checkpoint_id": {
           "type": "string"
+        },
+        "affordances": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string"
+          },
+          "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
         }
       },
       "required": [
@@ -9435,6 +9467,14 @@
         "diagnostics": {
           "type": "object",
           "description": "Measurements for inspection, not a pass/fail gate."
+        },
+        "affordances": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string"
+          },
+          "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
         }
       }
     },
@@ -28267,6 +28307,14 @@
           "items": {
             "type": "object"
           }
+        },
+        "affordances": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string"
+          },
+          "description": "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match)."
         }
       },
       "required": [

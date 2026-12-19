@@ -767,16 +767,30 @@ pub fn analyze_shot(
         };
         let start_f = views.first().map_or(0, |s| s.frame);
         let end_f = views.last().map_or(start_f, |s| s.frame);
-        return Ok(crate::gate::build_gate_report(
+        let has_issues = !issues.is_empty();
+        let mut report = crate::gate::build_gate_report(
             g_status,
             [start_f, end_f],
             issues,
             crate::gate::max_issues(j),
-        ));
+        );
+        if has_issues
+            && let Some(aff) = pack_framing_affordances(
+                !oob_spans.is_empty(),
+                !pen_spans.is_empty(),
+                loa_rule && !loa_violations.is_empty(),
+            )
+        {
+            let aff_len = format!(r#","affordances":{}"#, aff.dump()).len();
+            if report.dump().len() + aff_len + 360 <= 1_800 {
+                report["affordances"] = aff;
+            }
+        }
+        return Ok(report);
     }
 
     let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    Ok(obj([
+    let mut out = obj([
         ("status", st(status)),
         ("elapsed_ms", J::Num(round4(elapsed_ms))),
         ("frames_checked", num(views.len())),
@@ -799,7 +813,32 @@ pub fn analyze_shot(
         ("out_of_frame_spans", oob_json),
         ("mesh_penetration_spans", pen_json),
         ("line_of_action_violations", loa_json),
-    ]))
+    ]);
+    if let Some(aff) = pack_framing_affordances(
+        !oob_spans.is_empty(),
+        !pen_spans.is_empty(),
+        !loa_violations.is_empty(),
+    ) {
+        out["affordances"] = aff;
+    }
+    Ok(out)
+}
+
+fn pack_framing_affordances(has_oob: bool, has_pen: bool, has_loa: bool) -> Option<J> {
+    let mut cands = Vec::with_capacity(6);
+    if has_oob {
+        cands.push("shot:@camera_rig");
+        cands.push("camera.shot_size");
+    }
+    if has_pen {
+        cands.push("shot.near_clearance");
+        cands.push("camera.orbit_arc");
+    }
+    if has_loa {
+        cands.push("shot.line_of_action_rule");
+        cands.push("camera_keys");
+    }
+    crate::spec::capability::pack_affordances(&cands)
 }
 
 // The camera keeps catching up to a stationary subject during an actor hitstop.

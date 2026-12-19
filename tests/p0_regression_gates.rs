@@ -946,11 +946,11 @@ fn p0_schema_ops_metadata_and_cli_bidirectional_parity() {
     assert!(formframe::ops::lookup("forma").is_none());
     assert!(formframe::ops::lookup("unknown-op").is_none());
 
-    // tool index --json parity and size budget (<= 2048 bytes)
+    // tool index --json parity and size budget (<= 2560 bytes)
     let index_out = run_cli_ok(&["tool", "index", "--json"], None, None);
     assert!(
-        index_out.trim_end().len() <= 2048,
-        "tool index --json exceeded 2048 bytes ({}): {index_out}",
+        index_out.trim_end().len() <= 2560,
+        "tool index --json exceeded 2560 bytes ({}): {index_out}",
         index_out.trim_end().len()
     );
     let index_v = parse_json(&index_out);

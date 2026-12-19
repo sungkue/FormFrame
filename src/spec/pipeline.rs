@@ -2257,6 +2257,21 @@ pub const FACET_RESULT_SCORE: SchemaSpec = SchemaSpec {
     description: Some("Detail contains per-foot displacement, number of contact samples, observed event frame, longest hold, duration ratio and flagged angle frames."),
     required: &["status", "clip", "frames", "duration_s", "metrics", "detail", "apparel_method"],
     properties: &[
+        FieldSpec {
+            name: "affordances",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some(
+                    "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match).",
+                ),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    ..SchemaSpec::EMPTY
+                }),
+                max_items: Some(4),
+                ..SchemaSpec::EMPTY
+            },
+        },
         FieldSpec { name: "apparel_method", schema: SchemaSpec {
             ty: TypeSpec::One("string"),
             ..SchemaSpec::EMPTY

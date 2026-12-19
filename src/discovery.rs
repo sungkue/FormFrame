@@ -311,18 +311,76 @@ fn result_def<'a>(defs: &'a BTreeMap<String, J>, op: &str) -> Option<&'a J> {
     Some(result)
 }
 
+/// Expand `@<facet>` entries in `--fields` against `CAPABILITY_FACETS`, preserving order and
+/// deduplicating field paths. Returns `(expanded_paths, facet_meta)`.
+fn expand_fields(op: &str, raw: &[String]) -> R<(Vec<String>, BTreeMap<String, J>)> {
+    if !raw.iter().any(|p| p.starts_with('@')) {
+        return Ok((raw.to_vec(), BTreeMap::new()));
+    }
+    let mut expanded = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut meta = BTreeMap::new();
+    for entry in raw {
+        if entry.starts_with('@') {
+            if let Some(f) = crate::spec::capability::find_facet_for_op(op, entry) {
+                for &field in f.fields {
+                    if seen.insert(field.to_owned()) {
+                        expanded.push(field.to_owned());
+                    }
+                }
+                let mut info = obj([
+                    ("summary", st(f.summary)),
+                    ("fields", arr(f.fields.iter().copied().map(st))),
+                ]);
+                if let Some(cli) = f.cli_note {
+                    info["cli"] = st(cli);
+                }
+                meta.insert(entry.clone(), info);
+            } else {
+                let valid_here: Vec<&str> = crate::spec::capability::facets_for_op(op)
+                    .map(|f| f.tag)
+                    .collect();
+                let valid_txt = if valid_here.is_empty() {
+                    "none".to_owned()
+                } else {
+                    valid_here.join(", ")
+                };
+                let owners = crate::spec::capability::find_facet_owners(entry);
+                if !owners.is_empty() {
+                    return fail(&format!(
+                        "unknown @facet '{entry}' on op '{op}'; available on: {} (valid on {op}: {valid_txt})",
+                        owners.join(", ")
+                    ));
+                }
+                let all_tags = crate::spec::capability::all_facet_tags();
+                let mut msg =
+                    format!("unknown @facet '{entry}' on op '{op}' (valid on {op}: {valid_txt})");
+                if let Some(sugg) = suggest_closest(entry, all_tags) {
+                    msg.push_str(&format!("; did you mean '{sugg}'?"));
+                }
+                return fail(&msg);
+            }
+        } else if seen.insert(entry.clone()) {
+            expanded.push(entry.clone());
+        }
+    }
+    Ok((expanded, meta))
+}
+
 /// Names only, including the same nested paths and map keys as describe.
 pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool) -> R<J> {
     let schema = crate::ext::job_schema();
     let defs = &schema["$defs"];
     let (request, _) = request_schema(op, defs.obj()?)?;
     let names = |node: &J| arr(selectable(node, defs).into_keys().map(st));
+    let mut facet_meta = BTreeMap::new();
     let fields = if let Some(paths) = paths {
-        let nodes = resolve_fields(request, defs, op, paths)?;
+        let (expanded, meta) = expand_fields(op, paths)?;
+        facet_meta = meta;
+        let nodes = resolve_fields(request, defs, op, &expanded)?;
         J::Obj(
-            paths
-                .iter()
-                .cloned()
+            expanded
+                .into_iter()
                 .zip(nodes.into_iter().map(names))
                 .collect(),
         )
@@ -334,6 +392,9 @@ pub(crate) fn field_index(op: &str, paths: Option<&[String]>, with_result: bool)
         ("required", request["required"].clone()),
         ("fields", fields),
     ]);
+    if !facet_meta.is_empty() {
+        index["facets"] = J::Obj(facet_meta);
+    }
     if with_result && let Some(result) = result_def(defs.obj()?, op) {
         index["result"] = names(result);
     }
@@ -416,7 +477,7 @@ impl Measurement {
     }
 }
 
-/// L1 discovery: compact (<= 2 KB) overview of the 6 domains, their ops and workflows, and the next commands.
+/// L1 discovery: compact (<= 2,560 B) overview of the 6 domains, their ops, facets, presets, and next commands.
 pub fn index() -> R<J> {
     let groups = domain_op_names();
     let total_ops = groups.values().map(Vec::len).sum::<usize>();
@@ -429,15 +490,15 @@ pub fn index() -> R<J> {
     });
     let routes: BTreeMap<String, J> = [
         ("master_modeling", "Model"),
-        ("retopo_bake", "Retopo + bake"),
+        ("retopo_bake", "Retopo+bake"),
         ("auto_rig_and_inspect", "Rig"),
-        ("multiview_mocap", "2D to 3D"),
-        ("silhouette_mocap", "Video to 3D"),
-        ("cinematic_shot", "PBR + sky"),
-        ("vfx_action_shot", "Trails + VFX"),
-        ("ground_mist", "2.5D fog + smoke"),
+        ("multiview_mocap", "2D->3D"),
+        ("silhouette_mocap", "Video->3D"),
+        ("cinematic_shot", "PBR+sky"),
+        ("vfx_action_shot", "Trails+VFX"),
+        ("ground_mist", "2.5D fog"),
         ("beat_sync_cutscene", "Beat cut"),
-        ("async_batch", "Async batch"),
+        ("async_batch", "Batch"),
     ]
     .into_iter()
     .map(|(tpl, intent)| (tpl.to_owned(), st(intent)))
@@ -448,30 +509,32 @@ pub fn index() -> R<J> {
         (
             "next",
             arr([
-                st("formframe tool domain <id>"),
-                st("formframe tool index --op <op>"),
-                st("formframe tool describe --op <op> --fields a,b.c"),
-                st("formframe tool search <words>"),
-                st("formframe tool controls"),
-                st("formframe tool template <name> --minimal"),
-                st("formframe tool preset"),
+                st("tool domain <id>"),
+                st("tool index --op <op>"),
+                st("tool describe --op <op> --fields a,b.c|@facet"),
+                st("tool search <words>"),
+                st("tool controls"),
+                st("tool template <name> --minimal"),
+                st("tool preset"),
                 st(&format!(
-                    "formframe tool [{}] --help --json",
+                    "tool [{}] --help --json",
                     MEASUREMENTS
                         .iter()
                         .map(|m| m.name)
                         .collect::<Vec<_>>()
                         .join("|")
                 )),
-                st("formframe stream --help"),
-                st("formframe submit --dry-run --json -"),
+                st("stream --help"),
+                st("submit --dry-run --json -"),
             ]),
         ),
         (
             "shot",
-            st("camera, lights, materials, physics, particles, VFX, UI, text, vector, audio"),
+            st("camera,lights,materials,physics,particles,VFX,UI,audio"),
         ),
         ("domains", arr(domains)),
+        ("facets", crate::spec::capability::facets_index_json()),
+        ("presets", crate::spec::capability::presets_index_json()),
         ("routes", J::Obj(routes)),
     ]);
     // Pro registers the ops before checking a key, so list paid modules in both builds.
@@ -1124,7 +1187,14 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
     let s = crate::ext::job_schema();
     let all_defs = s["$defs"].obj()?;
     let (raw_op, dom) = request_schema(op, all_defs)?;
-    let op_spec = match fields {
+    let (expanded_fields, facet_meta) = match fields {
+        Some(list) if !list.is_empty() => {
+            let (exp, meta) = expand_fields(op, list)?;
+            (Some(exp), meta)
+        }
+        _ => (None, BTreeMap::new()),
+    };
+    let op_spec = match expanded_fields.as_deref() {
         Some(list) if !list.is_empty() => {
             // Only each path's own subtree, keyed by the path: `actors.beats` is the beats schema.
             let nodes = resolve_fields(raw_op, &s["$defs"], op, list)?;
@@ -1156,10 +1226,13 @@ pub fn describe_op(op: &str, fields: Option<&[String]>, with_result: bool) -> R<
         out.insert("domain".into(), st(d.id));
         out.insert("doc".into(), doc_of(op, d.doc, fields));
     }
-    if let Some(list) = fields {
+    if let Some(list) = expanded_fields.as_deref() {
         out.insert("filtered_fields".into(), arr(list.iter().map(|f| st(f))));
         // the pruned schema holds the asked paths only; a request still needs the op's required fields
         out.insert("required".into(), raw_op["required"].clone());
+    }
+    if !facet_meta.is_empty() {
+        out.insert("facets".into(), J::Obj(facet_meta));
     }
     out.insert("schema".into(), op_spec);
     if let Some(rs) = res_spec {
@@ -1643,12 +1716,19 @@ pub(crate) fn describe_op_summary(
     }
     match fields {
         Some(list) if !list.is_empty() => {
+            let (expanded, facet_meta) = expand_fields(op, list)?;
             let mut picked = BTreeMap::new();
-            for (path, node) in list.iter().zip(resolve_fields(schema, defs, op, list)?) {
+            for (path, node) in expanded
+                .iter()
+                .zip(resolve_fields(schema, defs, op, &expanded)?)
+            {
                 picked.insert(path.clone(), expand(node, defs, true, compact));
             }
             if schema["required"] != J::Null {
                 out.insert("required".to_owned(), schema["required"].clone());
+            }
+            if !facet_meta.is_empty() {
+                out.insert("facets".to_owned(), J::Obj(facet_meta));
             }
             out.insert("fields".to_owned(), J::Obj(picked));
         }

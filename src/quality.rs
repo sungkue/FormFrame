@@ -768,6 +768,14 @@ fn score_impl(
             score_report::framing_issues(f, &mut gate_issues);
         }
         gate_issues.extend(hook_issues);
+        let mut active_metrics: Vec<String> = results
+            .obj()
+            .into_iter()
+            .flat_map(|map| map.iter())
+            .filter(|(_, v)| matches!(v["status"].s(), Ok("warn" | "fail")))
+            .map(|(k, _)| k.clone())
+            .collect();
+        active_metrics.extend(gate_issues.iter().map(|i| i.metric.clone()));
         let mut report = crate::gate::build_gate_report(
             status,
             [0, s.n.saturating_sub(1)],
@@ -778,6 +786,12 @@ fn score_impl(
             let omitted = f["omitted_count"].opt_u(0)?;
             if omitted > 0 {
                 report["omitted_count"] = num(report["omitted_count"].opt_u(0)? + omitted);
+            }
+        }
+        if let Some(aff) = pack_quality_affordances(&active_metrics) {
+            let aff_len = format!(r#","affordances":{}"#, aff.dump()).len();
+            if report.dump().len() + aff_len + 360 <= 1_800 {
+                report["affordances"] = aff;
             }
         }
         return Ok(report);
@@ -819,7 +833,71 @@ fn score_impl(
     if !rendered_crops.is_empty() {
         out["anomaly_crops"] = arr(rendered_crops);
     }
+    let mut active_metrics: Vec<String> = out["metrics"]
+        .obj()
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .filter(|(_, v)| matches!(v["status"].s(), Ok("warn" | "fail")))
+        .map(|(k, _)| k.clone())
+        .collect();
+    active_metrics.extend(gate_issues.iter().map(|i| i.metric.clone()));
+    if out["framing_qa"] != J::Null {
+        let fq = &out["framing_qa"];
+        if fq["out_of_frame_spans"].list().is_ok_and(|a| !a.is_empty()) {
+            active_metrics.push("out_of_frame_pct".to_owned());
+        }
+        if fq["mesh_penetration_spans"]
+            .list()
+            .is_ok_and(|a| !a.is_empty())
+        {
+            active_metrics.push("camera_penetration_cm".to_owned());
+        }
+        if fq["line_of_action_violations"]
+            .list()
+            .is_ok_and(|a| !a.is_empty())
+        {
+            active_metrics.push("line_of_action_180".to_owned());
+        }
+    }
+    if let Some(aff) = pack_quality_affordances(&active_metrics) {
+        out["affordances"] = aff;
+    }
     Ok(out)
+}
+
+fn pack_quality_affordances(metrics: &[String]) -> Option<J> {
+    let mut cands = Vec::new();
+    for m in metrics {
+        match m.as_str() {
+            "popping" | "jitter_m_s2" => {
+                cands.push("clip-edit.smooth_spans");
+                cands.push("shot:@time_warp_hitstop");
+            }
+            "foot_slide_cm" | "floor_penetration_cm" | "floating" | "com_drift" => {
+                cands.push("contact-detect");
+                cands.push("clip-edit.deltas");
+            }
+            "apparel_penetration_cm" | "mesh_penetration_cm" => {
+                cands.push("shot.cloth_sway");
+                cands.push("assemble.weight_transfer");
+            }
+            "joint_limit_excess_deg" | "bone_length_change_pct" => {
+                cands.push("retarget.clamp_limits");
+                cands.push("clip-edit:@keyposes_ik");
+            }
+            "out_of_frame_pct"
+            | "camera_penetration_cm"
+            | "camera_clearance_cm"
+            | "line_of_action_180" => {
+                cands.push("shot:@camera_rig");
+            }
+            s if s.starts_with("grip_") => {
+                cands.push("clip-edit.reach_ik");
+            }
+            _ => {}
+        }
+    }
+    crate::spec::capability::pack_affordances(&cands)
 }
 pub fn diff(m: &Model, j: &J) -> R<J> {
     let cs = j["clips"].items()?;

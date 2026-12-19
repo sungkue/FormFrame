@@ -8,6 +8,8 @@ use std::path::Path;
 
 const ARCH_TABLE_BEGIN: &str = "<!-- BEGIN OPSPEC DOMAIN TABLE -->";
 const ARCH_TABLE_END: &str = "<!-- END OPSPEC DOMAIN TABLE -->";
+const CAP_MAP_BEGIN: &str = "<!-- BEGIN OPSPEC CAPABILITY MAP -->";
+const CAP_MAP_END: &str = "<!-- END OPSPEC CAPABILITY MAP -->";
 
 /// Verify `job.schema.json`, `AGENTS.md`, `docs/REFERENCE.md`, and `docs/ARCHITECTURE.md`
 /// against `crate::spec::{DOMAINS, OPS}`.
@@ -378,6 +380,22 @@ fn load_workflow_template_names(repo_root: &Path) -> R<BTreeSet<String>> {
     Ok(map.into_keys().collect())
 }
 
+fn render_agents_cap_map() -> String {
+    let body = crate::spec::capability::render_capability_map();
+    let trimmed = body.trim_end_matches('\n');
+    format!("{CAP_MAP_BEGIN}\n```text\n{trimmed}\n```\n{CAP_MAP_END}")
+}
+
+fn find_cap_map_range(lf: &str) -> R<Option<(usize, usize)>> {
+    let Some(start) = lf.find(CAP_MAP_BEGIN) else {
+        return Ok(None);
+    };
+    let Some(end_rel) = lf[start..].find(CAP_MAP_END) else {
+        return fail(&format!("AGENTS.md: missing '{CAP_MAP_END}' marker"));
+    };
+    Ok(Some((start, start + end_rel + CAP_MAP_END.len())))
+}
+
 fn check_agents_md(repo_root: &Path) -> R<()> {
     let path = repo_root.join("AGENTS.md");
     let raw = read_text(&path)?;
@@ -443,6 +461,24 @@ fn check_agents_md(repo_root: &Path) -> R<()> {
         }
     }
 
+    match find_cap_map_range(&lf) {
+        Ok(Some((start, end))) => {
+            let actual = &lf[start..end];
+            let expected = render_agents_cap_map();
+            if actual != expected {
+                errs.push(first_line_diff(
+                    "AGENTS.md capability map",
+                    &expected,
+                    actual,
+                ));
+            }
+        }
+        Ok(None) => errs.push(format!(
+            "AGENTS.md: missing '{CAP_MAP_BEGIN}' ... '{CAP_MAP_END}' block"
+        )),
+        Err(e) => errs.push(e.to_string()),
+    }
+
     if errs.is_empty() {
         Ok(())
     } else {
@@ -475,8 +511,29 @@ fn sync_agents_md(repo_root: &Path) -> R<()> {
         }
     }
 
+    let mut new_lf = lines.join("\n");
+    let expected_cap = render_agents_cap_map();
+    match find_cap_map_range(&new_lf)? {
+        Some((start, end)) => {
+            if new_lf[start..end] != expected_cap {
+                let mut updated = String::with_capacity(new_lf.len());
+                updated.push_str(&new_lf[..start]);
+                updated.push_str(&expected_cap);
+                updated.push_str(&new_lf[end..]);
+                new_lf = updated;
+                changed = true;
+            }
+        }
+        None => {
+            let trimmed_end = new_lf.trim_end_matches('\n').len();
+            new_lf.truncate(trimmed_end);
+            new_lf.push_str("\n\n");
+            new_lf.push_str(&expected_cap);
+            changed = true;
+        }
+    }
+
     if changed {
-        let new_lf = lines.join("\n");
         write_if_changed(&path, &raw, &new_lf, eol)?;
     }
     Ok(())

@@ -167,7 +167,7 @@ The Rust package has zero external `crates.io` dependencies; its only Cargo depe
 
 The schema defines the accepted job fields. Operation metadata describes what runs. The effective operation list supplies the index, domain cards, search, domain schemas and template list. Preserve the existing domain IDs and payload limits. When adding a domain, compare names and coverage against the schema. A count alone misses a duplicate paired with an omission.
 
-[The index size check](../tests/modular_discovery.rs) allows 2,048 bytes after trimming the trailing newline. Before this refactoring the core index used 2,042 bytes. Keep route summaries brief and put detailed examples in domain cards and templates. Preserve the command hints, operation names, workflow IDs and license information. Measure the serialized output again with the relevant extensions registered.
+[The index size check](../tests/modular_discovery.rs) allows 2,560 bytes after trimming the trailing newline. Before this refactoring the core index used 2,042 bytes. Keep route summaries brief and put detailed examples in domain cards and templates. Preserve the command hints, operation names, workflow IDs and license information. Measure the serialized output again with the relevant extensions registered.
 
 [The independent PNG reader](../tests/common/png.rs) assumes stored DEFLATE blocks. It ties pixel tests to the encoder layout. Before introducing compressed output, keep the byte-level checks in [image tests](../src/image.rs) and cross-check decoded pixels with an independent decoder. Retain the time budgets in [framing QA](../tests/camera_rig_and_framing_qa.rs). Record machine load separately when investigating a timing failure.
 

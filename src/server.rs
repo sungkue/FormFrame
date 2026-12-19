@@ -608,6 +608,13 @@ impl Runtime {
             .map(|d| &d.exec);
         let batch = matches!(exec, Some(crate::ops::Exec::Batch));
         if matches!(exec, Some(crate::ops::Exec::JobControl)) {
+            if j["dry_run"] == J::Bool(true) {
+                return Ok(obj([
+                    ("status", st("planned")),
+                    ("op", st(op)),
+                    ("recommendations", crate::recommend::choices(j)),
+                ]));
+            }
             let mut result = self.jobs.control(j);
             if op == "job-list"
                 && let Ok(list) = &mut result
@@ -1032,6 +1039,9 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
             response["error"] = st(&e.to_string());
             if let Some(he) = e.downcast_ref::<crate::HintError>() {
                 response["hint"] = st(&he.hint);
+                if let Some(dym) = &he.did_you_mean {
+                    response["did_you_mean"] = st(dym);
+                }
             }
         }
     }

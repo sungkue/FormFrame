@@ -1,6 +1,9 @@
 use crate::spec::{AddlProps, ConstVal, SchemaSpec, TypeSpec};
 use crate::{R, fail, json::*};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 pub(crate) fn accepts_switch(node: &J, defs: &J) -> bool {
     [false, true].into_iter().all(|b| {
         let mut errs = Vec::new();
@@ -55,6 +58,20 @@ fn fields_dyn(
     defs: &J,
     name: &str,
     allow_refs: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+) -> R<()> {
+    fields_dyn_inner(v, s, defs, name, allow_refs, false, bound, errs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_dyn_inner(
+    v: &J,
+    s: &J,
+    defs: &J,
+    name: &str,
+    allow_refs: bool,
+    allow_root_dry_run: bool,
     bound: &mut bool,
     errs: &mut Vec<String>,
 ) -> R<()> {
@@ -219,6 +236,15 @@ fn fields_dyn(
             }
         }
         for (k, v) in obj {
+            if allow_root_dry_run && k == "dry_run" {
+                if !matches!(v, J::Bool(_)) {
+                    errs.push(format!(
+                        "{name}.dry_run: expected boolean, got {}; check tool describe",
+                        v.got()
+                    ));
+                }
+                continue;
+            }
             let field = &s["properties"][k.as_str()];
             if *field == J::Null && s["additionalProperties"] == J::Bool(false) {
                 // past the shown lines only the count is read: skip the schema-wide hint search
@@ -277,13 +303,16 @@ fn fields_dyn(
     }
     Ok(())
 }
-/// Error lines a refusal shows; the rest are counted.
-const SHOWN: usize = 20;
-/// The request's errors as one refusal: one line each, the first `SHOWN` and a count of the rest.
-pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
-    match errs.len() {
-        0 => Ok(()),
-        1 => fail(&errs[0]),
+#[derive(Debug, Clone)]
+struct HealInfo {
+    did_you_mean: Option<String>,
+    hint: String,
+}
+
+fn refuse_heal(errs: Vec<String>, heal: Option<HealInfo>) -> R<()> {
+    let msg = match errs.len() {
+        0 => return Ok(()),
+        1 => errs[0].clone(),
         n => {
             let mut msg = format!("{n} errors:");
             for e in errs.iter().take(SHOWN) {
@@ -293,9 +322,21 @@ pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
             if n > SHOWN {
                 msg.push_str(&format!("\n- ... and {} more", n - SHOWN));
             }
-            fail(&msg)
+            msg
         }
+    };
+    if let Some(h) = heal {
+        crate::fail_heal(msg, h.did_you_mean, h.hint)
+    } else {
+        fail(&msg)
     }
+}
+
+/// Error lines a refusal shows; the rest are counted.
+const SHOWN: usize = 20;
+/// The request's errors as one refusal: one line each, the first `SHOWN` and a count of the rest.
+pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
+    refuse_heal(errs, None)
 }
 fn resolved<'a>(s: &'a J, defs: &'a J) -> &'a J {
     s["$ref"]
@@ -494,16 +535,17 @@ fn shape_spec(s: &SchemaSpec) -> String {
 
 fn one_of_error_spec(
     v: &J,
-    tried: Vec<(&SchemaSpec, Vec<String>)>,
+    tried: Vec<(&SchemaSpec, Vec<String>, Option<HealInfo>)>,
     path: &[PathSeg<'_>],
     errs: &mut Vec<String>,
+    heal: &mut Option<HealInfo>,
 ) {
     let typed: Vec<_> = tried
         .iter()
-        .filter(|(a, _)| takes_type_spec(v, a))
+        .filter(|(a, _, _)| takes_type_spec(v, a))
         .collect();
     if typed.is_empty() {
-        let shapes: Vec<String> = tried.iter().map(|(a, _)| shape_spec(a)).collect();
+        let shapes: Vec<String> = tried.iter().map(|(a, _, _)| shape_spec(a)).collect();
         errs.push(format!(
             "{}: expected {}, got {}",
             format_path(path),
@@ -520,17 +562,29 @@ fn one_of_error_spec(
                 .count()
         })
     };
-    let best = typed.iter().map(|(a, _)| declared(a)).max().unwrap_or(0);
-    let mut why: Vec<&Vec<String>> = typed
+    let best = typed.iter().map(|(a, _, _)| declared(a)).max().unwrap_or(0);
+    let mut why: Vec<(&Vec<String>, &Option<HealInfo>)> = typed
         .iter()
-        .filter(|(a, _)| declared(a) == best)
-        .map(|(_, e)| e)
+        .filter(|(a, _, _)| declared(a) == best)
+        .map(|(_, e, h)| (e, h))
         .collect();
-    why.dedup();
+    why.dedup_by(|a, b| a.0 == b.0);
     match why.as_slice() {
-        [one] => errs.extend(one.iter().cloned()),
+        [(one, h)] => {
+            if heal.is_none()
+                && let Some(h) = h
+            {
+                *heal = Some(h.clone());
+            }
+            errs.extend(one.iter().cloned());
+        }
         many => {
-            let each: Vec<String> = many.iter().map(|e| e.join("; ")).collect();
+            if heal.is_none()
+                && let Some((_, Some(h))) = many.iter().find(|(_, h)| h.is_some())
+            {
+                *heal = Some(h.clone());
+            }
+            let each: Vec<String> = many.iter().map(|(e, _)| e.join("; ")).collect();
             errs.push(format!(
                 "{}: matches none of its documented shapes: {}",
                 format_path(path),
@@ -540,10 +594,216 @@ fn one_of_error_spec(
     }
 }
 
-fn cold_field_hint(k: &str, s: &SchemaSpec) -> String {
-    let node = s.to_j();
-    let defs = &crate::discovery::schema()["$defs"];
-    crate::discovery::field_hint_text(k, &node, defs, "")
+const SYNONYMS: &[&[&str]] = &[
+    &["audio", "sfx", "sound"],
+    &["color", "colour"],
+    &["pos", "position"],
+    &["dir", "direction"],
+    &["rot", "rotation"],
+    &["len", "length"],
+    &["vel", "velocity"],
+];
+
+const LIGHT_GUESSES: [&str; 8] = [
+    "sun",
+    "sunlight",
+    "key_light",
+    "light",
+    "lights",
+    "sky_light",
+    "ambient",
+    "time_of_day",
+];
+
+const LIGHT_FIELDS: [&str; 9] = [
+    "look_preset",
+    "lighting",
+    "light_keys",
+    "default_lights",
+    "rim_light",
+    "point_lights",
+    "spot_lights",
+    "background",
+    "aerial_fog",
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let mut before = vec![0usize; bb.len() + 1];
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut cur = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            if i > 0 && j > 0 && ca == bb[j - 1] && ab[i - 1] == cb {
+                cur[j + 1] = cur[j + 1].min(before[j - 1] + 1);
+            }
+        }
+        std::mem::swap(&mut before, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bb.len()]
+}
+
+fn name_parts(s: &str) -> Vec<String> {
+    let mut parts: Vec<String> = s
+        .split(['_', '-', '.'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p = p.to_ascii_lowercase();
+            SYNONYMS
+                .iter()
+                .find(|row| row.contains(&p.as_str()))
+                .map_or(p, |row| row[0].to_owned())
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+fn closeness(query: &str, cand: &str) -> Option<(usize, usize)> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '.' | '_' | '-'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let (q, c) = (norm(query), norm(cand));
+    let q_len = q.chars().count();
+    let shorter = q_len.min(c.chars().count());
+    if c == q {
+        return Some((0, 0));
+    }
+    let (parts, candidate) = (name_parts(query), name_parts(cand));
+    if parts == candidate {
+        Some((1, 0))
+    } else if (shorter >= 3 && (c.contains(&q) || q.contains(&c)))
+        || (parts.len() >= 2 && parts.iter().all(|p| candidate.contains(p)))
+    {
+        Some((2, 0))
+    } else {
+        let d = edit_distance(&q, &c);
+        (d <= (q_len / 3).max(1)).then_some((3, d))
+    }
+}
+
+fn props_of_spec(node: &SchemaSpec, depth: usize) -> BTreeMap<&str, &SchemaSpec> {
+    let mut out = BTreeMap::new();
+    if depth > 4 {
+        return out;
+    }
+    let mut n = resolved_spec(node);
+    if matches!(n.ty, TypeSpec::One("array"))
+        && let Some(it) = n.items
+    {
+        n = resolved_spec(it);
+    }
+    for f in n.properties {
+        out.insert(f.name, &f.schema);
+    }
+    for branch in n.one_of.iter().chain(n.any_of).chain(n.all_of) {
+        for (k, p) in props_of_spec(branch, depth + 1) {
+            out.entry(k).or_insert(p);
+        }
+    }
+    out
+}
+
+/// Pure-Rust BFS hint finder over `&SchemaSpec` (zero `WIRE` parse even on cold error paths).
+fn field_hints_spec(query: &str, node: &SchemaSpec) -> Vec<String> {
+    let mut found: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut level: Vec<(String, &SchemaSpec)> = vec![(String::new(), node)];
+    for depth in 0..5 {
+        let mut next = Vec::new();
+        for (path, v) in &level {
+            for (k, child) in props_of_spec(v, 0) {
+                let p = if path.is_empty() {
+                    k.to_owned()
+                } else {
+                    format!("{path}.{k}")
+                };
+                let whole = closeness(query, &p).filter(|r| r.0 <= 1);
+                if let Some((class, d)) = closeness(query, k)
+                    .into_iter()
+                    .chain(whole)
+                    .min()
+                    .filter(|r| depth == 0 || r.0 != 2)
+                {
+                    found.push((class, depth, d, p.clone()));
+                }
+                next.push((p, child));
+            }
+        }
+        level = next;
+    }
+    found.sort_by(|a, b| (a.0, a.1, a.2, a.3.len(), &a.3).cmp(&(b.0, b.1, b.2, b.3.len(), &b.3)));
+    let Some(&(class, depth, ..)) = found.first() else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .filter(|f| f.1 == depth && (depth == 0 || f.0 == class))
+        .take(3)
+        .map(|f| f.3)
+        .collect()
+}
+
+fn format_alias_heal(a: &crate::spec::capability::SelfHealAlias, root_op: &str) -> HealInfo {
+    let hint = if a.target.starts_with("--") {
+        format!("{}; example: {}", a.note, a.snippet)
+    } else if a.op.is_none() {
+        format!(
+            "{}; example: {}; run: formframe {} spec",
+            a.note, a.snippet, a.target
+        )
+    } else {
+        let hint_op = a.op.unwrap_or(root_op);
+        format!(
+            "{}; example: {}; run: formframe tool describe --op {hint_op} --fields {} --json",
+            a.note, a.snippet, a.target
+        )
+    };
+    HealInfo {
+        did_you_mean: Some(a.target.to_owned()),
+        hint,
+    }
+}
+
+fn cold_field_hint(k: &str, s: &SchemaSpec, root_op: &str) -> (String, Option<HealInfo>) {
+    let alias_heal = crate::spec::capability::lookup_alias(Some(root_op), k)
+        .map(|a| format_alias_heal(a, root_op));
+    if LIGHT_GUESSES.contains(&k.to_ascii_lowercase().as_str()) {
+        let props = props_of_spec(s, 0);
+        let lights: Vec<&str> = LIGHT_FIELDS
+            .into_iter()
+            .filter(|f| props.contains_key(f))
+            .collect();
+        if !lights.is_empty() {
+            return (
+                format!("; lighting fields: {}", lights.join(", ")),
+                alias_heal,
+            );
+        }
+    }
+    let hints = field_hints_spec(k, s);
+    if hints.is_empty() {
+        return (String::new(), alias_heal);
+    }
+    let quoted: Vec<String> = hints.iter().map(|h| format!("'{h}'")).collect();
+    let text = format!("; did you mean {}?", quoted.join(", "));
+    let heal = alias_heal.or_else(|| {
+        let first = &hints[0];
+        Some(HealInfo {
+            did_you_mean: Some(first.clone()),
+            hint: format!(
+                "use '{first}' (run: formframe tool describe --op {root_op} --fields {first} --json)"
+            ),
+        })
+    });
+    (text, heal)
 }
 
 /// Zero-allocation pass over `s` mirroring `fields_spec`'s exact control flow and `bound` mutations.
@@ -667,6 +927,28 @@ fn fields_spec<'a>(
     bound: &mut bool,
     errs: &mut Vec<String>,
 ) {
+    let mut heal = None;
+    let root_op = match path.first().copied() {
+        Some(PathSeg::Root(r)) => r,
+        _ => "",
+    };
+    fields_spec_inner(
+        v, s, path, root_op, allow_refs, false, bound, errs, &mut heal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_spec_inner<'a>(
+    v: &'a J,
+    s: &'a SchemaSpec,
+    path: &mut Vec<PathSeg<'a>>,
+    root_op: &str,
+    allow_refs: bool,
+    allow_root_dry_run: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+    heal: &mut Option<HealInfo>,
+) {
     if allow_refs && matches!(v, J::Str(s) if s.starts_with('@') && s != "@rest") {
         return;
     }
@@ -682,12 +964,32 @@ fn fields_spec<'a>(
     }
     if let Some(key) = s.ref_name {
         if let Some(target) = resolve_ref(key) {
-            fields_spec(v, target, path, allow_refs, bound, errs);
+            fields_spec_inner(
+                v,
+                target,
+                path,
+                root_op,
+                allow_refs,
+                allow_root_dry_run,
+                bound,
+                errs,
+                heal,
+            );
         }
         return;
     }
     for part in s.all_of {
-        fields_spec(v, part, path, allow_refs, bound, errs);
+        fields_spec_inner(
+            v,
+            part,
+            path,
+            root_op,
+            allow_refs,
+            allow_root_dry_run,
+            bound,
+            errs,
+            heal,
+        );
     }
     if !s.one_of.is_empty() && !matches_required_choice_spec(v, s.one_of) {
         let mut any_ok = false;
@@ -702,10 +1004,21 @@ fn fields_spec<'a>(
             let mark = errs.len();
             let mut sink_bound = *bound;
             for a in s.one_of {
-                fields_spec(v, a, path, allow_refs, &mut sink_bound, errs);
-                tried.push((a, errs.split_off(mark)));
+                let mut branch_heal = None;
+                fields_spec_inner(
+                    v,
+                    a,
+                    path,
+                    root_op,
+                    allow_refs,
+                    false,
+                    &mut sink_bound,
+                    errs,
+                    &mut branch_heal,
+                );
+                tried.push((a, errs.split_off(mark), branch_heal));
             }
-            one_of_error_spec(v, tried, path, errs);
+            one_of_error_spec(v, tried, path, errs, heal);
             return;
         }
     }
@@ -776,11 +1089,19 @@ fn fields_spec<'a>(
             ConstVal::Str(st) => Some(*st),
             _ => None,
         });
-        let close = v
+        let best = v
             .s()
             .ok()
-            .and_then(|got| crate::discovery::suggest_closest(got, names))
-            .map_or(String::new(), |c| format!("did you mean '{c}'? "));
+            .and_then(|got| crate::discovery::suggest_closest(got, names));
+        let close = best.map_or(String::new(), |c| format!("did you mean '{c}'? "));
+        if let Some(c) = best
+            && heal.is_none()
+        {
+            *heal = Some(HealInfo {
+                did_you_mean: Some(c.to_owned()),
+                hint: format!("set {} to '{c}'", format_path(path)),
+            });
+        }
         let why = s.description.map(|d| format!(" ({d})")).unwrap_or_default();
         let dumped = arr(opts.iter().map(ConstVal::to_j)).dump();
         errs.push(format!(
@@ -814,7 +1135,7 @@ fn fields_spec<'a>(
         if let Some(it) = s.items {
             for (i, x) in a.iter().enumerate() {
                 path.push(PathSeg::Index(i));
-                fields_spec(x, it, path, allow_refs, bound, errs);
+                fields_spec_inner(x, it, path, root_op, allow_refs, false, bound, errs, heal);
                 path.pop();
             }
         }
@@ -826,6 +1147,16 @@ fn fields_spec<'a>(
             }
         }
         for (k, val) in obj {
+            if allow_root_dry_run && k == "dry_run" {
+                if !matches!(val, J::Bool(_)) {
+                    errs.push(format!(
+                        "{}.dry_run: expected boolean, got {}; check tool describe",
+                        format_path(path),
+                        val.got()
+                    ));
+                }
+                continue;
+            }
             let field = s.property(k.as_str());
             if field.is_none() && matches!(s.additional_properties, AddlProps::Closed) {
                 // past the shown lines only the count is read: skip the schema-wide hint search
@@ -835,7 +1166,11 @@ fn fields_spec<'a>(
                 }
                 let name = format_path(path);
                 let mut msg = format!("{name}: unknown field '{k}'");
-                msg.push_str(&cold_field_hint(k, s));
+                let (hint_txt, field_heal) = cold_field_hint(k, s, root_op);
+                msg.push_str(&hint_txt);
+                if heal.is_none() && field_heal.is_some() {
+                    *heal = field_heal;
+                }
                 if !s.properties.is_empty() {
                     let preview: Vec<&str> = s.properties.iter().map(|f| f.name).take(8).collect();
                     msg.push_str(&format!(
@@ -857,11 +1192,13 @@ fn fields_spec<'a>(
             if *val != J::Null {
                 if let Some(f) = field {
                     path.push(PathSeg::Key(k.as_str()));
-                    fields_spec(val, f, path, allow_refs, bound, errs);
+                    fields_spec_inner(val, f, path, root_op, allow_refs, false, bound, errs, heal);
                     path.pop();
                 } else if let AddlProps::Schema(extra) = s.additional_properties {
                     path.push(PathSeg::Key(k.as_str()));
-                    fields_spec(val, extra, path, allow_refs, bound, errs);
+                    fields_spec_inner(
+                        val, extra, path, root_op, allow_refs, false, bound, errs, heal,
+                    );
                     path.pop();
                 }
             }
@@ -1282,10 +1619,19 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     let found = crate::ops::lookup(op);
     let def = found.as_ref().and_then(|o| o.def());
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
+    let job_control = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::JobControl));
     let use_dyn = match &found {
         Some(crate::ops::Op::Ext(_)) => true,
         Some(crate::ops::Op::Builtin(d)) => reg.as_deref().is_some_and(|r| op_has_ext_hooks(d, r)),
         None => {
+            if let Some(a) = crate::spec::capability::lookup_alias(None, op) {
+                let msg = format!(
+                    "unknown operation '{op}'; run: formframe tool index; did you mean '{}'?",
+                    a.target
+                );
+                let h = format_alias_heal(a, op);
+                return crate::fail_heal(msg, h.did_you_mean, h.hint);
+            }
             let mut all_ops: Vec<&str> = crate::spec::OPS.iter().map(|o| o.name).collect();
             if let Some(r) = reg.as_deref() {
                 all_ops.extend(r.op_specs().map(|o| o.op));
@@ -1293,27 +1639,37 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
             if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
                 msg.push_str(&format!("; did you mean '{sugg}'?"));
+                return crate::fail_heal(
+                    msg,
+                    Some(sugg.to_owned()),
+                    format!("use op '{sugg}' (run: formframe tool describe --op {sugg} --json)"),
+                );
             }
             return fail(&msg);
         }
     };
     let mut bound = false;
+    let mut heal = None;
     if use_dyn {
         let merged = crate::ext::job_schema();
         let defs = &merged["$defs"];
         let spec = &defs[format!("op_{op}").as_str()];
-        fields_dyn(
+        fields_dyn_inner(
             j,
             spec,
             defs,
             op,
             allow_refs || coordinator,
+            job_control,
             &mut bound,
             &mut errs,
         )?;
         // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields_dyn`
         let open = spec["additionalProperties"] != J::Bool(false);
         for (k, v) in j.obj()? {
+            if job_control && k == "dry_run" {
+                continue;
+            }
             if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
                 let valid_keys: Vec<&str> = spec["properties"]
                     .obj()
@@ -1326,6 +1682,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                     .unwrap_or_default();
                 let mut msg = format!("{op}: unknown field '{k}'");
                 msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
+                if heal.is_none()
+                    && let Some(a) = crate::spec::capability::lookup_alias(Some(op), k)
+                {
+                    heal = Some(format_alias_heal(a, op));
+                }
                 let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
                 if !preview.is_empty() {
                     msg.push_str(&format!(
@@ -1342,17 +1703,23 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         let op_spec = def.expect("builtin op has def");
         let spec = &op_spec.schema;
         let mut path = vec![PathSeg::Root(op)];
-        fields_spec(
+        fields_spec_inner(
             j,
             spec,
             &mut path,
+            op,
             allow_refs || coordinator,
+            job_control,
             &mut bound,
             &mut errs,
+            &mut heal,
         );
         // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields_spec`
         let open = !matches!(spec.additional_properties, AddlProps::Closed);
         for (k, v) in j.obj()? {
+            if job_control && k == "dry_run" {
+                continue;
+            }
             if open && *v != J::Null && spec.property(k.as_str()).is_none() {
                 let valid_keys: Vec<&str> = spec
                     .properties
@@ -1361,7 +1728,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
                     .filter(|&p| p != "op")
                     .collect();
                 let mut msg = format!("{op}: unknown field '{k}'");
-                msg.push_str(&cold_field_hint(k, spec));
+                let (hint_txt, field_heal) = cold_field_hint(k, spec, op);
+                msg.push_str(&hint_txt);
+                if heal.is_none() && field_heal.is_some() {
+                    heal = field_heal;
+                }
                 let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
                 if !preview.is_empty() {
                     msg.push_str(&format!(
@@ -1375,7 +1746,7 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             }
         }
     }
-    refuse(errs)?;
+    refuse_heal(errs, heal)?;
     output_extension(
         op,
         found

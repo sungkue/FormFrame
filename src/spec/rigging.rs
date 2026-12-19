@@ -881,6 +881,21 @@ pub const FACET_RESULT_INSPECT: SchemaSpec = SchemaSpec {
             required: &["nodes", "clips", "primitives"],
             properties: &[
                 FieldSpec {
+                    name: "affordances",
+                    schema: SchemaSpec {
+                        ty: TypeSpec::One("array"),
+                        description: Some(
+                            "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match).",
+                        ),
+                        items: Some(&SchemaSpec {
+                            ty: TypeSpec::One("string"),
+                            ..SchemaSpec::EMPTY
+                        }),
+                        max_items: Some(4),
+                        ..SchemaSpec::EMPTY
+                    },
+                },
+                FieldSpec {
                     name: "body",
                     schema: SchemaSpec {
                         ref_name: Some("body_report"),
@@ -933,6 +948,21 @@ pub const FACET_RESULT_INSPECT: SchemaSpec = SchemaSpec {
                 "clips",
             ],
             properties: &[
+                FieldSpec {
+                    name: "affordances",
+                    schema: SchemaSpec {
+                        ty: TypeSpec::One("array"),
+                        description: Some(
+                            "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match).",
+                        ),
+                        items: Some(&SchemaSpec {
+                            ty: TypeSpec::One("string"),
+                            ..SchemaSpec::EMPTY
+                        }),
+                        max_items: Some(4),
+                        ..SchemaSpec::EMPTY
+                    },
+                },
                 FieldSpec {
                     name: "body",
                     schema: SchemaSpec {
@@ -1060,6 +1090,21 @@ pub const FACET_RESULT_RIG: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     required: &["mode"],
     properties: &[
+        FieldSpec {
+            name: "affordances",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some(
+                    "Context-triggered next capabilities, @facets, or CLI flags (<= 120 B; present only when asset or diagnostic signals match).",
+                ),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    ..SchemaSpec::EMPTY
+                }),
+                max_items: Some(4),
+                ..SchemaSpec::EMPTY
+            },
+        },
         FieldSpec {
             name: "binding",
             schema: SchemaSpec {

@@ -127,6 +127,7 @@ pub fn fail<T>(s: &str) -> R<T> {
 pub struct HintError {
     pub error: String,
     pub hint: String,
+    pub did_you_mean: Option<String>,
 }
 impl std::fmt::Display for HintError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,6 +140,19 @@ pub fn fail_hint<T>(error: impl Into<String>, hint: impl Into<String>) -> R<T> {
     Err(Box::new(HintError {
         error: error.into(),
         hint: hint.into(),
+        did_you_mean: None,
+    }))
+}
+
+pub fn fail_heal<T>(
+    error: impl Into<String>,
+    did_you_mean: Option<String>,
+    hint: impl Into<String>,
+) -> R<T> {
+    Err(Box::new(HintError {
+        error: error.into(),
+        hint: hint.into(),
+        did_you_mean,
     }))
 }
 // Every error names the file: `read_file` names it for open and size, these for the JSON.
