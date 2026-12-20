@@ -78,6 +78,7 @@ fn coefficient(value: &J, default: f64) -> R<f64> {
 struct Body<'a> {
     id: usize,
     pos: V,
+    previous: V,
     half: V,
     v: V,
     mass: f64,
@@ -97,31 +98,77 @@ pub(super) fn collider_bounds(c: &J) -> R<(V, V)> {
 }
 
 fn friction(v: V, n: V, dv: f64, mu: f64) -> V {
+    if dv == 0. || mu == 0. {
+        return n * dv;
+    }
     let tangent = v - n * v.dot(n);
     n * dv - tangent.unit() * (mu * dv).min(tangent.len())
 }
+
+// Relative to the proxy dimensions. Equal translations accumulate round-off
+// at different coordinates. A tiny gap keeps the latch without adding depth.
+const CONTACT_TOLERANCE: f64 = 1e-9;
 
 fn contact(a: &Body, b: &Body, spherical: bool) -> Option<(V, f64)> {
     let d = b.pos - a.pos;
     let h = a.half + b.half;
     if spherical {
+        let reach = h.0 * (1. + CONTACT_TOLERANCE);
+        if d.0.abs() > reach || d.1.abs() > reach || d.2.abs() > reach {
+            return None;
+        }
         let r = d.len();
-        return (r <= h.0).then(|| (if r > 1e-10 { d.unit() } else { V::Y }, h.0 - r));
+        return (r <= reach).then(|| (if r > 1e-10 { d.unit() } else { V::Y }, (h.0 - r).max(0.)));
     }
-    box_contact(d, h)
+    box_contact(d, b.previous - a.previous, h, CONTACT_TOLERANCE)
 }
 
-fn box_contact(d: V, h: V) -> Option<(V, f64)> {
+// Floor flags come first, followed by the lower triangle of unordered body pairs.
+fn pair_slot(count: usize, i: usize, k: usize) -> usize {
+    let hi = i.max(k);
+    count + hi * (hi - 1) / 2 + i.min(k)
+}
+
+#[path = "direct_support.rs"]
+mod support;
+use support::Stack;
+
+fn box_contact(d: V, previous: V, h: V, tolerance: f64) -> Option<(V, f64)> {
     let depths = std::array::from_fn::<_, 3, _>(|k| h.a()[k] - d.a()[k].abs());
-    if depths.iter().any(|&v| v < 0.) {
+    if depths
+        .iter()
+        .zip(h.a())
+        .any(|(&v, radius)| v < -tolerance * radius)
+    {
         return None;
     }
-    let k = (0..3)
+    let mut k = (0..3)
         .min_by(|&i, &j| depths[i].total_cmp(&depths[j]))
         .unwrap();
+    let (mut sign, mut depth) = (d.a()[k].signum(), depths[k].max(0.));
+    // On a narrow ledge, the smallest overlap can be sideways even for
+    // a vertical fall. Use the last face entered during this substep.
+    // Keep the minimum overlap for initial penetration and exact tangency.
+    if depth > 0. {
+        let mut least_remaining = f64::INFINITY;
+        for (i, start) in previous.a().into_iter().enumerate() {
+            let gap = start.abs() - h.a()[i];
+            if gap < 0. {
+                continue;
+            }
+            let distance = h.a()[i] - start.signum() * d.a()[i];
+            let remaining = distance / (gap + distance);
+            if remaining < least_remaining {
+                least_remaining = remaining;
+                k = i;
+                sign = start.signum();
+                depth = distance;
+            }
+        }
+    }
     let mut normal = [0.; 3];
-    normal[k] = d.a()[k].signum();
-    Some((V::from(normal), depths[k]))
+    normal[k] = sign;
+    Some((V::from(normal), depth))
 }
 
 // After separation the intersection is the contact patch, including its zero-width normal axis.
@@ -136,6 +183,9 @@ fn box_focus(a: &Body, center: V, half: V) -> V {
 fn static_contact(b: &Body, center: V, half: V, radius: Option<f64>) -> Option<(V, f64)> {
     let d = b.pos - center;
     if let Some(r) = radius {
+        if d.0.abs() > half.0 + r || d.1.abs() > half.1 + r || d.2.abs() > half.2 + r {
+            return None;
+        }
         let near = V::from(std::array::from_fn(|i| {
             d.a()[i].clamp(-half.a()[i], half.a()[i])
         }));
@@ -145,7 +195,12 @@ fn static_contact(b: &Body, center: V, half: V, radius: Option<f64>) -> Option<(
             return (length <= r).then(|| (delta.unit(), r - length));
         }
     }
-    box_contact(d, half + b.half)
+    let previous = if radius.is_some() {
+        d
+    } else {
+        b.previous - center
+    };
+    box_contact(d, previous, half + b.half, 0.)
 }
 
 // Each face crossing changes which coordinates contribute to the squared
@@ -219,21 +274,23 @@ impl Body<'_> {
     }
 }
 
-struct StaticSweep<'a> {
+struct StaticSurfaces<'a> {
     boxes: &'a [(V, V, String, &'a str)],
     floor: Option<(f64, &'a str)>,
     gravity: V,
     dt: f64,
+    radius: Option<f64>,
 }
 
-impl StaticSweep<'_> {
+impl StaticSurfaces<'_> {
     fn advance(
         &self,
-        b: &mut Body,
+        (k, b): (usize, &mut Body),
         (frame, end_time): (usize, f64),
         fixed: &mut [bool],
         grounded: &mut bool,
         impacts: &mut ImpactLog,
+        stack: &mut Stack,
     ) -> R<usize> {
         let mut remaining = self.dt;
         let mut contacts = 0;
@@ -275,6 +332,7 @@ impl StaticSweep<'_> {
             if let Some((speed, impulse)) = b.bounce(n, self.gravity, self.dt)
                 && entering
             {
+                let idx = impacts.rows.len();
                 impacts.emit(
                     (frame, (end_time - remaining).max(0.)),
                     b,
@@ -283,6 +341,9 @@ impl StaticSweep<'_> {
                     speed,
                     impulse,
                 )?;
+                if n.1 == 1. {
+                    stack.land(k, speed, (impacts.rows.len() > idx).then_some(idx));
+                }
             }
         }
         unreachable!()
@@ -373,6 +434,7 @@ fn build_bodies<'a>(
         bodies.push(Body {
             id,
             pos,
+            previous: pos,
             half,
             v,
             mass,
@@ -390,6 +452,7 @@ struct ImpactLog<'a> {
     event: &'a str,
     unconverged: Option<usize>,
     remaining: usize,
+    step_start: usize,
     rows: Vec<J>,
 }
 
@@ -403,6 +466,15 @@ fn impact_bytes(row: &J, labels: &[String]) -> usize {
 }
 
 impl ImpactLog<'_> {
+    fn reserve<T>(&mut self, pairs: &mut Vec<T>, limit: usize) -> R<()> {
+        if pairs.len() == pairs.capacity() {
+            let add = pairs.capacity().max(1).min(limit - pairs.len());
+            self.charge(add.saturating_mul(size_of::<T>()))?;
+            pairs.try_reserve_exact(add)?;
+        }
+        Ok(())
+    }
+
     fn charge(&mut self, bytes: usize) -> R<()> {
         if bytes > self.remaining {
             return fail(
@@ -478,13 +550,17 @@ fn contact_onset(
     Some((n, depth, !std::mem::replace(active, true)))
 }
 
-// Solve contacts that begin in the same substep against their original closing
-// speeds. Sequential independent bounces give the first actor an artificial lead.
+// A previously touching pair can accelerate when a third body hits it. Its
+// impulse must use the same velocity snapshot as newly closing pairs. Only
+// event emission depends on whether this is the start of a contact.
 struct PairImpact {
     i: usize,
     k: usize,
+    entering: bool,
     n: V,
-    depth: f64,
+    share: f64,
+    mu: f64,
+    bounce: f64,
     gap: f64,
     speed: f64,
     shift: f64,
@@ -494,58 +570,75 @@ struct PairImpact {
 fn resolve_impacts(
     hits: &mut [PairImpact],
     bodies: &mut [Body],
-    spherical: bool,
+    surfaces: &StaticSurfaces,
+    stack: &mut Stack,
     at: (usize, f64),
     log: &mut ImpactLog,
 ) -> R<()> {
     if hits.is_empty() {
         return Ok(());
     }
+    // On supported, slow, inelastic contacts both bodies can move by the
+    // 1.5 g dt settling speed. Bound iteration error to 1% of the gravity
+    // increment and its travel, separately in m/s and m. Fast or elastic
+    // impacts and free motion keep the tight solve.
+    let single = hits.len() == 1;
+    let fall = -surfaces.gravity.1 * surfaces.dt;
+    let resting = !single
+        && fall > 0.
+        && hits.iter().all(|h| h.speed < 3. * fall && h.bounce < 1.)
+        && stack.supported(hits);
+    let speed_tol = if resting {
+        (0.01 * fall).clamp(1e-12, 1e-4)
+    } else {
+        1e-12
+    };
+    let dist_tol = if resting {
+        (speed_tol * surfaces.dt).clamp(1e-12, 1e-7)
+    } else {
+        1e-12
+    };
     // Project accumulated impulses onto the Coulomb cone. An isolated pair
     // needs just the original closed-form bounce.
     for pass in 0..96 {
-        let mut residual = 0_f64;
+        let (mut distance, mut speed_sq) = (0_f64, 0_f64);
         for h in &mut *hits {
             let (left, right) = bodies.split_at_mut(h.k);
             let (a, b) = (&mut left[h.i], &mut right[0]);
-            let share = b.mass / (a.mass + b.mass);
-            let shift = if pass == 0 {
-                h.depth
-            } else {
-                (h.shift + (h.gap - (b.pos - a.pos).dot(h.n))).max(0.)
-            };
+            let share = h.share;
+            // A neighbouring contact may have moved either body even on pass zero.
+            let shift = (h.shift + (h.gap - (b.pos - a.pos).dot(h.n))).max(0.);
             let dx = shift - h.shift;
             a.pos = a.pos - h.n * (dx * share);
             b.pos = b.pos + h.n * (dx * (1. - share));
             h.shift = shift;
             let v = b.v - a.v - h.impulse;
-            let bounce = a.material.restitution.min(b.material.restitution);
-            let mu = (a.material.friction * b.material.friction).sqrt();
-            let dv = if pass == 0 {
-                (1. + bounce) * h.speed
+            let dv = if single {
+                (1. + h.bounce) * h.speed
             } else {
-                (bounce * h.speed - v.dot(h.n)).max(0.)
+                (h.bounce * h.speed - v.dot(h.n)).max(0.)
             };
-            let impulse = friction(v, h.n, dv, mu);
+            let impulse = friction(v, h.n, dv, h.mu);
             let change = impulse - h.impulse;
             a.v = a.v - change * share;
             b.v = b.v + change * (1. - share);
             h.impulse = impulse;
-            residual = residual.max(dx.abs()).max(change.len());
+            distance = distance.max(dx.abs());
+            speed_sq = speed_sq.max(change.dot(change));
         }
-        if hits.len() == 1 || residual < 1e-12 {
+        if single || (distance < dist_tol && speed_sq < speed_tol * speed_tol) {
             break;
         }
         crate::system::check_canceled()?;
-        if pass == 95 && residual > 1e-7 {
+        if pass == 95 && (distance > 1e-7 || speed_sq > 1e-14) {
             log.unconverged.get_or_insert(at.0);
         }
     }
     for h in hits {
         let (a, b) = (&bodies[h.i], &bodies[h.k]);
         let normal = h.impulse.dot(h.n);
-        if normal > 0. {
-            let pos = if spherical {
+        if h.entering && normal > 0. {
+            let pos = if surfaces.radius.is_some() {
                 a.pos + (b.pos - a.pos) * 0.5
             } else {
                 box_focus(a, b.pos, b.half)
@@ -556,7 +649,7 @@ fn resolve_impacts(
                 (num(b.id), b.surface),
                 pos,
                 h.speed,
-                a.mass * (b.mass / (a.mass + b.mass)) * normal,
+                a.mass * h.share * normal,
             )?;
         }
     }
@@ -576,6 +669,7 @@ struct Checkpoint {
     peak_step_at: Option<(usize, usize)>,
     last_velocity: Vec<V>,
     unconverged: Option<usize>,
+    step_start: usize,
     events: Vec<J>,
 }
 
@@ -659,6 +753,9 @@ fn solve_with(
     } else {
         0
     };
+    let support = pairs > 0 && liquid.is_none() && (floor_enabled || !boxes.is_empty());
+    let settle = support && gravity.1 < 0.;
+    let stack_slots = if support { count } else { 0 };
     let track_bytes = count
         .saturating_mul(end.saturating_add(1))
         .saturating_mul(size_of::<V>());
@@ -666,6 +763,7 @@ fn solve_with(
     let need = live_bytes
         .saturating_add(count.saturating_mul(size_of::<Body>() + 4 * size_of::<V>()))
         .saturating_add(count.saturating_add(pairs))
+        .saturating_add(stack_slots.saturating_mul(Stack::BYTES_PER_BODY))
         .saturating_add(count.saturating_mul(boxes.len()))
         .saturating_add(
             boxes
@@ -690,12 +788,14 @@ fn solve_with(
         })
         .collect::<R<Vec<_>>>()?;
     let ground = p["floor_surface"].s().unwrap_or("stone");
-    let sweep = (p["sweep_static"] == J::Bool(true)).then_some(StaticSweep {
+    let surfaces = StaticSurfaces {
         boxes: &colliders,
         floor: floor_enabled.then_some((floor, ground)),
         gravity,
         dt,
-    });
+        radius,
+    };
+    let sweep = (p["sweep_static"] == J::Bool(true)).then_some(&surfaces);
     if scene.script.is_some() || j["terra_fsi"] != J::Null {
         return fail("direct.physics requires unbound actors");
     }
@@ -706,6 +806,7 @@ fn solve_with(
         event: p["event"].s().unwrap_or("impact"),
         unconverged: None,
         remaining: impact_budget,
+        step_start: 0,
         rows: Vec::new(),
     };
     let start = j["frame"].u().or_else(|_| j["start_frame"].opt_u(0))?;
@@ -745,10 +846,11 @@ fn solve_with(
         let mut touching = vec![false; count + pairs];
         let mut fixed = vec![false; count * colliders.len()];
         let mut pending = Vec::<PairImpact>::new();
+        let mut stack = Stack::new(stack_slots);
         for (k, b) in bodies.iter().enumerate() {
             crate::system::check_canceled()?;
             let check_start = |surface: &str, depth: f64| -> R<()> {
-                if sweep.is_some() && depth > 1e-9 * b.half.0 {
+                if sweep.is_some() && depth > CONTACT_TOLERANCE * b.half.0 {
                     return fail(&format!(
                         "direct.physics.sweep_static: actor {} starts inside {surface} by {depth} m",
                         b.id
@@ -770,7 +872,7 @@ fn solve_with(
                 continue;
             }
             for (i, a) in bodies[..k].iter().enumerate() {
-                touching[count + k * (k - 1) / 2 + i] = contact(a, b, radius.is_some()).is_some();
+                touching[pair_slot(count, i, k)] = contact(a, b, radius.is_some()).is_some();
             }
         }
         for b in &mut bodies {
@@ -801,6 +903,7 @@ fn solve_with(
             peak_step_sq = old.peak_step_sq;
             peak_step_at = old.peak_step_at;
             impacts.unconverged = old.unconverged;
+            impacts.step_start = old.step_start;
             impacts.charge(
                 old.events
                     .iter()
@@ -822,10 +925,12 @@ fn solve_with(
                 // The previous final sweep already advanced this interval, but
                 // never resolved pairs or sampled its right endpoint. Do those now.
                 if !(sweep.is_some() && s == 0 && frame == first) {
+                    impacts.step_start = impacts.rows.len();
                     if let Some(r) = liquid {
                         fluid(&mut bodies, r, cohesion, viscosity, dt, &mut forces)?;
                     }
                     for (k, b) in bodies.iter_mut().enumerate() {
+                        b.previous = b.pos;
                         b.v = b.v + gravity * dt;
                         let step = b.v * dt;
                         if measure && step_frame >= start {
@@ -841,11 +946,12 @@ fn solve_with(
                         if let Some(sweep) = &sweep {
                             crate::system::check_canceled()?;
                             let hits = sweep.advance(
-                                b,
+                                (k, b),
                                 (step_frame, time),
                                 &mut fixed[k * colliders.len()..(k + 1) * colliders.len()],
                                 &mut touching[k],
                                 &mut impacts,
+                                &mut stack,
                             )?;
                             if step_frame >= start {
                                 contacts += hits;
@@ -854,37 +960,62 @@ fn solve_with(
                             b.pos = b.pos + step;
                         }
                     }
+                    // Resolve the landing before the swept interval is cached.
+                    if stack.landing {
+                        surfaces.settle_stacks(
+                            &mut bodies,
+                            &mut stack,
+                            &mut touching,
+                            &fixed,
+                            at,
+                            &mut impacts,
+                        )?;
+                    }
                 }
                 if s == steps {
                     // Only the swept interval belongs to the last frame, not its right endpoint.
                     break;
                 }
                 for iteration in 0..iterations {
+                    let mut corrected = false;
+                    stack.clear();
+                    if settle && (touching[..count].contains(&true) || fixed.contains(&true)) {
+                        let hits = surfaces.settle_stacks(
+                            &mut bodies,
+                            &mut stack,
+                            &mut touching,
+                            &fixed,
+                            at,
+                            &mut impacts,
+                        )?;
+                        if frame >= start {
+                            contacts += hits;
+                        }
+                    }
                     for k in 0..pair_count {
                         crate::system::check_canceled()?;
                         let (left, right) = bodies.split_at_mut(k);
                         let b = &mut right[0];
                         for (i, a) in left.iter_mut().enumerate() {
-                            let active = &mut touching[count + k * (k - 1) / 2 + i];
+                            let active = &mut touching[pair_slot(count, i, k)];
                             let hit = contact(a, b, radius.is_some());
                             let Some((n, depth, entering)) = contact_onset(active, hit, iteration)
                             else {
                                 continue;
                             };
+                            corrected = true;
                             contacts += usize::from(entering && frame >= start);
-                            let v = b.v - a.v;
-                            let speed = -v.dot(n);
-                            if entering && speed > 0. {
-                                if pending.len() == pending.capacity() {
-                                    let add = pending.capacity().max(1).min(pairs - pending.len());
-                                    impacts.charge(add.saturating_mul(size_of::<PairImpact>()))?;
-                                    pending.try_reserve_exact(add)?;
-                                }
+                            let speed = -(b.v - a.v).dot(n);
+                            if speed > 0. {
+                                impacts.reserve(&mut pending, pairs)?;
                                 pending.push(PairImpact {
                                     i,
                                     k,
+                                    entering,
                                     n,
-                                    depth,
+                                    share: b.mass / (a.mass + b.mass),
+                                    mu: (a.material.friction * b.material.friction).sqrt(),
+                                    bounce: a.material.restitution.min(b.material.restitution),
                                     gap: (b.pos - a.pos).dot(n) + depth,
                                     speed,
                                     shift: 0.,
@@ -895,20 +1026,13 @@ fn solve_with(
                             let share = b.mass / (a.mass + b.mass);
                             a.pos = a.pos - n * (depth * share);
                             b.pos = b.pos + n * (depth * (1. - share));
-                            if speed > 0. {
-                                let bounce = a.material.restitution.min(b.material.restitution);
-                                let mu = (a.material.friction * b.material.friction).sqrt();
-                                let dv = (1. + bounce) * speed;
-                                let impulse = friction(v, n, dv, mu);
-                                a.v = a.v - impulse * share;
-                                b.v = b.v + impulse * (1. - share);
-                            }
                         }
                     }
                     resolve_impacts(
                         &mut pending,
                         &mut bodies,
-                        radius.is_some(),
+                        &surfaces,
+                        &mut stack,
                         at,
                         &mut impacts,
                     )?;
@@ -924,6 +1048,7 @@ fn solve_with(
                             else {
                                 return Ok(());
                             };
+                            corrected = true;
                             contacts += usize::from(entering && frame >= start);
                             b.pos = b.pos + n * depth;
                             if let Some((speed, impulse)) = b.bounce(n, gravity, dt)
@@ -942,7 +1067,11 @@ fn solve_with(
                                 } else {
                                     ("floor", ground, b.pos - n * b.half.1)
                                 };
+                                let idx = impacts.rows.len();
                                 impacts.emit(at, b, (st(label), surface), pos, speed, impulse)?;
+                                if n.1 == 1. {
+                                    stack.land(k, speed, (impacts.rows.len() > idx).then_some(idx));
+                                }
                             }
                             Ok(())
                         };
@@ -959,6 +1088,19 @@ fn solve_with(
                                 None,
                             )?;
                         }
+                    }
+                    if stack.landing {
+                        surfaces.settle_stacks(
+                            &mut bodies,
+                            &mut stack,
+                            &mut touching,
+                            &fixed,
+                            at,
+                            &mut impacts,
+                        )?;
+                    }
+                    if !corrected {
+                        break;
                     }
                 }
                 if s == 0 {
@@ -997,6 +1139,7 @@ fn solve_with(
             peak_step_at,
             last_velocity,
             unconverged: impacts.unconverged,
+            step_start: impacts.step_start,
             events,
         })
     };

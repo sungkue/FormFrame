@@ -3615,7 +3615,7 @@ pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
         None => folder.join("sheets").join(id),
     }
 }
-fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {
+pub(crate) fn path(out: &Path, name: &str, i: usize) -> R<PathBuf> {
     Ok(if i == 0 {
         out.into()
     } else {

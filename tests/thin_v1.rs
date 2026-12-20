@@ -113,6 +113,16 @@ fn a_render_reuses_only_an_identical_preview_trajectory() {
     assert!(dir.join("render.png").is_file());
     assert_eq!(fs::read(&track).unwrap(), prior);
     assert_eq!(track.metadata().unwrap().modified().unwrap(), modified);
+    let tracks_only = job("unused.png").replace(r#""frame":0"#, r#""frame":0,"passes":[]"#);
+    let out = run_cli(&RUN, Some(&tracks_only), None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""trajectory_reused":true"#));
+    assert_eq!(track.metadata().unwrap().modified().unwrap(), modified);
+    assert!(!dir.join("unused.png").exists());
     for changed in [
         prior[1..].to_vec(),
         prior[..prior.len() - 1].to_vec(),
@@ -121,6 +131,8 @@ fn a_render_reuses_only_an_identical_preview_trajectory() {
         fs::write(&track, &changed).unwrap();
         assert!(refused(&DRY, &job("other.png")).contains("trajectory_out already exists"));
         assert!(refused(&RUN, &job("other.png")).contains("trajectory_out already exists"));
+        let error = refused(&RUN, &tracks_only);
+        assert!(error.contains("content differs") && error.contains("--override trajectory_out="));
         assert_eq!(fs::read(&track).unwrap(), changed);
         assert!(!dir.join("other.png").exists());
     }

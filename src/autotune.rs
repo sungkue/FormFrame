@@ -126,21 +126,19 @@ pub(crate) fn run(
         return fail("--pick-cell writes a patch and cannot be combined with dry_run");
     }
     let mut job = patched;
+    if !fragments.is_empty() {
+        crate::ops::resolve_overrides(&mut job)?;
+    }
     // Fork workers and the join share one scene.json: a scoped shot writes `<stem>.<scope>.<ext>` unless output was overridden.
     let explicit_output = fragments
         .iter()
         .flat_map(|f| &f.params)
         .any(|(k, _)| k == "output");
-    let new_output = match (job["output"].s().ok().map(Path::new), opts.scope.as_deref()) {
-        // Overrides skip `ops::resolve`; a relative `output=` means the caller's folder, not the daemon's.
-        (Some(p), _) if explicit_output => Some(std::path::absolute(p)?),
-        (Some(p), Some(scope)) if job["op"].s().ok() == Some("shot") => {
-            Some(scoped_output(p, scope))
-        }
-        _ => None,
-    };
-    if let Some(out) = new_output {
-        job["output"] = st(&out.to_string_lossy());
+    if !explicit_output
+        && job["op"].s().ok() == Some("shot")
+        && let (Ok(p), Some(scope)) = (job["output"].s(), opts.scope.as_deref())
+    {
+        job["output"] = st(&scoped_output(Path::new(p), scope).to_string_lossy());
     }
     if job["op"].s().ok() == Some("shot") {
         for code in &opts.allow {
@@ -148,10 +146,10 @@ pub(crate) fn run(
             let _ = job["intent_allow"].push(st(code));
         }
     }
-    let moved = if opts.is_final && !dry && opts.pick_cell.is_none() && opts.explore.is_none() {
-        move_aside(&job)
-    } else {
+    let moved = if dry {
         Vec::new()
+    } else {
+        prepare_outputs(&job, job_path, opts)?
     };
     let res = gate(&job, job_path, opts, &fragments, send);
     for (orig, bak) in moved {
@@ -178,52 +176,91 @@ fn scoped_output(out: &Path, scope: &str) -> PathBuf {
     })
 }
 
-/// `--final` may replace a shot's existing files (output, `<stem>_<pass>.<ext>` siblings, track/world side files, the
-/// contact sheet): they are renamed to `<path>.<pid>.bak` before the render instead of deleted, so a failed render
-/// loses nothing.
-fn move_aside(job: &J) -> Vec<(PathBuf, PathBuf)> {
-    let Some(out) = job["output"]
-        .s()
-        .ok()
-        // shortcut: an async shot returns before it writes, so it keeps the exists-check; upgrade if --final async is needed.
-        .filter(|_| job["op"].s().ok() == Some("shot") && job["async"] != J::Bool(true))
-        .map(Path::new)
-    else {
-        return Vec::new();
-    };
-    let (stem, ext) = (
-        out.file_stem().unwrap_or_default().to_string_lossy(),
-        out.extension().unwrap_or_default().to_string_lossy(),
-    );
-    let siblings = job["passes"]
-        .items()
-        .unwrap_or_default()
-        .iter()
-        .skip(1)
-        .filter_map(|n| n.s().ok())
-        .map(|n| out.with_file_name(format!("{stem}_{n}.{ext}")));
-    let side_files = crate::shot::TRACK_OUTPUTS
+fn shot_paths(job: &J) -> Vec<PathBuf> {
+    // A tracks-only shot has no primary image or video path.
+    let mut paths: Vec<_> = crate::batch::side_outputs(job)
         .into_iter()
-        .filter_map(|f| job[f].s().ok())
-        .chain(crate::shot::sidecars(job))
-        .map(PathBuf::from);
-    // a png_seq output is a folder; its sheet sits beside it
-    let sheet = crate::shot::sheet_path(out, job["format"].s().ok() == Some("png_seq"));
-    let mut moved = Vec::new();
-    for p in std::iter::once(out.to_path_buf())
-        .chain(siblings)
-        .chain(side_files)
-        .chain([sheet])
-        .filter(|p| p.is_file())
+        .map(PathBuf::from)
+        .collect();
+    if !crate::shot::tracks_only(job)
+        && let Ok(output) = job["output"].s()
     {
+        let out = Path::new(output);
+        let seq = crate::shot::output_ext(job).is_none();
+        if !seq {
+            paths.push(out.to_path_buf());
+            for (i, pass) in job["passes"]
+                .items()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .skip(1)
+            {
+                if let Ok(p) = pass.s().and_then(|n| crate::shot::path(out, n, i)) {
+                    paths.push(p);
+                }
+            }
+        }
+        paths.push(crate::shot::sheet_path(out, seq));
+    }
+    paths
+}
+
+/// Check the entire write set before moving a single file. Both --final and
+/// --out-patch may replace files that the CLI has already finished reading.
+fn prepare_outputs(job: &J, source: Option<&Path>, opts: &GateOpts) -> R<Vec<(PathBuf, PathBuf)>> {
+    use crate::pal::paths::canonical_key;
+    let render =
+        job["op"].s().ok() == Some("shot") && opts.explore.is_none() && opts.pick_cell.is_none();
+    let patch = opts
+        .out_patch
+        .as_deref()
+        .filter(|_| render || opts.pick_cell.is_some());
+    // Async shots return before they write and must keep the exists-check.
+    let replace = render && opts.is_final && job["async"] != J::Bool(true);
+    if !replace && patch.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut paths = if render { shot_paths(job) } else { Vec::new() };
+    paths.retain(|p| patch.is_some() || p.is_file());
+    let mut targets = std::collections::BTreeSet::new();
+    for p in paths.iter().map(PathBuf::as_path).chain(patch) {
+        if !targets.insert(canonical_key(p)?) {
+            return fail(&format!("shot: duplicate output path: {}", p.display()));
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inputs = crate::validate::collect_input_paths(job)?;
+    let overrides = crate::override_merge::override_items(opts.overrides.as_deref().unwrap_or(""))
+        .filter(|item| !item.contains('='))
+        .map(Path::new);
+    for p in source
+        .into_iter()
+        .chain(overrides)
+        .chain(inputs.iter().map(|(_, s)| Path::new(s)))
+    {
+        if p.is_file() && targets.contains(&canonical_key(p)?) {
+            return fail(&format!(
+                "shot: output would replace input {}; choose a different output path",
+                p.display()
+            ));
+        }
+    }
+    if !replace {
+        return Ok(Vec::new());
+    }
+    let mut moved = Vec::new();
+    for p in paths.into_iter().filter(|p| patch.is_none() || p.is_file()) {
         let mut bak = p.clone().into_os_string();
         bak.push(format!(".{}.bak", std::process::id()));
         // A file that cannot be moved stays put, and the shot's own exists-check refuses it.
-        if std::fs::rename(&p, &bak).is_ok() {
+        if !Path::new(&bak).exists() && std::fs::rename(&p, &bak).is_ok() {
             moved.push((p, PathBuf::from(bak)));
         }
     }
-    moved
+    Ok(moved)
 }
 
 /// Highest `N` among `dir/cell-N.patch.json`: the cell count of the shard's last sweep.
@@ -787,6 +824,71 @@ mod tests {
                 explicit
             ]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn overridden_tracks_and_inputs_are_resolved_before_daemon_dispatch() {
+        let opts = GateOpts {
+            overrides: Some("trajectory_out=path.json,events_out=hits.json,model=ball.glb".into()),
+            ..Default::default()
+        };
+        run(&job(), None, &opts, &mut |j| {
+            for (k, path) in [
+                ("trajectory_out", "path.json"),
+                ("events_out", "hits.json"),
+                ("model", "ball.glb"),
+            ] {
+                assert_eq!(Path::new(j[k].s()?), std::path::absolute(path)?);
+            }
+            Ok(obj([("result", obj([]))]))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn final_and_out_patch_cannot_replace_inputs_or_each_other() {
+        let d = temp("protect");
+        let scene = d.join("job.json");
+        let model = d.join("ball.glb");
+        let patch = d.join("settings.json");
+        let track = d.join("track.json");
+        for p in [&scene, &model, &patch, &track] {
+            std::fs::write(p, "{}").unwrap();
+        }
+        let mut j = job();
+        j["passes"] = arr([]);
+        j["model"] = st(&model.to_string_lossy());
+        j["trajectory_out"] = st(&track.to_string_lossy());
+        for (dest, out_patch) in [
+            (&scene, None),
+            (&patch, None),
+            (&model, None),
+            (&track, Some(&scene)),
+            (&track, Some(&model)),
+            (&track, Some(&track)),
+        ] {
+            j["state_out"] = if out_patch.is_none() {
+                st(&dest.to_string_lossy())
+            } else {
+                J::Null
+            };
+            let opts = GateOpts {
+                is_final: out_patch.is_none(),
+                overrides: Some(patch.to_string_lossy().into_owned()),
+                out_patch: out_patch.cloned(),
+                ..Default::default()
+            };
+            let err = run(&j, Some(&scene), &opts, &mut |_| {
+                panic!("must refuse before dispatch")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("output"), "{err}");
+            for p in [&scene, &model, &patch, &track] {
+                assert_eq!(std::fs::read(p).unwrap(), b"{}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 4);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -5,7 +5,7 @@ use crate::{
     gate::merge_frames,
     json::*,
     math::{M, Q, V},
-    mesh_bvh::{FlatBvh, MeshCollisionAsset, mesh_display_name},
+    mesh_bvh::{Aabb, FlatBvh, MeshCollisionAsset, mesh_display_name, tri_tri_intersect},
     model::{Model, World},
     motion_diff::round4,
 };
@@ -161,6 +161,7 @@ pub enum GripMode {
     },
     SurfaceContact {
         prop_meshes: Vec<usize>,
+        prop_double_sided: Vec<bool>,
         hand_verts: Vec<(usize, Vec<usize>)>,
         hand_fallback_nodes: Vec<usize>,
         max_gap_cm: f64,
@@ -348,12 +349,17 @@ impl GripConstraintSet {
                 if fallback_nodes.is_empty() {
                     fallback_nodes.push(hand_bone);
                 }
+                let prop_double_sided: Vec<bool> = prop_meshes
+                    .iter()
+                    .map(|&pmi| m.meshes[pmi].double_sided)
+                    .collect();
                 let max_gap_cm = item["max_gap_cm"].opt_f(max_distance_cm)?;
                 let max_penetration_cm = item["max_penetration_cm"].opt_f(0.5)?;
                 (
                     "surface_contact",
                     GripMode::SurfaceContact {
                         prop_meshes,
+                        prop_double_sided,
                         hand_verts,
                         hand_fallback_nodes: fallback_nodes,
                         max_gap_cm,
@@ -485,6 +491,7 @@ impl GripConstraintSet {
                 }
                 GripMode::SurfaceContact {
                     prop_meshes,
+                    prop_double_sided,
                     hand_verts,
                     hand_fallback_nodes,
                     max_gap_cm,
@@ -495,41 +502,139 @@ impl GripConstraintSet {
                     let mut focus_gap = w[spec.hand_bone].1;
                     let mut focus_pen = w[spec.hand_bone].1;
 
-                    let mut eval_pt = |p: V| {
-                        for &pmi in prop_meshes {
-                            let ma = &asset.meshes[pmi];
-                            let (sd, _) = frame_bvhs[pmi].signed_distance(
-                                p,
-                                &frame_verts[pmi],
-                                &m.meshes[pmi].triangles,
-                                ma.is_closed,
-                                ma.normal_sign,
-                            );
-                            if sd >= 0.0 {
-                                if sd < min_gap_m {
-                                    min_gap_m = sd;
+                    for (p_idx, &pmi) in prop_meshes.iter().enumerate() {
+                        let ma = &asset.meshes[pmi];
+                        let pverts = &frame_verts[pmi];
+                        let ptris = &m.meshes[pmi].triangles;
+                        let pbvh = &frame_bvhs[pmi];
+                        let ds_open =
+                            !ma.is_closed && prop_double_sided.get(p_idx).copied().unwrap_or(false);
+                        if ds_open {
+                            let mut min_interior_sd = f64::INFINITY;
+                            let mut max_interior_sd = f64::NEG_INFINITY;
+                            let mut min_interior_pt = V::default();
+                            let mut max_interior_pt = V::default();
+                            let mut eval_ds_pt = |p: V| {
+                                let (dist, closest, face_n) =
+                                    pbvh.nearest_surface(p, pverts, ptris);
+                                if !dist.is_finite() {
+                                    return;
+                                }
+                                if dist < min_gap_m {
+                                    min_gap_m = dist;
                                     focus_gap = p;
                                 }
+                                let out_n = face_n * ma.normal_sign;
+                                let delta = p - closest;
+                                let nd = delta.dot(out_n);
+                                let tang = delta - out_n * nd;
+                                if tang.dot(tang) <= 1e-12 {
+                                    if nd < min_interior_sd {
+                                        min_interior_sd = nd;
+                                        min_interior_pt = p;
+                                    }
+                                    if nd > max_interior_sd {
+                                        max_interior_sd = nd;
+                                        max_interior_pt = p;
+                                    }
+                                }
+                            };
+                            if !hand_verts.is_empty() {
+                                for (mi, vis) in hand_verts {
+                                    for &vi in vis {
+                                        eval_ds_pt(frame_verts[*mi][vi]);
+                                    }
+                                }
                             } else {
-                                min_gap_m = min_gap_m.min(0.0);
-                                let pd = -sd;
-                                if pd > max_pen_m {
-                                    max_pen_m = pd;
-                                    focus_pen = p;
+                                for &bn in hand_fallback_nodes {
+                                    eval_ds_pt(w[bn].1);
                                 }
                             }
-                        }
-                    };
-
-                    if !hand_verts.is_empty() {
-                        for (mi, vis) in hand_verts {
-                            for &vi in vis {
-                                eval_pt(frame_verts[*mi][vi]);
+                            if min_interior_sd < -1e-4 && max_interior_sd > 1e-4 {
+                                min_gap_m = min_gap_m.min(0.0);
+                                let (depth, pt) = if -min_interior_sd <= max_interior_sd {
+                                    (-min_interior_sd, min_interior_pt)
+                                } else {
+                                    (max_interior_sd, max_interior_pt)
+                                };
+                                if depth > max_pen_m {
+                                    max_pen_m = depth;
+                                    focus_pen = pt;
+                                }
                             }
-                        }
-                    } else {
-                        for &bn in hand_fallback_nodes {
-                            eval_pt(w[bn].1);
+                            for (mi, vis) in hand_verts {
+                                let mut in_hand = vec![false; m.meshes[*mi].verts.len()];
+                                for &vi in vis {
+                                    in_hand[vi] = true;
+                                }
+                                let hverts = &frame_verts[*mi];
+                                for &[a0, a1, a2] in &m.meshes[*mi].triangles {
+                                    if !(in_hand[a0] || in_hand[a1] || in_hand[a2]) {
+                                        continue;
+                                    }
+                                    let (va0, va1, va2) = (hverts[a0], hverts[a1], hverts[a2]);
+                                    let tri_bb = Aabb::from_tri(va0, va1, va2);
+                                    pbvh.visit_overlaps(tri_bb, |ti| {
+                                        let [b0, b1, b2] = ptris[ti as usize];
+                                        let (vb0, vb1, vb2) = (pverts[b0], pverts[b1], pverts[b2]);
+                                        if let Some(hit_pt) =
+                                            tri_tri_intersect(va0, va1, va2, vb0, vb1, vb2)
+                                        {
+                                            let pn = (vb1 - vb0).cross(vb2 - vb0);
+                                            if pn.dot(pn) > 1e-22 {
+                                                let pn_u = pn.unit();
+                                                let d0 = (va0 - vb0).dot(pn_u);
+                                                let d1 = (va1 - vb0).dot(pn_u);
+                                                let d2 = (va2 - vb0).dot(pn_u);
+                                                let d_min = d0.min(d1).min(d2);
+                                                let d_max = d0.max(d1).max(d2);
+                                                if d_min < -1e-6 && d_max > 1e-6 {
+                                                    min_gap_m = min_gap_m.min(0.0);
+                                                    let depth = (-d_min).min(d_max);
+                                                    if depth > max_pen_m {
+                                                        max_pen_m = depth;
+                                                        focus_pen = hit_pt;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        } else {
+                            let mut eval_pt = |p: V| {
+                                let (sd, _) = pbvh.signed_distance(
+                                    p,
+                                    pverts,
+                                    ptris,
+                                    ma.is_closed,
+                                    ma.normal_sign,
+                                );
+                                if sd >= 0.0 {
+                                    if sd < min_gap_m {
+                                        min_gap_m = sd;
+                                        focus_gap = p;
+                                    }
+                                } else {
+                                    min_gap_m = min_gap_m.min(0.0);
+                                    let pd = -sd;
+                                    if pd > max_pen_m {
+                                        max_pen_m = pd;
+                                        focus_pen = p;
+                                    }
+                                }
+                            };
+                            if !hand_verts.is_empty() {
+                                for (mi, vis) in hand_verts {
+                                    for &vi in vis {
+                                        eval_pt(frame_verts[*mi][vi]);
+                                    }
+                                }
+                            } else {
+                                for &bn in hand_fallback_nodes {
+                                    eval_pt(w[bn].1);
+                                }
+                            }
                         }
                     }
 

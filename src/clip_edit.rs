@@ -116,7 +116,7 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         &mut stage_ms,
     )?;
     let mut poses = base.poses;
-    let retime = stages::apply_retime_and_appends(
+    let timeline = stages::apply_retime_and_appends(
         m,
         j,
         &mut poses,
@@ -135,13 +135,24 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         src_clip.as_ref(),
         src_anim,
         base.loco_events,
-        retime.as_ref(),
+        timeline.retime.as_ref(),
         has_6dof,
         &mut applied,
         &mut warnings,
         &mut stage_ms,
     )?;
-    let morph = stages::build_morph_tracks(m, j, src_clip.as_ref(), n, fps, &mut applied)?;
+    let morph = stages::build_morph_tracks(
+        m,
+        j,
+        src_clip.as_ref(),
+        src_anim,
+        base.src_n,
+        &timeline,
+        n,
+        fps,
+        layers.loop_blend_count,
+        &mut applied,
+    )?;
 
     let unit_cm = 100. * mpu;
     let bake_keys = j["bake_to_clip"] == J::Bool(true);

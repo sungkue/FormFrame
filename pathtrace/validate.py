@@ -94,9 +94,18 @@ def validate(data):
         flag(warnings, outside01(materials["base"]), "base color outside [0,1]")
         for name in ("baseMap", "mrMap", "normalMap"):
             ids = materials[name].astype(np.int64)  # ntex is u32 and may exceed i32
+            packed = ids < -1
             if name == "normalMap":
-                packed = ids < -1
                 ids[packed] = -(ids[packed]+2)//256-1
+            elif name == "baseMap":
+                p = -(ids[packed] + 2)
+                ids[packed] = (p & 0x3ff) - 1
+                flag(errors, (p < 0) | (p > 0x7ffffffe), "baseMap packed value out of range")
+            elif name == "mrMap":
+                p = -(ids[packed] + 2)
+                ids[packed] = (p & 0x7fff) - 1
+                em = p >> 15
+                flag(errors, (p < 0) | (em < 0) | (em >= ntex), f"emissiveMap outside [0,{ntex})")
             flag(errors, (ids < -1) | (ids >= ntex), f"{name} outside [-1,{ntex})")
 
     try:
@@ -135,14 +144,46 @@ def validate(data):
     return errors, warnings, stats
 
 
+def validate_vert_delta(data, nv):
+    """Validate a PTV1 vertex delta file against a scene vertex count."""
+    errors = []
+    offset = 0
+    if len(data) < 8:
+        return ["truncated PTV1 header"]
+    magic, span_count = data[:8].view(U4).tolist()
+    offset = 8
+    if magic != 0x31565450:
+        return [f"bad PTV1 magic 0x{magic:08x}"]
+    for i in range(span_count):
+        if len(data) - offset < 8:
+            errors.append(f"truncated span {i} header")
+            break
+        v_start, v_count = data[offset:offset + 8].view(U4).tolist()
+        offset += 8
+        if v_start > nv or v_count > nv - v_start:
+            errors.append(f"span {i}: [{v_start}, {v_start + v_count}) exceeds {nv} vertices")
+            break
+        need = v_count * VERTEX.itemsize
+        if need > len(data) - offset:
+            errors.append(f"truncated span {i} vertices")
+            break
+        verts = data[offset:offset + need].view(VERTEX)
+        offset += need
+        with np.errstate(all="ignore"):
+            check_floats(f"span[{i}]", verts, errors, [])
+    if offset != len(data) and not errors:
+        errors.append(f"{len(data) - offset} trailing bytes in PTV1")
+    return errors
+
+
 def self_test():
-    def scene(index=2, material=0, base_map=0, x=0.0, tail=b""):
+    def scene(index=2, material=0, base_map=0, mr_map=-1, x=0.0, tail=b""):
         v = np.zeros(3, VERTEX)
         v["p"] = np.eye(3)
         v["p"][0, 1] = x
         v["n"] = (0, 0, 1)
         m = np.zeros(1, MAT)
-        m["baseMap"], m["mrMap"], m["normalMap"] = base_map, -1, -1
+        m["baseMap"], m["mrMap"], m["normalMap"] = base_map, mr_map, -1
         blob = (np.array([MAGIC, 3, 1, 1, 1], U4).tobytes() + v.tobytes()
                 + np.array([0, 1, index, material], U4).tobytes() + m.tobytes()
                 + np.array([1, 1], U4).tobytes() + b"\xff" * 4 + tail)
@@ -150,11 +191,26 @@ def self_test():
 
     good = scene()
     assert validate(good)[:2] == ([], []), validate(good)
+    packed_spec_base = -2 - ((1 & 0x3ff) | (32 << 10) | (32 << 17) | (32 << 24))
+    packed_spec_nobase = -2 - ((0 & 0x3ff) | (64 << 10) | (64 << 17) | (64 << 24))
+    packed_mr_em = -2 - ((1 & 0x7fff) | (0 << 15))
+    packed_nomr_em = -2 - ((0 & 0x7fff) | (0 << 15))
+    for ok in (scene(base_map=packed_spec_base), scene(base_map=packed_spec_nobase),
+               scene(mr_map=packed_mr_em), scene(mr_map=packed_nomr_em)):
+        assert validate(ok)[:2] == ([], []), validate(ok)
+    bad_spec_base = -2 - ((2 & 0x3ff) | (64 << 10) | (64 << 17) | (64 << 24))
+    bad_mr_em = -2 - ((0 & 0x7fff) | (1 << 15))
     bad_magic = good.copy()
     bad_magic[0] = 0
-    for bad in (scene(index=3), scene(material=1), scene(base_map=1), scene(base_map=-2),
+    for bad in (scene(index=3), scene(material=1), scene(base_map=1),
+                scene(base_map=bad_spec_base), scene(mr_map=bad_mr_em),
                 scene(x=np.nan), scene(tail=b"\0"), good[:-1], good[:100], good[:3], bad_magic):
         assert len(validate(bad)[0]) == 1, validate(bad)
+    v_delta = np.zeros(2, VERTEX)
+    v_delta["n"] = (0, 0, 1)
+    ptv = np.frombuffer(np.array([0x31565450, 1, 1, 2], U4).tobytes() + v_delta.tobytes(), np.uint8)
+    assert validate_vert_delta(ptv, 3) == []
+    assert validate_vert_delta(ptv, 2) != []
     def instanced(first=0, count=1, copies=1, matrix=np.eye(4)):
         tail = np.array([1, first, count, copies], U4).tobytes() + matrix.astype("<f4").tobytes()
         data = scene(tail=tail).copy()

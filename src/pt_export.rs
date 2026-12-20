@@ -10,18 +10,31 @@ use crate::{
     json::{J, arr, num, obj, parse, st},
     material::{GpuPaintDesc, Materials, Texture},
     math::{M, Tr, V},
-    model::{Model, World},
+    model::{Clip, Model, World},
 };
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs::File,
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 mod foliage;
 mod terrain;
+
+const NATIVE_EXTENSIONS: &[&str] = &[
+    "KHR_mesh_quantization",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+];
+const HARD_BLOCKED_EXTENSIONS: &[&str] = &[
+    "KHR_draco_mesh_compression",
+    "EXT_meshopt_compression",
+    "KHR_texture_basisu",
+    "EXT_texture_webp",
+];
 
 pub fn export(job: &Path, out: &Path) -> Result<(), String> {
     export_at(job, out, 0.0)
@@ -31,13 +44,126 @@ pub fn export_at(job: &Path, out: &Path, time_s: f64) -> Result<(), String> {
     if !time_s.is_finite() || time_s < 0. {
         return Err("path: time must be a finite non-negative number".into());
     }
-    write_scene(job, Some(out), time_s)
+    write_scene_inner(job, Some(out), time_s, &[])
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
+pub fn export_sequence(job: &Path, out: &Path, times_file: &Path) -> Result<J, String> {
+    let inner = || -> R<J> {
+        let budget = crate::system::mem_budget_bytes();
+        let parsed = parse(&crate::buffers::read_file(times_file, budget as u64)?)?;
+        let items = parsed.items()?;
+        if items.is_empty() {
+            return fail("path: --times-file must contain at least one time");
+        }
+        let mut times = Vec::with_capacity(items.len());
+        for v in items {
+            let t = v.f()?;
+            if !t.is_finite() || t < 0.0 {
+                return fail("path: --times-file entries must be finite non-negative seconds");
+            }
+            times.push(t);
+        }
+        write_scene_inner(job, Some(out), times[0], &times[1..])
+    };
+    inner().map_err(|e| e.to_string())
+}
+
 pub fn inspect(job: &Path) -> R<J> {
-    write_scene(job, None, 0.0)
+    write_scene_inner(job, None, 0.0, &[])
+}
+
+pub fn patch_dof_cameras(
+    job: &Path,
+    cams: &Path,
+    first: usize,
+    count: usize,
+    step: usize,
+) -> Result<(), String> {
+    let inner = || -> R<()> {
+        let budget = crate::system::mem_budget_bytes();
+        let j = parse(&crate::buffers::read_file(job, budget as u64)?)?;
+        let mut unsupported = Vec::new();
+        validate_dof(&j, &mut unsupported)?;
+        if !unsupported.is_empty() {
+            return fail(&format!(
+                "path: unsupported fields {}",
+                unsupported.join(", ")
+            ));
+        }
+        let d = &j["dof"];
+        if *d == J::Null || *d == J::Bool(false) {
+            return Ok(());
+        }
+        let (aperture, focus_distance, focus_keys) = if *d == J::Bool(true) {
+            (2.0, None, &[][..])
+        } else {
+            (
+                d["aperture"].opt_f(2.0)?,
+                (d["focus_distance"] != J::Null)
+                    .then(|| d["focus_distance"].f())
+                    .transpose()?,
+                d["focus_keys"].list()?,
+            )
+        };
+        if aperture <= 0.0 {
+            return Ok(());
+        }
+        let mut bytes = std::fs::read(cams)?;
+        let expected = 4usize
+            .checked_add(count.checked_mul(32).ok_or("camera byte overflow")?)
+            .ok_or("camera byte overflow")?;
+        if bytes.len() != expected {
+            return fail(&format!(
+                "path: expected {expected} camera bytes in {}, got {}",
+                cams.display(),
+                bytes.len()
+            ));
+        }
+        let hdr_count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        if hdr_count != count {
+            return fail("path: camera file count mismatch");
+        }
+        let rd_f32 = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as f64;
+        let mut pairs = Vec::with_capacity(count);
+        let mut any_blur = false;
+        for i in 0..count {
+            let base = 4 + i * 32;
+            let eye = V(rd_f32(base), rd_f32(base + 4), rd_f32(base + 8));
+            let target = V(rd_f32(base + 12), rd_f32(base + 16), rd_f32(base + 20));
+            let fov_deg = rd_f32(base + 24);
+            let frame = first
+                .checked_add(i.checked_mul(step).ok_or("frame overflow")?)
+                .ok_or("frame overflow")?;
+            let focus_m = if !focus_keys.is_empty() {
+                crate::shot::direct::focus(focus_keys, frame)?
+            } else if let Some(fd) = focus_distance {
+                fd
+            } else {
+                (eye - target).len().max(1e-3)
+            };
+            let lens_radius_m =
+                aperture * (8.0 / 540.0) * focus_m * (fov_deg.to_radians() * 0.5).tan();
+            if !focus_m.is_finite() || focus_m <= 0.0 || !lens_radius_m.is_finite() {
+                return fail("path: invalid computed DOF parameters");
+            }
+            if lens_radius_m > 0.0 {
+                any_blur = true;
+            }
+            pairs.push((focus_m as f32, lens_radius_m as f32));
+        }
+        if any_blur {
+            bytes.reserve(count * 8);
+            for (focus_m, lens_radius_m) in pairs {
+                bytes.extend(focus_m.to_le_bytes());
+                bytes.extend(lens_radius_m.to_le_bytes());
+            }
+            std::fs::write(cams, bytes)?;
+        }
+        Ok(())
+    };
+    inner().map_err(|e| e.to_string())
 }
 
 fn overrides(j: &J) -> R<BTreeMap<&str, &J>> {
@@ -333,6 +459,52 @@ fn photo_defaults(
     Ok(diffuser.then_some(0.75))
 }
 
+fn validate_dof(j: &J, unsupported: &mut Vec<String>) -> R<()> {
+    let d = &j["dof"];
+    match d {
+        J::Null | J::Bool(_) => return Ok(()),
+        J::Obj(_) => {}
+        _ => return fail("path: dof must be a boolean or object"),
+    }
+    for key in ["focus_actor", "focus_bone"] {
+        if d[key] != J::Null {
+            unsupported.push(format!("dof.{key}"));
+        }
+    }
+    let aperture = d["aperture"].opt_f(2.0)?;
+    if !aperture.is_finite() || aperture < 0.0 {
+        return fail("path: dof.aperture must be finite and >= 0");
+    }
+    if d["focus_distance"] != J::Null {
+        let fd = d["focus_distance"].f()?;
+        if !fd.is_finite() || fd <= 0.0 {
+            return fail("path: dof.focus_distance must be finite and > 0");
+        }
+    }
+    let keys = d["focus_keys"].list()?;
+    if !keys.is_empty() {
+        if ["focus_distance", "focus_actor", "focus_bone"]
+            .iter()
+            .any(|k| d[k] != J::Null)
+        {
+            return fail("dof.focus_keys conflicts with fixed or actor focus");
+        }
+        for k in keys {
+            let m = k["m"].f()?;
+            if !m.is_finite() || m <= 0.0 {
+                return fail("path: dof.focus_keys m must be finite and > 0");
+            }
+            crate::timeline::ease(&k["ease"], 0.5)?;
+        }
+        for pair in keys.windows(2) {
+            if pair[0]["frame"].u()? >= pair[1]["frame"].u()? {
+                return fail("dof.focus_keys: frames must increase");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R<()> {
     for k in a.obj()?.keys() {
         if !matches!(
@@ -347,6 +519,8 @@ fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R
                     | "path_materials"
                     | "terrain"
                     | "instances"
+                    | "dof"
+                    | "allow_extension_fallback"
             ))
         {
             unsupported.push(format!("{prefix}{k}"));
@@ -355,8 +529,67 @@ fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R
     if root && a["op"] != J::Null && a["op"].s()? != "shot" {
         return fail("path: expected shot");
     }
+    if root && a["allow_extension_fallback"] != J::Null {
+        a["allow_extension_fallback"].flag()?;
+    }
     if a["clip"] != J::Null && a["clip"].s()?.trim().is_empty() {
         return fail(&format!("path: empty {prefix}clip"));
+    }
+    Ok(())
+}
+
+fn pack_mr_emissive(mr: i32, em: i32) -> R<i32> {
+    if em < 0 {
+        return Ok(mr);
+    }
+    if !(-1..=0x7ffe).contains(&mr) || em > 0x7fff {
+        return fail("path: texture index exceeds packed emissive/mrMap range");
+    }
+    let packed = ((mr + 1) & 0x7fff) | ((em & 0x7fff) << 15);
+    Ok(-2 - packed)
+}
+
+fn append_vertex(out: &mut Vec<u8>, pos: V, normal: V, uv: [f64; 2], color: [f32; 3]) -> R<()> {
+    for v in pos
+        .a()
+        .into_iter()
+        .chain(normal.unit().a())
+        .chain(uv)
+        .map(|v| v as f32)
+        .chain(color)
+    {
+        if !v.is_finite() {
+            return fail("path: invalid vertex");
+        }
+        out.extend(v.to_le_bytes());
+    }
+    Ok(())
+}
+
+struct DynamicActor {
+    model: Arc<Model>,
+    paints: Arc<Materials>,
+    place: M,
+    clip: Clip,
+    uv_sets: Vec<Option<usize>>,
+    v_start: u32,
+    v_count: u32,
+}
+
+fn append_actor_vertices(out: &mut Vec<u8>, actor: &DynamicActor, world: &World) -> R<()> {
+    for (mid, m) in actor.model.meshes.iter().enumerate() {
+        let uv = actor.uv_sets[mid].and_then(|set| actor.paints.uv_set(mid, set));
+        let points = m.skin(world);
+        for (idx, (pos, n)) in points.into_iter().zip(m.skin_normals(world)).enumerate() {
+            let color = m.colors.get(idx).copied().unwrap_or([1.; 4]);
+            append_vertex(
+                out,
+                actor.place.pt(pos),
+                actor.place.normal(n),
+                uv.map_or([0.; 2], |u| u[idx]),
+                [color[0], color[1], color[2]],
+            )?;
+        }
     }
     Ok(())
 }
@@ -367,8 +600,10 @@ struct Scene<'a> {
     keep: bool,
     photo: bool,
     night: bool,
+    allow_fallback: bool,
     rules: BTreeMap<&'a str, &'a J>,
     names: BTreeMap<String, Vec<usize>>,
+    warnings: Vec<String>,
     vertices: usize,
     triangles: usize,
     textures: i32,
@@ -398,13 +633,38 @@ impl Scene<'_> {
         Ok(id)
     }
 
-    /// `maps`: base color, metallic-roughness and normal image, -1 for none.
+    fn pack_base_spec(&mut self, base: i32, spec_rgb: [f64; 3], name: &str) -> i32 {
+        if spec_rgb.iter().all(|&x| x == 1.0) {
+            return base;
+        }
+        if base < -1 || base + 1 >= 1024 {
+            self.warnings.push(format!(
+                "path: specular factor on material '{name}' omitted because baseMap index {base} exceeds packed 10-bit slot"
+            ));
+            return base;
+        }
+        let q: [i32; 3] =
+            std::array::from_fn(|c| (spec_rgb[c] * 64.0).round().clamp(0.0, 127.0) as i32);
+        let packed = ((base + 1) & 0x3ff) | (q[0] << 10) | (q[1] << 17) | (q[2] << 24);
+        match i32::try_from(-2i64 - i64::from(packed)) {
+            Ok(slot) => slot,
+            Err(_) => {
+                self.warnings.push(format!(
+                    "path: specular factor on material '{name}' omitted due to packed baseMap overflow"
+                ));
+                base
+            }
+        }
+    }
+
+    /// `maps`: base color, metallic-roughness, normal and emissive image, -1 for none.
     fn material(
         &mut self,
         name: &str,
         mut p: GpuPaintDesc,
         mut thin: Option<f64>,
-        [base, mr, normal]: [i32; 3],
+        [base, mr, normal, emissive]: [i32; 4],
+        spec_rgb: [f64; 3],
     ) -> R<u32> {
         let id = self.mats.len() / 48;
         self.names.entry(name.into()).or_default().push(id);
@@ -431,7 +691,13 @@ impl Scene<'_> {
         ] {
             self.mats.extend((f as f32).to_le_bytes());
         }
-        for index in [base, mr, normal_slot(normal, name, self.photo, thin)?] {
+        let base_packed = self.pack_base_spec(base, spec_rgb, name);
+        let mr_packed = pack_mr_emissive(mr, emissive)?;
+        for index in [
+            base_packed,
+            mr_packed,
+            normal_slot(normal, name, self.photo, thin)?,
+        ] {
             self.mats.extend(index.to_le_bytes());
         }
         for f in p.emission {
@@ -441,20 +707,7 @@ impl Scene<'_> {
     }
 
     fn vertex(&mut self, pos: V, normal: V, uv: [f64; 2], color: [f32; 3]) -> R<()> {
-        for v in pos
-            .a()
-            .into_iter()
-            .chain(normal.unit().a())
-            .chain(uv)
-            .map(|v| v as f32)
-            .chain(color)
-        {
-            if !v.is_finite() {
-                return fail("path: invalid vertex");
-            }
-            self.verts.extend(v.to_le_bytes());
-        }
-        Ok(())
+        append_vertex(&mut self.verts, pos, normal, uv, color)
     }
 
     fn triangle(&mut self, base: u32, corners: [usize; 3], material: u32) -> R<()> {
@@ -471,6 +724,7 @@ impl Scene<'_> {
 
     /// Evaluated geometry of one model. `tint` marks an instance prototype, which also takes the
     /// finish of its group's material overrides.
+    #[allow(clippy::too_many_arguments)]
     fn model(
         &mut self,
         path: &Path,
@@ -480,7 +734,7 @@ impl Scene<'_> {
         animated: Option<World>,
         tint: Option<[f32; 3]>,
         pixels_per_unit: Option<f64>,
-    ) -> R<()> {
+    ) -> R<Vec<Option<usize>>> {
         let rest = model.world(&model.rest);
         let world = animated.as_ref().unwrap_or(&rest);
         let winding = place.winding();
@@ -488,22 +742,72 @@ impl Scene<'_> {
         for (id, tex) in paints.image_entries() {
             ids.insert(id, self.image(tex)?);
         }
+        let mut uv_sets = Vec::with_capacity(model.meshes.len());
         for (mid, m) in model.meshes.iter().enumerate() {
             let mut p = paints.paint_desc(mid);
             let mut name = "";
             let mut thin = None;
+            let mut spec_rgb = [1.0f64; 3];
             if let Some(id) = m.material {
                 let mat = &model.doc["materials"].items()?[id];
                 name = mat["name"].s().unwrap_or("");
+                let ext = &mat["extensions"];
+                if ext["KHR_materials_emissive_strength"] != J::Null {
+                    let strength =
+                        ext["KHR_materials_emissive_strength"]["emissiveStrength"].opt_f(1.0)?;
+                    if !strength.is_finite() || strength < 0.0 {
+                        return fail(&format!(
+                            "path: invalid emissiveStrength on material {id} of {}",
+                            path.display()
+                        ));
+                    }
+                    for c in &mut p.emission {
+                        *c *= strength;
+                    }
+                }
+                if ext["KHR_materials_specular"] != J::Null {
+                    let sp = &ext["KHR_materials_specular"];
+                    if sp["specularTexture"] != J::Null || sp["specularColorTexture"] != J::Null {
+                        let msg = format!(
+                            "path: KHR_materials_specular texture on material {id} of {}",
+                            path.display()
+                        );
+                        if self.allow_fallback {
+                            self.warnings.push(format!("{msg} falling back to factors"));
+                        } else if self.keep {
+                            return fail(&msg);
+                        }
+                    }
+                    let sf = sp["specularFactor"].opt_f(1.0)?;
+                    if !sf.is_finite() || sf < 0.0 {
+                        return fail(&format!(
+                            "path: invalid specularFactor on material {id} of {}",
+                            path.display()
+                        ));
+                    }
+                    let sf = sf.clamp(0.0, 1.0);
+                    let sc = if sp["specularColorFactor"] != J::Null {
+                        let vals = sp["specularColorFactor"].numbers::<3>()?;
+                        if vals.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                            return fail(&format!(
+                                "path: invalid specularColorFactor on material {id} of {}",
+                                path.display()
+                            ));
+                        }
+                        vals
+                    } else {
+                        [1.0; 3]
+                    };
+                    for c in 0..3 {
+                        spec_rgb[c] = (sf * sc[c]).clamp(0.0, 1.984375);
+                    }
+                }
                 if self.photo {
                     thin = photo_defaults(mat, name, self.night, !m.colors.is_empty(), &mut p)?;
                 }
-                if mat["alphaMode"] != J::Null && mat["alphaMode"].s()? != "OPAQUE"
-                    || p.maps[4].is_some()
-                    || p.unlit
-                {
+                if mat["alphaMode"] != J::Null && mat["alphaMode"].s()? != "OPAQUE" || p.unlit {
                     return fail(&format!(
-                        "path: unsupported alpha, emission map or unlit material {id} on {}",
+                        "path: unsupported alpha or unlit material {id} on {}",
                         path.display()
                     ));
                 }
@@ -541,9 +845,9 @@ impl Scene<'_> {
                     }
                 }
             }
-            let mut maps = [-1; 3];
+            let mut maps = [-1; 4];
             let mut uv_set = None;
-            for (index, slot) in maps.iter_mut().zip([0, 2, 1]) {
+            for (index, slot) in maps.iter_mut().zip([0, 2, 1, 4]) {
                 if let Some(map) = p.maps[slot] {
                     if map.wrap != [10497; 2] || uv_set.is_some_and(|set| set != map.uv) {
                         return fail(&format!(
@@ -558,7 +862,8 @@ impl Scene<'_> {
             if uv_set.is_some() && uv.is_none_or(|v| v.len() != m.verts.len()) {
                 return fail("path: invalid UVs");
             }
-            let material = self.material(name, p, thin, maps)?;
+            uv_sets.push(uv_set);
+            let material = self.material(name, p, thin, maps, spec_rgb)?;
             let base = u32::try_from(self.vertices)?;
             self.vertices += m.verts.len();
             let points = m.skin(world);
@@ -591,14 +896,14 @@ impl Scene<'_> {
                 self.triangle(base, M::orient_tri(winding, corners), material)?;
             }
         }
-        Ok(())
+        Ok(uv_sets)
     }
 
     /// Core's polygons and normals. The finish varies per pixel, and the workers only read maps.
     fn terrain(&mut self, cfg: &TerrainConfig, built: &TerrainBuilt) -> R<()> {
         let grid = terrain::Grid::new(cfg, built);
-        let mut maps = [-1; 3];
-        for (index, (side, pixel)) in maps.iter_mut().zip(terrain::MAPS) {
+        let mut maps = [-1; 4];
+        for (index, (side, pixel)) in maps.iter_mut().take(3).zip(terrain::MAPS) {
             *index = self.textures;
             self.textures = self.textures.checked_add(1).ok_or("too many textures")?;
             if self.keep {
@@ -609,7 +914,7 @@ impl Scene<'_> {
         let mut p = built.paint.paint_desc(0);
         p.factor = [1.; 4];
         p.rough = 1.;
-        let material = self.material("terrain", p, None, maps)?;
+        let material = self.material("terrain", p, None, maps, [1.0; 3])?;
         let (verts, faces) = grid.mesh();
         let base = u32::try_from(self.vertices)?;
         self.vertices += verts.len();
@@ -627,11 +932,12 @@ impl Scene<'_> {
     }
 }
 
-fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
+fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &[f64]) -> R<J> {
     let budget = crate::system::mem_budget_bytes();
     let j = parse(&crate::buffers::read_file(job, budget as u64)?)?;
     let mut unsupported = Vec::new();
     validate(&j, true, &mut unsupported, "")?;
+    validate_dof(&j, &mut unsupported)?;
     for (i, a) in j["actors"].list()?.iter().enumerate() {
         validate(a, false, &mut unsupported, &format!("actors[{i}]."))?;
     }
@@ -641,6 +947,10 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
             unsupported.join(", ")
         ));
     }
+    let allow_fallback = match j["allow_extension_fallback"] {
+        J::Null => false,
+        ref v => v.flag()?,
+    };
     // Only terrain and instances come from the job, so Core's own request check names bad ones.
     let mut surroundings = obj([
         ("op", st("shot")),
@@ -662,6 +972,7 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
         keep: out.is_some(),
         photo: std::env::var("FORMFRAME_PT_PHOTO").as_deref() == Ok("1"),
         night: std::env::var("FORMFRAME_PT_NIGHT").as_deref() == Ok("1"),
+        allow_fallback,
         rules: overrides(&j)?,
         lo: [f64::INFINITY; 3],
         hi: [f64::NEG_INFINITY; 3],
@@ -669,18 +980,44 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
     };
     let options = obj([("quality", st("high"))]);
     let folder = job.parent().unwrap_or(Path::new("."));
-    let load = |path: &Path| -> R<Model> {
+    let mut extensions_used = BTreeSet::new();
+    let mut extensions_required = BTreeSet::new();
+    let mut unsupported_extensions = BTreeSet::new();
+    let mut blocking_extensions = BTreeSet::new();
+    let mut ext_warnings = Vec::new();
+    let mut load = |path: &Path| -> R<Model> {
         let model = Model::load(&folder.join(path))?;
-        if !model.doc["extensionsUsed"].list()?.is_empty() {
-            return fail(&format!(
-                "path: unsupported glTF extensions on {}",
-                path.display()
-            ));
+        for item in model.doc["extensionsRequired"].list()? {
+            let ext = item.s()?;
+            extensions_required.insert(ext.to_string());
+            if !NATIVE_EXTENSIONS.contains(&ext) {
+                unsupported_extensions.insert(ext.to_string());
+                blocking_extensions.insert(ext.to_string());
+            }
+        }
+        for item in model.doc["extensionsUsed"].list()? {
+            let ext = item.s()?;
+            extensions_used.insert(ext.to_string());
+            if NATIVE_EXTENSIONS.contains(&ext) {
+                continue;
+            }
+            unsupported_extensions.insert(ext.to_string());
+            if HARD_BLOCKED_EXTENSIONS.contains(&ext) {
+                blocking_extensions.insert(ext.to_string());
+            } else if allow_fallback {
+                ext_warnings.push(format!(
+                    "path: extension {ext} on {} falling back to base PBR",
+                    path.display()
+                ));
+            } else {
+                blocking_extensions.insert(ext.to_string());
+            }
         }
         Ok(model)
     };
     let mut static_actors = Vec::new();
     let mut animated_actors = Vec::new();
+    let mut dyn_actors = Vec::new();
     for (actor_idx, a) in std::iter::once(&j)
         .chain(j["actors"].list()?)
         .enumerate()
@@ -689,6 +1026,7 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
         let path = Path::new(a["model"].s()?);
         let place = crate::assemble::transform(a)?.mat();
         let model = Arc::new(load(path)?);
+        let mut active_clip = None;
         let animated = if a["clip"] == J::Null || a["clip"].s()? == "@rest" {
             None
         } else {
@@ -707,10 +1045,27 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
                 ("clip", st(clip_name)),
                 ("duration_s", J::Num(clip.duration)),
             ]));
-            Some(clip.world(&model, time_s))
+            let world = clip.world(&model, time_s);
+            active_clip = Some(clip);
+            Some(world)
         };
         let paints = Arc::new(Materials::load_budget(&model, &options, budget)?);
-        scene.model(path, &model, &paints, place, animated, None, None)?;
+        let v_start = u32::try_from(scene.vertices)?;
+        let uv_sets = scene.model(path, &model, &paints, place, animated, None, None)?;
+        let v_count = u32::try_from(scene.vertices)? - v_start;
+        if let Some(clip) = active_clip
+            && !extra_times.is_empty()
+        {
+            dyn_actors.push(DynamicActor {
+                model: Arc::clone(&model),
+                paints: Arc::clone(&paints),
+                place,
+                clip,
+                uv_sets,
+                v_start,
+                v_count,
+            });
+        }
         static_actors.push(crate::shot::StaticActorIR {
             model,
             source: Some(path.to_owned()),
@@ -750,6 +1105,14 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
         crate::system::compute_mem_budget(threads, None).max(budget),
         &mut 0,
     )?;
+    scene.warnings.extend(ext_warnings);
+    if out.is_some() && !blocking_extensions.is_empty() {
+        let list: Vec<_> = blocking_extensions.into_iter().collect();
+        return fail(&format!(
+            "path: unsupported glTF extensions {}",
+            list.join(", ")
+        ));
+    }
     let static_ir = crate::shot::StaticSceneIR::from_static_parts(
         static_actors,
         ground.as_ref().map(|(_, built)| Arc::clone(built)),
@@ -820,9 +1183,23 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
         scene.textures as u32,
     ];
     let Some(out) = out else {
+        let supported = unsupported.is_empty() && blocking_extensions.is_empty();
         let mut summary = obj([
-            ("supported", J::Bool(unsupported.is_empty())),
+            ("supported", J::Bool(supported)),
             ("unsupported_fields", arr(unsupported.iter().map(|s| st(s)))),
+            (
+                "extensions_used",
+                arr(extensions_used.iter().map(|s| st(s))),
+            ),
+            (
+                "extensions_required",
+                arr(extensions_required.iter().map(|s| st(s))),
+            ),
+            (
+                "unsupported_extensions",
+                arr(unsupported_extensions.iter().map(|s| st(s))),
+            ),
+            ("warnings", arr(scene.warnings.iter().map(|s| st(s)))),
             ("animated", J::Bool(!animated_actors.is_empty())),
             ("animated_actors", arr(animated_actors)),
             ("vertices", num(scene.vertices)),
@@ -839,11 +1216,14 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
                 })),
             ),
         ]);
-        if !unsupported.is_empty() {
+        if !supported {
             summary["fallback"] = st("formframe shot JOB.json --photoreal off");
         }
         return Ok(summary);
     };
+    for warning in &scene.warnings {
+        eprintln!("{warning}");
+    }
     let mut w = BufWriter::new(File::create_new(out)?);
     for n in counts {
         w.write_all(&n.to_le_bytes())?;
@@ -859,7 +1239,44 @@ fn write_scene(job: &Path, out: Option<&Path>, time_s: f64) -> R<J> {
     }
     w.write_all(&tail)?;
     w.flush()?;
-    Ok(J::Null)
+    drop(w);
+    if extra_times.is_empty() {
+        return Ok(J::Null);
+    }
+    let static_fft_bytes = std::fs::metadata(out)?.len();
+    let dyn_vert_bytes: u64 = dyn_actors.iter().map(|a| u64::from(a.v_count) * 44).sum();
+    let t_deltas = Instant::now();
+    let mut delta_bytes_total = 0u64;
+    let mut buf = Vec::with_capacity(8 + dyn_actors.len() * 8 + dyn_vert_bytes as usize);
+    for (idx, &t) in extra_times.iter().enumerate() {
+        let frame_i = idx + 1;
+        buf.clear();
+        buf.extend(0x31565450u32.to_le_bytes()); // "PTV1"
+        buf.extend(u32::try_from(dyn_actors.len())?.to_le_bytes());
+        for actor in &dyn_actors {
+            let world = actor.clip.world(&actor.model, t);
+            buf.extend(actor.v_start.to_le_bytes());
+            buf.extend(actor.v_count.to_le_bytes());
+            let before = buf.len();
+            append_actor_vertices(&mut buf, actor, &world)?;
+            debug_assert_eq!(buf.len() - before, actor.v_count as usize * 44);
+        }
+        let delta_path = PathBuf::from(format!("{}.{frame_i:04}.verts", out.display()));
+        let mut dw = BufWriter::new(File::create_new(&delta_path)?);
+        dw.write_all(&buf)?;
+        dw.flush()?;
+        delta_bytes_total = delta_bytes_total.saturating_add(buf.len() as u64);
+    }
+    let static_reused_bytes = static_fft_bytes
+        .saturating_sub(dyn_vert_bytes)
+        .saturating_mul(extra_times.len() as u64);
+    Ok(obj([
+        ("frames", num(1 + extra_times.len())),
+        ("static_fft_bytes", num(static_fft_bytes as usize)),
+        ("delta_bytes_total", num(delta_bytes_total as usize)),
+        ("static_reused_bytes", num(static_reused_bytes as usize)),
+        ("frame_export_s", J::Num(t_deltas.elapsed().as_secs_f64())),
+    ]))
 }
 
 #[test]

@@ -172,7 +172,10 @@ pub struct PlanarReflection {
 }
 
 impl PlanarReflection {
-    fn parse(j: &J) -> R<Self> {
+    pub(crate) fn parse(j: &J) -> R<Option<Self>> {
+        if configured(j).is_none() {
+            return Ok(None);
+        }
         if !matches!(j, J::Obj(_) | J::Bool(true)) {
             return fail("planar_reflection must be a boolean or object");
         }
@@ -197,7 +200,7 @@ impl PlanarReflection {
                 "planar_reflection requires finite y, strength 0..4, scale 0.125..1, roughness_cutoff 0.01..1, stretch 0..4, tolerance 0.00001..1",
             );
         }
-        Ok(p)
+        Ok((p.strength > 0.).then_some(p))
     }
 }
 
@@ -660,10 +663,7 @@ impl Film {
         if exposure < 0. {
             return fail("exposure must be nonnegative");
         }
-        let planar_reflection = configured(&j["planar_reflection"])
-            .map(PlanarReflection::parse)
-            .transpose()?
-            .filter(|p| p.strength > 0.);
+        let planar_reflection = PlanarReflection::parse(&j["planar_reflection"])?;
         let hdri = if let Some(h) = configured(&j["hdri"]) {
             if configured(&j["atmosphere"]).is_some() {
                 return fail("hdri and atmosphere cannot both supply environment lighting");

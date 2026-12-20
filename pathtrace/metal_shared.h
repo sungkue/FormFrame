@@ -32,6 +32,7 @@ struct Params {
     float density;
     PathVec albedo,lower,upper;
     int hasLights,hasInverse,writeDepth;
+    float focusDist,lensRadius;
 };
 static_assert(sizeof(Vertex)==44 && sizeof(Mat)==48 && sizeof(Camera)==32, "FFT layout mismatch");
-static_assert(sizeof(TextureInfo)==12 && sizeof(Params)==148, "Metal parameter layout mismatch");
+static_assert(sizeof(TextureInfo)==12 && sizeof(Params)==156, "Metal parameter layout mismatch");

@@ -219,6 +219,11 @@ fn self_healing_validation_hints_and_missing_file_contract() {
             Some("describe"),
         ),
         (
+            r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"direct":{"physics":true},"slowmo":true}"#,
+            "time_scale_keys",
+            Some("direct.physics"),
+        ),
+        (
             r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"fur":true}"#,
             "shell_dynamics",
             Some("describe"),
@@ -280,6 +285,15 @@ fn self_healing_validation_hints_and_missing_file_contract() {
             );
         }
     }
+
+    let (code, clock) = submit_stdin(
+        r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"direct":{"physics":true},"time_scale_keys":[{"t":0,"scale":0.25}]}"#,
+    );
+    assert_eq!(code, Some(1));
+    assert!(
+        clock["hint"].s().is_ok_and(|s| s.contains("120 fps")),
+        "{clock:?}"
+    );
 
     // Check JobControl rejects non-boolean dry_run (without --dry-run CLI flag overwriting it)
     let out = run_cli(

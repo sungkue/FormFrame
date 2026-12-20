@@ -1569,6 +1569,11 @@ pub fn fresh_output(j: &J) -> R<()> {
         return Ok(());
     }
     match crate::jobs::planned(j)?.s() {
+        // A tracks-only shot can name the preview trajectory as its primary
+        // output. World::write_trajectory verifies every byte before reuse.
+        Ok(p) if shot && crate::shot::tracks_only(j) && j["trajectory_out"].s().ok() == Some(p) => {
+            Ok(())
+        }
         Ok(p) => new_output(j, Path::new(p)),
         Err(_) => Ok(()),
     }
@@ -1581,9 +1586,15 @@ pub(crate) fn new_output(j: &J, p: &Path) -> R<()> {
         return Ok(());
     }
     let fix = if j["op"].s().ok() == Some("shot") && j["async"] != J::Bool(true) {
-        "use --override output=<new_path> or replace it with --final during a real render (without --dry-run)"
+        let field = crate::shot::TRACK_OUTPUTS
+            .into_iter()
+            .find(|&k| j[k].s().is_ok_and(|s| Path::new(s) == p))
+            .unwrap_or("output");
+        format!(
+            "use --override {field}=<new_path> or replace it with --final during a real render (without --dry-run)"
+        )
     } else {
-        "choose a new output path"
+        "choose a new output path".to_owned()
     };
     fail(&format!("output already exists: {}; {fix}", p.display()))
 }
@@ -2211,6 +2222,25 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
         }
         if !video && j["audio"] != J::Null {
             return fail("audio requires MP4");
+        }
+        // Dry runs skip Renderer::select. Only reject features known before loading the scene.
+        if j["dry_run"] == J::Bool(true)
+            && j["renderer"]
+                .s()
+                .unwrap_or(crate::system::default_renderer())
+                == "cpu"
+        {
+            use crate::backend_caps::{GpuRequirement, validate_cpu_features};
+            use crate::film::PlanarReflection;
+            let req = GpuRequirement {
+                has_glow: GpuRequirement::point_glow(j)?,
+                has_planar_reflection: PlanarReflection::parse(&j["planar_reflection"])?.is_some(),
+                has_hdri: crate::film::configured(&j["hdri"]).is_some(),
+                has_combustion: j["vfx_combustion"] != J::Null,
+                has_screen_shaders: !j["screen_shaders"].list()?.is_empty(),
+                ..GpuRequirement::default()
+            };
+            validate_cpu_features(false, req, &mut None)?;
         }
     }
     if ["size", "width", "height"]

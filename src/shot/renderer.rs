@@ -63,14 +63,9 @@ impl Renderer {
         // auto waits without limit for a busy GPU when the scene cannot render on CPU; it waits up to
         // FORMFRAME_GPU_WAIT_S (default 60 s) for sequences, videos, 720p+ and heavy scenes, where the
         // CPU fallback costs far more than the wait; a small plain still falls back at once
-        let has_glow = std::iter::once(j).chain(j["light_keys"].list()?).any(|k| {
-            k["point_lights"]
-                .list()
-                .is_ok_and(|lights| lights.iter().any(|l| l["glow"] != J::Null))
-        });
         let gpu_req = GpuRequirement {
             needs_gpu_custom_shader,
-            has_glow,
+            has_glow: GpuRequirement::point_glow(j)?,
             has_planar_reflection: scene.film.planar_reflection.is_some(),
             has_hdri: scene.film.hdri.is_some(),
             has_combustion: scene.film.combustion.is_some(),

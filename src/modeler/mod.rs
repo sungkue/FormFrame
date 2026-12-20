@@ -481,6 +481,17 @@ fn check_outputs_with_report(job: &J, summary: Option<&str>) -> R<()> {
                 p.display()
             ));
         }
+        if key == "shot"
+            && !p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            return crate::fail(&format!(
+                "make-model --shot expects a .png output path, got {} (it renders a preview PNG, not a shot job JSON)",
+                p.display()
+            ));
+        }
         let target = path_key(p)?;
         for (other, field) in &paths {
             if target.starts_with(other) || other.starts_with(&target) {
@@ -1105,8 +1116,8 @@ fn script_spec() -> String {
     let materials = materials::VOCAB.map(|v| v.0).join(", ");
     r#"FormFrame .mm API. Use make-model help NAME for one topic. Brackets mark optional arguments.
 ## eval | cli | run
-formframe make-model eval FILE.mm [-o OUT.glb] [--preview P.png] [--size N] [--shot JOB.json] [--preset NAME] [--surface BASE.glb] [--wear N] [--wear-size N] [--dry-run] [--overwrite]
-No replacement by default. Without -o, only requested images may be written.
+formframe make-model eval FILE.mm [-o OUT.glb] [--preview P.png] [--size N] [--shot OUT.png] [--preset NAME] [--surface BASE.glb] [--wear N] [--wear-size N] [--dry-run] [--overwrite]
+No replacement by default. Without -o, only requested images may be written. --shot renders a preview PNG image (not a shot job JSON).
 ## guide | ref
 formframe make-model guide [--depth D.png] [--normal N.png] [-H METRES] [--ground-y Y] --json
 eval accepts --ref-depth D.png, --ref-normal N.png and --ref-diff DIFF.png. A diff needs a reference.

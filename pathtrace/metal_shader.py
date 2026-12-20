@@ -74,14 +74,14 @@ def generate():
     change('params.sampleStart?params.pixels[i]', 'params.sampleStart?float3(params.pixels[i])')
     src = re.sub(r'tex2D<float4>\(params.textures\[(.*?)\],tu,tv\)',
                  lambda m: 'bilinear(ctx,ctx.textures['+m[1]+'],tu,tv,' +
-                 ('true' if m[1]=='m.baseMap' else 'false') + ')', src)
+                 ('true' if m[1] in ('m.baseMap','baseMap','emissiveMap') else 'false') + ')', src)
     for table, stride in [('energy', '(E_RES+2)'), ('sobol', '64')]:
         src = re.sub(r'params\.'+table+r'\[(.*?)\]\[(.*?)\]', r'ctx.'+table+r'[(\1)*'+stride+r'+(\2)]', src)
     buffers = 'vertices|triangles|materials|env|cdf|inverse|pixels|guide|lightCdf'
     src = re.sub(r'params\.('+buffers+r')\b', r'ctx.\1', src).replace('params.', 'ctx.p.')
 
     # Pass scene explicitly into functions that read resources or sample the RNG.
-    names = ('rnd primary bsdfEnergy evaluate sampleDir surface skyTexel sky sampleSky '
+    names = ('rnd primary bsdfEnergy evaluate sampleDir sampleEmissive surface skyTexel sky sampleSky '
              'glassDir med_sample med_phase_sample sample hazeDirection emitterPdf sampleEmitter '
              'cellIndex histogram learn Guide inMedium mediumLength hazeSegment direct subsurface path trace')
     change('Guide guide(o)', 'Guide guide(ctx,o)')
@@ -95,7 +95,7 @@ def generate():
     out = read('kernel.metal').replace('// SHARED', shared + srgb_table()).replace('// INTEGRATOR', lib).replace('// RAYGEN', body)
     if re.search(r'optix|__device__|tex2D|params\.|cuda', out, re.I):
         raise ValueError('untranslated CUDA reference')
-    if (out.count('bilinear(ctx,') != 3 or out.count('trace(ctx,') != 4 or
+    if (out.count('bilinear(ctx,') != 4 or out.count('trace(ctx,') != 4 or
             re.findall(r'\[\[buffer\((\d+)\)\]\]', out) != list(map(str, range(15)))):
         raise ValueError('unexpected Metal resource or trace layout')
     return out

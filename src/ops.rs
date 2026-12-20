@@ -229,9 +229,21 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<Vec<J>> {
         dir,
         fallback,
         notes: Vec::new(),
+        extensions: true,
     };
     base.job(j, "")?;
     Ok(base.notes)
+}
+/// Job paths are already absolute when the CLI applies overrides. Resolve
+/// newly supplied paths from the caller without running extension hooks twice.
+pub(crate) fn resolve_overrides(j: &mut J) -> R<()> {
+    Base {
+        dir: &std::env::current_dir()?,
+        fallback: None,
+        notes: Vec::new(),
+        extensions: false,
+    }
+    .job(j, "")
 }
 pub(crate) fn camera_role(found: Option<&Op>) -> CamerasOut {
     found
@@ -266,6 +278,7 @@ fn is_path(s: &str) -> bool {
 }
 struct Base<'a> {
     dir: &'a Path,
+    extensions: bool,
     // the cwd when it is not `dir`, with the paths the request writes
     fallback: Option<(PathBuf, Vec<PathBuf>)>,
     notes: Vec<J>,
@@ -515,7 +528,9 @@ impl Base<'_> {
                 self.beat_models(beats, &field("actor.beats"))?;
             }
         }
-        if let Some(reg) = crate::ext::current() {
+        if self.extensions
+            && let Some(reg) = crate::ext::current()
+        {
             if let Some(Op::Ext(h)) = j["op"].s().ok().and_then(lookup) {
                 h.resolve(j, self.dir)?;
             }

@@ -83,7 +83,7 @@ D float3 direct(float3 o,const Surface &s,float3 wo,bool scatter,Rng &rng){
   float q,start;
   float3 f;
   if(scatter){q=params.density<0.f?hazePhase(-dot(wo,wi)):med_phase();f=make_float3(q,q,q);}
-  else f=evaluate(s.n,wo,wi,s.base,s.metal,s.rough,s.thin,q);
+  else f=evaluate(s.n,wo,wi,s.base,s.metal,s.rough,s.thin,s.spec,q);
   if(!scatter)q=Guide(o).pdf(wi,q);
   float length=mediumLength(origin,wi,dist,start);
   float tau=params.density<0.f?hazeSegment(origin,wi,start,length).tau:params.density*length;
@@ -169,11 +169,11 @@ D float3 path(float3 o,float3 d,Rng &rng){
   if(params.pilot&&last>0.f)learn(prev,d,add(incident,s.emission));
   L=add(L,mul(T,incident));
   Guide guide(o);
-  d=sampleDir(s.n,wo,s.base,s.metal,s.rough,s.thin,rng);
+  d=sampleDir(s.n,wo,s.base,s.metal,s.rough,s.thin,s.spec,rng);
   d=guide.sample(d,rng);
   if(!validSide(s,d))break;
   if(dot(d,s.ng)<0.f)o=offsetRay(s.p,mul(s.ng,-1.f),s.eps);
-  float3 f=evaluate(s.n,wo,d,s.base,s.metal,s.rough,s.thin,last);
+  float3 f=evaluate(s.n,wo,d,s.base,s.metal,s.rough,s.thin,s.spec,last);
   last=guide.pdf(d,last);
   if(!(last>0.f))break;
   T=mul(T,mul(f,1.f/last));
@@ -191,7 +191,7 @@ extern "C" __global__ void __raygen__main(){
  // One unjittered ray for reprojection. Append camera Z after packed RGB.
  if(params.writeDepth&&!params.pilot&&!params.sampleStart){
   float3 o,d;
-  float3 fwd=primary(k.x,k.y,.5f,.5f,o,d);
+  float3 fwd=primary(k.x,k.y,.5f,.5f,0.f,0.f,o,d);
   unsigned u=0,v=0;
   HitId id=trace(o,d,false,u,v,1.e30f,1);
   float z=0.f;
@@ -213,7 +213,14 @@ extern "C" __global__ void __raygen__main(){
   // Separate statements keep the RNG draw order defined.
   float jx=rnd(rng);
   float jy=rnd(rng);
-  float3 o,d;primary(k.x,k.y,jx,jy,o,d);
+  float lu=0.f,lv=0.f;
+  if(params.lensRadius>0.f){
+   float lr=params.lensRadius*sqrtf(rnd(rng));
+   float la=2.f*PI*rnd(rng);
+   lu=lr*cosf(la);
+   lv=lr*sinf(la);
+  }
+  float3 o,d;primary(k.x,k.y,jx,jy,lu,lv,o,d);
   total=add(total,path(o,d,rng));
  }
  params.pixels[i]=params.sampleStart+params.batch==params.spp?mul(total,1.f/params.spp):total;

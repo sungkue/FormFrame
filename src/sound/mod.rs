@@ -11,7 +11,7 @@ use crate::{
     Output, R, discovery::name_help, fail, gate::round1, json::*, math::V, motion_diff::round2,
 };
 use bind::{Ear, Event, Follow, Place, Scene, Space};
-use dsp::{Drive, MAX_HZ_FRAC, Mode, SvfMode, Wave};
+use dsp::{Color, Drive, MAX_HZ_FRAC, Mode, SvfMode, Wave};
 use meter::{Meter, MeterOut};
 use std::{
     f64::consts::{FRAC_1_SQRT_2, LN_10, PI, SQRT_2, TAU},
@@ -310,7 +310,7 @@ impl Cx<'_> {
     /// `$defs/sound_param` at `at`; `def` when absent (None: required).
     fn param(&mut self, v: &J, at: &str, def: Option<f64>) -> R<Param> {
         let key = at.rsplit('.').next().unwrap_or(at);
-        let unit = if key.ends_with("hz") || key == "f0" || key == "color" {
+        let unit = if key.ends_with("hz") || key == "f0" {
             Unit::Hz
         } else {
             Unit::Lin
@@ -513,11 +513,16 @@ impl Env {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Color {
-    White,
-    Pink,
-    Brown,
+fn parse_color(v: &J, at: &str, what: &str) -> R<Color> {
+    match v.s().map_err(|e| format!("{at}: {e}"))? {
+        "white" => Ok(Color::White),
+        "pink" => Ok(Color::Pink),
+        "brown" => Ok(Color::Brown),
+        x => fail(&format!(
+            "{at}: unknown {what} '{x}'{}",
+            name_help(x, ["white", "pink", "brown"])
+        )),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -553,8 +558,8 @@ enum Src {
     Dust {
         density: Param,
         decay_ms: Param,
-        /// one-pole low-pass, Hz
-        color: Option<Param>,
+        /// Spectral tilt of the impulse train, as noise.
+        color: Color,
     },
     Glottal {
         /// None: the seq note
@@ -1109,25 +1114,15 @@ fn source(cx: &mut Cx, v: &J, at: &str, seq: bool) -> R<Src> {
                 am,
             })
         }
-        "noise" => Src::Noise(match v["noise"].s().map_err(|e| format!("{a}: {e}"))? {
-            "white" => Color::White,
-            "pink" => Color::Pink,
-            "brown" => Color::Brown,
-            x => {
-                return fail(&format!(
-                    "{a}: unknown noise '{x}'{}",
-                    name_help(x, ["white", "pink", "brown"])
-                ));
-            }
-        }),
+        "noise" => Src::Noise(parse_color(&v["noise"], &a, "noise")?),
         "dust" => {
             let d = &v["dust"];
             Src::Dust {
                 density: cx.field(d, &a, "density_hz", None)?,
                 decay_ms: cx.ranged(d, &a, "decay_ms", Some(1.), [1e-3, f64::INFINITY])?,
                 color: match d["color"] {
-                    J::Null => None,
-                    _ => Some(cx.field(d, &a, "color", None)?),
+                    J::Null => Color::White,
+                    _ => parse_color(&d["color"], &format!("{a}.color"), "color")?,
                 },
             }
         }
@@ -2357,7 +2352,7 @@ enum SrcRt {
         d: Vec<dsp::Dust>,
         p: f64,
         decay: f64,
-        lp: Option<Vec<dsp::OnePole>>,
+        color: Color,
     },
     Glottal {
         g: dsp::Glottal,
@@ -2418,7 +2413,7 @@ impl SrcRt {
                 d: (0..ch).map(|k| dsp::Dust::new(sub(seed, k))).collect(),
                 p: 0.,
                 decay: 0.,
-                lp: color.as_ref().map(|_| vec![dsp::OnePole::default(); ch]),
+                color: *color,
             },
             Src::Glottal { .. } => SrcRt::Glottal {
                 g: dsp::Glottal::new(seed),
@@ -2482,20 +2477,12 @@ impl SrcRt {
             }
             (
                 Src::Dust {
-                    density,
-                    decay_ms,
-                    color,
+                    density, decay_ms, ..
                 },
-                SrcRt::Dust { p, decay, lp, .. },
+                SrcRt::Dust { p, decay, .. },
             ) => {
                 *p = (density.v(e) / sr).clamp(0., 1.);
                 *decay = (-1000. / (decay_ms.v(e).max(1e-3) * sr)).exp();
-                if let (Some(c), Some(lp)) = (color, lp) {
-                    let h = c.v(e);
-                    for f in lp.iter_mut() {
-                        f.set(h, sr);
-                    }
-                }
             }
             (
                 Src::Glottal {
@@ -2568,14 +2555,10 @@ impl SrcRt {
                 }
                 y
             }
-            SrcRt::Dust { d, p, decay, lp } => {
+            SrcRt::Dust { d, p, decay, color } => {
                 let mut y = [0.; 2];
-                for (k, (y, d)) in y.iter_mut().zip(d.iter_mut()).enumerate() {
-                    let x = d.tick(*p, *decay);
-                    *y = match lp {
-                        Some(l) => l[k].lp(x),
-                        None => x,
-                    };
+                for (y, d) in y.iter_mut().zip(d.iter_mut()) {
+                    *y = d.tick_colored(*p, *decay, *color);
                 }
                 y
             }

@@ -11,6 +11,26 @@ fn main() {
         }
         return;
     }
+    if a.len() == 7 && a[1] == "--dof" {
+        let parse_usize = |s: &std::ffi::OsStr| s.to_str().and_then(|v| v.parse::<usize>().ok());
+        let (Some(first), Some(count), Some(step)) =
+            (parse_usize(&a[4]), parse_usize(&a[5]), parse_usize(&a[6]))
+        else {
+            eprintln!("path: invalid --dof frame arguments");
+            std::process::exit(2);
+        };
+        if let Err(e) = formframe::pt_export::patch_dof_cameras(
+            Path::new(&a[2]),
+            Path::new(&a[3]),
+            first,
+            count,
+            step,
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if a.len() == 3 && a[1] == "--inspect" {
         match formframe::pt_export::inspect(Path::new(&a[2])) {
             Ok(j) => println!("{}", j.dump()),
@@ -42,9 +62,21 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
+    } else if a.len() == 5 && a[1] != "--sky" && a[1] != "--inspect" && a[3] == "--times-file" {
+        match formframe::pt_export::export_sequence(
+            Path::new(&a[1]),
+            Path::new(&a[2]),
+            Path::new(&a[4]),
+        ) {
+            Ok(stats) => println!("{}", stats.dump()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     } else {
         eprintln!(
-            "ff-path job.json scene.fft [--time S] | ff-path --inspect job.json | ff-path --sky job.json sky.bin"
+            "ff-path job.json scene.fft [--time S | --times-file TIMES.json] | ff-path --inspect job.json | ff-path --sky job.json sky.bin | ff-path --dof job.json cams.bin FIRST COUNT STEP"
         );
         std::process::exit(2);
     }

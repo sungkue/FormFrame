@@ -1427,9 +1427,16 @@ fn brief(node: &J, defs: &J, all_values: bool) -> String {
     let mut s = kind(node, defs, 0, !all_values);
     let count = props_of(n, defs, 0).len();
     if count > 0 {
-        s.push_str(&format!(" ({count} fields)"));
+        if all_values {
+            s.push(' ');
+        }
+        s.push_str(&format!("({count} fields)"));
     }
     if let Ok(vals) = n["enum"].items() {
+        // In the overview the braces already identify an untyped list of choices.
+        if !all_values && s == "enum" {
+            s.clear();
+        }
         let joined = vals
             .iter()
             .map(|v| v.s().map_or_else(|_| v.dump(), str::to_owned))
@@ -1797,7 +1804,7 @@ pub(crate) fn describe_op_summary(
     out.insert(
         "more".to_owned(),
         st(&format!(
-            "formframe tool describe --op {op} --fields <field>[.<sub>] [--full] (* = map key)"
+            "formframe tool describe --op {op} --fields <field>[.<sub>] [--full] (*=key)"
         )),
     );
     Ok(J::Obj(out))

@@ -35,6 +35,8 @@
 - 자원(`--standalone`, `--auto-start`, `stream`, `serve`에서 지정 가능하며 데몬 한도는 시작 시 결정된다. `stream --threads`는 해당 클라이언트의 동시 전송 수도 제한한다): `--threads N|auto`(기본 `floor(cores×3/4)`를 1..256으로, `--cpu-pct`만 주면 `floor(cores×pct/100)`을 1..256으로, `auto` = 코어 수 1..256), `--renders N|auto`(기본 = 스레드 수), `--cpu-pct N`(10..100, Windows 기본 80), `--mem-mb N`(최소 256 MiB), `--pin`/`--no-pin`.
 - `--renderer auto|gpu|cpu`(기본 `auto`), `--compact`(`compact: true`), `--json`(CLI 오류를 stdout으로).
 - `shot` 도구: `--explore a[=v1:v2..][,b..]`(= `formframe explore AXES JOB.json`, 축 값의 조합마다 셀 하나를 렌더한 시트. 값을 안 주면 축마다 현재 값 근처 3값), `--allow codes`(probe 코드 면제, 코드 이름은 `shot.probe_thresholds`), `--scope NAME`(출력 `<stem>.NAME.<ext>`), `--override f.json,k=v`, `--out-patch P`, `--pick-cell N`(마지막 스윕의 N번 셀 패치를 P로, 렌더 없음), `--final`(기존 출력 교체).
+- `--override trajectory_out=run2.json`처럼 새로 지정한 상대 경로는 명령을 실행한 폴더를 기준으로 한다. `--dry-run`은 요청한 궤적 파일을 만들 수 있다. 본 실행은 내용이 완전히 일치하는 궤적만 재사용하고 `trajectory_reused: true`를 반환한다. 동기식 `shot`은 `passes: []`로 궤적·충돌 기록만 저장할 때도 `--final`로 기존 기록을 교체할 수 있다. `--dry-run`에서는 파일을 교체하지 않는다.
+- `--final`이나 `--out-patch`로 작업 JSON, 입력 모델, `--override` 설정 파일을 덮어쓸 수 없다. 패치 파일도 다른 출력과 경로를 분리한다.
 - 환경변수(값·기본은 `formframe --help`): `FORMFRAME_THREADS`, `_RENDERS`, `_CPU_PCT`, `_MEM_MB`, `_RENDERER`, `_PIPE`, `_PIN`, `_NO_PIN`, `_CACHE_TTL_S`(모델·GPU 유휴 캐시 해제 초, 기본 0), `_CACHE_MB`(데몬 캐시 예산 MiB), `_LIGHT_FRAMES`(이 프레임 수 이하 요청은 가벼운 요청, 기본 1), `_GPU_WAIT_S`(바쁜 GPU 대기 초, 기본 60), `_SYNC_WARN_S`, `_FSYNC`, `_FFMPEG`, `_AUTOTUNE_DIR`(explore 시트 위치).
 - `--autotune`·`--no-autotune`은 받아들이고 아무것도 하지 않는다. 자동 스윕·잠금·장부는 없다.
 - 응답: 성공 `{result, metrics, adjusted?}`, op 실패 `{error, metrics}`, CLI 수준 실패 `{error}`. 종료 코드 0 = `error` 없음. 품질 판정은 결과의 실측값, 기준, 누락 항목을 별도로 확인한다.

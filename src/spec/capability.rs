@@ -197,6 +197,7 @@ pub const CAPABILITY_FACETS: &[CapabilityFacetSpec] = &[
             "camera_keys",
             "exposure",
             "hdri",
+            "allow_extension_fallback",
         ],
         cli_note: Some(
             "formframe shot JOB.json --photoreal on (static or clip-animated GLB + camera motion)",
@@ -377,6 +378,8 @@ pub struct SelfHealAlias {
     pub note: &'static str,
 }
 
+const SPEED_HINT: &str = "For direct.physics, retime the rendered frames. For other shots use time_scale_keys for slow motion or speed ramps (@time_warp_hitstop).";
+
 /// Self-healing alias table for common guesses and removed legacy names.
 pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
     // Speed / time warp
@@ -385,28 +388,28 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         op: Some("shot"),
         target: "time_scale_keys",
         snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
-        note: "Use time_scale_keys on shot for slow motion or speed ramps (@time_warp_hitstop).",
+        note: SPEED_HINT,
     },
     SelfHealAlias {
         alias: "slowmo",
         op: Some("shot"),
         target: "time_scale_keys",
         snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
-        note: "Use time_scale_keys on shot for slow motion or speed ramps (@time_warp_hitstop).",
+        note: SPEED_HINT,
     },
     SelfHealAlias {
         alias: "time_warp",
         op: Some("shot"),
         target: "time_scale_keys",
         snippet: r#""time_scale_keys":[{"t":0,"scale":0.25}]"#,
-        note: "Use time_scale_keys on shot for time warping (@time_warp_hitstop).",
+        note: SPEED_HINT,
     },
     SelfHealAlias {
         alias: "speed_ramp",
         op: Some("shot"),
         target: "time_scale_keys",
         snippet: r#""time_scale_keys":[{"t":0,"scale":1.0},{"t":0.5,"scale":0.25}]"#,
-        note: "Use time_scale_keys on shot for speed ramps (@time_warp_hitstop).",
+        note: SPEED_HINT,
     },
     // Fur / hair / moss shells
     SelfHealAlias {

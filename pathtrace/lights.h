@@ -28,13 +28,17 @@ D float3 sampleEmitter(float3 p,float3 &wi,float &dist,float &pdf,Rng &rng){
  }
  if(lo==params.nTriangles)return black;
  const uint4 t=params.triangles[lo];
- const float3 a=params.vertices[t.x].p;
+ const Vertex &a=params.vertices[t.x], &b=params.vertices[t.y], &c=params.vertices[t.z];
  const float s=sqrtf(rnd(rng)),v=s*rnd(rng);
- const float3 hit=add(a,add(mul(sub(params.vertices[t.y].p,a),s-v),mul(sub(params.vertices[t.z].p,a),v)));
+ const float u_b=s-v,w_b=1.f-s;
+ const float3 hit=add(mul(a.p,w_b),add(mul(b.p,u_b),mul(c.p,v)));
  pdf=emitterPdf(p,hit,lo);
  if(!(pdf>0.f))return black;
  const float3 d=sub(hit,p);
  dist=sqrtf(dot(d,d));
  wi=mul(d,1.f/dist);
- return params.materials[t.w].emission;
+ const Mat &m=params.materials[t.w];
+ const float tu=w_b*a.uv.x+u_b*b.uv.x+v*c.uv.x;
+ const float tv=w_b*a.uv.y+u_b*b.uv.y+v*c.uv.y;
+ return sampleEmissive(m,tu,tv);
 }

@@ -122,6 +122,14 @@ fn fmix32(mut h: u32) -> u32 {
     h ^ (h >> 16)
 }
 
+/// Spectral color for noise and dust sources.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Color {
+    White,
+    Pink,
+    Brown,
+}
+
 /// xorshift32 noise source with pink and brown filters; same seed, same sequence.
 #[derive(Clone)]
 pub(crate) struct Noise {
@@ -159,20 +167,30 @@ impl Noise {
         self.bits() as f64 / CYCLE
     }
 
+    /// Applies the Kellet economy -3 dB/octave pink filter to one sample.
+    pub(crate) fn filter_pink(&mut self, x: f64) -> f64 {
+        for ((b, a), g) in self.pink.iter_mut().zip(PINK_POLE).zip(PINK_GAIN) {
+            *b = ftz(a * *b + g * x);
+        }
+        (self.pink.iter().sum::<f64>() + PINK_DIRECT * x) * PINK_NORM
+    }
+
+    /// Applies the leaky -6 dB/octave brown integrator to one sample.
+    pub(crate) fn filter_brown(&mut self, x: f64) -> f64 {
+        self.brown = ftz(BROWN_LEAK * self.brown + BROWN_GAIN * x);
+        self.brown
+    }
+
     /// -3 dB/octave noise (flat below ~20 Hz at 48 kHz), RMS = white's.
     pub(crate) fn pink(&mut self) -> f64 {
         let w = self.white();
-        for ((b, a), g) in self.pink.iter_mut().zip(PINK_POLE).zip(PINK_GAIN) {
-            *b = a * *b + g * w;
-        }
-        (self.pink.iter().sum::<f64>() + PINK_DIRECT * w) * PINK_NORM
+        self.filter_pink(w)
     }
 
     /// -6 dB/octave noise (flat below ~15 Hz at 48 kHz), RMS = white's.
     pub(crate) fn brown(&mut self) -> f64 {
         let w = self.white();
-        self.brown = BROWN_LEAK * self.brown + BROWN_GAIN * w;
-        self.brown
+        self.filter_brown(w)
     }
 }
 
@@ -201,6 +219,16 @@ impl Dust {
         };
         self.y = ftz(decay * self.y + hit);
         self.y
+    }
+
+    /// Colored variant of [`Self::tick`]; `Color::White` returns the exact uncolored sample.
+    pub(crate) fn tick_colored(&mut self, p: f64, decay: f64, color: Color) -> f64 {
+        let x = self.tick(p, decay);
+        match color {
+            Color::White => x,
+            Color::Pink => self.noise.filter_pink(x),
+            Color::Brown => self.noise.filter_brown(x),
+        }
     }
 }
 

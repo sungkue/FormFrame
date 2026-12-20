@@ -412,11 +412,16 @@ impl Model {
             return fail("expected glTF 2.0");
         }
         let (bin, deps) = crate::buffers::pack(&mut doc, bin, p, digest)?;
-        if doc["extensionsRequired"]
-            .list()?
-            .iter()
-            .any(|x| x.s().ok() != Some("KHR_mesh_quantization"))
-        {
+        if doc["extensionsRequired"].list()?.iter().any(|x| {
+            !matches!(
+                x.s().ok(),
+                Some(
+                    "KHR_mesh_quantization"
+                        | "KHR_materials_emissive_strength"
+                        | "KHR_materials_specular"
+                )
+            )
+        }) {
             return fail("unsupported required glTF extension");
         }
         if let J::Arr(a) = &mut doc["buffers"]

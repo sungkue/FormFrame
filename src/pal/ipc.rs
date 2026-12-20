@@ -153,7 +153,7 @@ pub(crate) fn connect(name: &str) -> R<Option<File>> {
         match OpenOptions::new().read(true).write(true).open(name) {
             Ok(f) => return Ok(Some(f)),
             Err(e) if e.raw_os_error() == Some(2) => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(5) && retry < 16 => {
+            Err(e) if e.raw_os_error() == Some(5) && retry < 2 => {
                 std::thread::sleep(std::time::Duration::from_millis(
                     crate::contract_types::backoff_ms(retry),
                 ));

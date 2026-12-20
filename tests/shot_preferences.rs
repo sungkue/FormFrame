@@ -1,9 +1,58 @@
 mod common;
 use common::{
-    TempDir,
+    TempDir, TestDaemon,
     json::{Val, parse_json},
     run_cli,
 };
+
+#[test]
+fn dry_run_checks_gpu_features_before_recommending_cpu_shots() {
+    let tmp = TempDir::new("shot_cpu_features");
+    let daemon = TestDaemon::configured(Some(1), None, &[("FORMFRAME_RENDERER", "cpu".as_ref())]);
+    let dry = |fields: &str| {
+        let job = format!(
+            r#"{{"op":"shot","frame":0,"width":64,"height":64,"output":"preview.png",
+            "camera":{{"pos":[0,1,4],"target":[0,0,0]}},{fields}}}"#
+        );
+        daemon.submit_with(&job, Some(tmp.path()), &["--dry-run"])
+    };
+    for (fields, feature) in [
+        (r#""planar_reflection":true"#, "planar_reflection"),
+        (
+            r#""renderer":"cpu","frames_report":true,"planar_reflection":{"y":0}"#,
+            "planar_reflection",
+        ),
+        (r#""vfx_combustion":{"pos":[0,0,0]}"#, "vfx_combustion"),
+        (
+            r#""screen_shaders":[{"preset":"fold","t0":0,"t1":1}]"#,
+            "screen_shaders",
+        ),
+        (
+            r#""point_lights":[{"pos":[0,1,1],"glow":{"radius":0.8}}]"#,
+            "point_lights.glow",
+        ),
+    ] {
+        let out = dry(fields);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let doc = parse_json(std::str::from_utf8(&out.stdout).unwrap());
+        assert!(
+            doc.get("error")
+                .as_str()
+                .starts_with(&format!("{feature} requires GPU")),
+            "{out:?}"
+        );
+    }
+    for fields in [
+        r#""planar_reflection":false"#,
+        r#""planar_reflection":{"strength":0}"#,
+        r#""renderer":"auto","planar_reflection":true"#,
+        r#""renderer":"gpu","planar_reflection":true"#,
+    ] {
+        let out = dry(fields);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(!tmp.path().join("preview.png").exists());
+}
 
 #[test]
 fn preferences_are_optional_preserve_effects_and_yield_to_overrides() {

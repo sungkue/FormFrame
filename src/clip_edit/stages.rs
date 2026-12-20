@@ -250,6 +250,7 @@ pub(super) fn retimed_metadata(
 
 pub(super) struct BasePoses {
     pub(super) poses: Vec<Vec<Tr>>,
+    pub(super) src_n: usize,
     pub(super) keypose_ik_report: Vec<J>,
     pub(super) keypose_facing: Option<J>,
     pub(super) loco_events: J,
@@ -276,6 +277,7 @@ pub(super) fn synthesize_base_poses(
     let mut keypose_facing = None;
     let (mut loco_events, mut loco_report) = (J::Null, None);
     let t = Instant::now();
+    let mut src_n = 0usize;
     let poses = if has_loco {
         if mpu <= 0. {
             return fail(&format!(
@@ -306,6 +308,7 @@ pub(super) fn synthesize_base_poses(
             }
             pose_budget(last, m)?;
             let bn = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
+            src_n = bn;
             Some(
                 (0..bn)
                     .map(|i| {
@@ -339,6 +342,7 @@ pub(super) fn synthesize_base_poses(
         }
         pose_budget(last, m)?;
         let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
+        src_n = n;
         (0..n)
             .map(|i| {
                 clip.pose(
@@ -373,11 +377,58 @@ pub(super) fn synthesize_base_poses(
     lap(stage_ms, stage, t);
     Ok(BasePoses {
         poses,
+        src_n,
         keypose_ik_report,
         keypose_facing,
         loco_events,
         loco_report,
     })
+}
+
+fn weight_nodes(anim: &J) -> R<Vec<usize>> {
+    let mut nodes = Vec::new();
+    for c in anim["channels"].list()? {
+        if c["target"]["path"].s().ok() == Some("weights") {
+            nodes.push(c["target"]["node"].u()?);
+        }
+    }
+    Ok(nodes)
+}
+
+/// Source clip time (seconds) corresponding to fractional source frame `src_f`,
+/// matching how `synthesize_base_poses` and `retime_poses` map frames to times.
+fn src_frame_time(clip: &Clip, src_n: usize, fps: f64, src_f: f64) -> f64 {
+    if src_n == 0 {
+        return 0.0;
+    }
+    let last = src_n - 1;
+    let time_at = |i: usize| {
+        if i == last && clip.duration > 0.0 {
+            clip.duration
+        } else {
+            i as f64 / fps
+        }
+    };
+    let clamped = src_f.clamp(0.0, last as f64);
+    let lo = clamped.floor() as usize;
+    let hi = (lo + 1).min(last);
+    let u = (clamped - lo as f64).clamp(0.0, 1.0);
+    let t_lo = time_at(lo);
+    let t_hi = time_at(hi);
+    t_lo + (t_hi - t_lo) * u
+}
+
+pub(super) struct AppendedClip {
+    pub(super) clip: Clip,
+    pub(super) count: usize,
+    pub(super) skip: usize,
+    pub(super) weight_nodes: Vec<usize>,
+}
+
+pub(super) struct Timeline {
+    pub(super) retime: Option<Retime>,
+    pub(super) primary_n: usize,
+    pub(super) appends: Vec<AppendedClip>,
 }
 
 /// Stage 2: apply piecewise-linear `retime` resampling and `append_clips` with inertial transition.
@@ -390,7 +441,7 @@ pub(super) fn apply_retime_and_appends(
     applied: &mut Vec<J>,
     warnings: &mut Vec<J>,
     stage_ms: &mut BTreeMap<&'static str, f64>,
-) -> R<Option<Retime>> {
+) -> R<Timeline> {
     let retime = if j["retime"] != J::Null {
         let t = Instant::now();
         let r = Retime::parse(&j["retime"], poses.len())?;
@@ -402,19 +453,28 @@ pub(super) fn apply_retime_and_appends(
     } else {
         None
     };
+    let primary_n = poses.len();
+    let mut appends = Vec::new();
     for entry in j["append_clips"].list()? {
-        let clip = m.clip(entry["clip"].s()?)?;
+        let name = entry["clip"].s()?;
+        let clip = m.clip(name)?;
         let count =
             ((clip.duration * fps).round() as usize).max(usize::from(clip.duration > 0.)) + 1;
         let inertialize = entry["transition_mode"].s().unwrap_or("inertialize") == "inertialize";
+        let skip = usize::from(inertialize);
         if count == 1 && inertialize {
             warnings.push(st(
                 "append_clips added no frames: source clip has zero duration",
             ));
             continue;
         }
-        let total = poses.len().saturating_add(count - usize::from(inertialize));
+        let total = poses.len().saturating_add(count - skip);
         pose_budget(total as f64 - 1., m)?;
+        let wnodes = if name == "@rest" {
+            Vec::new()
+        } else {
+            weight_nodes(m.animation(name)?)?
+        };
         let mut appended: Vec<_> = (0..count)
             .map(|i| clip.pose(m, (i as f64 / fps).min(clip.duration)))
             .collect();
@@ -432,10 +492,20 @@ pub(super) fn apply_retime_and_appends(
                 transition.apply(pose, i as f64 / fps);
             }
         }
-        poses.extend(appended.into_iter().skip(usize::from(inertialize)));
+        poses.extend(appended.into_iter().skip(skip));
+        appends.push(AppendedClip {
+            clip,
+            count,
+            skip,
+            weight_nodes: wnodes,
+        });
         applied.push(st("append_clips"));
     }
-    Ok(retime)
+    Ok(Timeline {
+        retime,
+        primary_n,
+        appends,
+    })
 }
 
 pub(super) struct LayerOut {
@@ -444,6 +514,7 @@ pub(super) struct LayerOut {
     pub(super) look_at: Option<J>,
     pub(super) solve_6dof_report: Option<J>,
     pub(super) ik_report: Option<J>,
+    pub(super) loop_blend_count: usize,
     pub(super) tolerance: Option<(f64, f64)>,
 }
 
@@ -709,11 +780,13 @@ pub(super) fn apply_pose_layers(
         applied.push(st("ik_targets"));
         lap(stage_ms, "ik_targets", t);
     }
+    let mut loop_blend_count = 0usize;
     if j["loop_blend_frames"] != J::Null {
         let count = j["loop_blend_frames"].u()?.min(n.saturating_sub(1));
         if j["loop_blend_frames"].u()? == 0 {
             return fail("loop_blend_frames must be positive");
         }
+        loop_blend_count = count;
         let first = poses[0].clone();
         for (k, pose) in poses[n - count..].iter_mut().enumerate() {
             let w = smoothstep((k + 1) as f64 / count as f64);
@@ -745,22 +818,48 @@ pub(super) fn apply_pose_layers(
         look_at,
         solve_6dof_report,
         ik_report,
+        loop_blend_count,
         tolerance,
     })
 }
 
-/// Stage 4: sample and evaluate authored `morph_keys` tracks.
+/// Stage 4: resample base morph weight tracks to match the output timeline and layer authored `morph_keys`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_morph_tracks(
     m: &Model,
     j: &J,
     src_clip: Option<&Clip>,
+    src_anim: Option<&J>,
+    src_n: usize,
+    timeline: &Timeline,
     n: usize,
     fps: f64,
+    loop_blend_count: usize,
     applied: &mut Vec<J>,
 ) -> R<BTreeMap<usize, Vec<f32>>> {
-    let mut morph = BTreeMap::new();
+    let morph_entries = j["morph_keys"].list()?;
+    let explicit_morph_keys = !morph_entries.is_empty();
+    let orig_src_frames = src_clip
+        .map(|c| ((c.duration * fps).round() as usize).max(usize::from(c.duration > 0.)) + 1);
+    let timeline_changed = timeline.retime.is_some()
+        || !timeline.appends.is_empty()
+        || loop_blend_count > 0
+        || orig_src_frames.is_some_and(|orig| n != orig);
+    if !timeline_changed && !explicit_morph_keys {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut nodes = BTreeSet::new();
+    if let Some(anim) = src_anim {
+        nodes.extend(weight_nodes(anim)?);
+    }
+    for seg in &timeline.appends {
+        nodes.extend(&seg.weight_nodes);
+    }
+
     let mut authored = BTreeSet::new();
-    for entry in j["morph_keys"].list()? {
+    let mut parsed_entries = Vec::with_capacity(morph_entries.len());
+    for entry in morph_entries {
         let node = m.id(entry["node"].s()?)?;
         let target = entry["target"].u()?;
         let defaults = m.morph_defaults(node)?;
@@ -768,25 +867,6 @@ pub(super) fn build_morph_tracks(
         if target >= width || !authored.insert((node, target)) {
             return fail("duplicate or invalid morph target");
         }
-        crate::dynamics::check_track_size(
-            "clip-edit morph_keys",
-            n as f64,
-            width * std::mem::size_of::<f32>(),
-            "key fewer morph targets or shorten the clip",
-        )?;
-        let values = morph.entry(node).or_insert_with(|| {
-            (0..n)
-                .flat_map(|f| {
-                    if let Some(clip) = src_clip {
-                        clip.weights(node, f as f64 / fps, &defaults)
-                    } else {
-                        defaults.clone()
-                    }
-                    .into_iter()
-                    .map(|v| v as f32)
-                })
-                .collect::<Vec<_>>()
-        });
         let keys = entry["keys"]
             .items()?
             .iter()
@@ -795,6 +875,65 @@ pub(super) fn build_morph_tracks(
         if keys.is_empty() || keys.windows(2).any(|s| s[0][0] >= s[1][0]) {
             return fail("morph frames must increase");
         }
+        nodes.insert(node);
+        parsed_entries.push((node, target, width, keys, &entry["curve"]));
+    }
+
+    let mut morph = BTreeMap::new();
+    for node in nodes {
+        let defaults = m.morph_defaults(node)?;
+        let width = defaults.len();
+        if width == 0 {
+            continue;
+        }
+        crate::dynamics::check_track_size(
+            "clip-edit morph_keys",
+            n as f64,
+            width * std::mem::size_of::<f32>(),
+            "key fewer morph targets or shorten the clip",
+        )?;
+        let mut values = Vec::with_capacity(n * width);
+        for f in 0..timeline.primary_n {
+            let src_f = timeline
+                .retime
+                .as_ref()
+                .map_or(f as f64, |r| r.src(f as f64));
+            let row = if let Some(clip) = src_clip {
+                clip.weights(node, src_frame_time(clip, src_n, fps, src_f), &defaults)
+            } else {
+                defaults.clone()
+            };
+            values.extend(row.into_iter().map(|v| v as f32));
+        }
+        for seg in &timeline.appends {
+            for i in seg.skip..seg.count {
+                let t = (i as f64 / fps).min(seg.clip.duration);
+                values.extend(
+                    seg.clip
+                        .weights(node, t, &defaults)
+                        .into_iter()
+                        .map(|v| v as f32),
+                );
+            }
+        }
+        debug_assert_eq!(values.len(), n * width);
+        if loop_blend_count > 0 && n > loop_blend_count {
+            let first = values[..width].to_vec();
+            for (k, row) in values[(n - loop_blend_count) * width..]
+                .chunks_exact_mut(width)
+                .enumerate()
+            {
+                let w = smoothstep((k + 1) as f64 / loop_blend_count as f64) as f32;
+                for (v, &start) in row.iter_mut().zip(&first) {
+                    *v += (start - *v) * w;
+                }
+            }
+        }
+        morph.insert(node, values);
+    }
+
+    for (node, target, width, keys, curve) in parsed_entries {
+        let values = morph.get_mut(&node).expect("morph node initialized");
         for (f, row) in values.chunks_exact_mut(width).enumerate() {
             let hi = keys
                 .partition_point(|k| k[0] < (f as f64))
@@ -806,12 +945,11 @@ pub(super) fn build_morph_tracks(
             } else {
                 0.
             };
-            row[target] =
-                (a[1] + (b[1] - a[1]) * crate::timeline::ease(&entry["curve"], u)?) as f32;
+            row[target] = (a[1] + (b[1] - a[1]) * crate::timeline::ease(curve, u)?) as f32;
         }
     }
-    if !morph.is_empty() {
-        applied.push(st("morph_keys"))
+    if explicit_morph_keys {
+        applied.push(st("morph_keys"));
     }
     Ok(morph)
 }

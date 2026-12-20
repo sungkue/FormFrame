@@ -1118,3 +1118,396 @@ fn external_set_mesh_penetration_checks_selected_nodes_without_merging() {
         "expected error naming missing node: {bad_s}"
     );
 }
+
+const ONLY_GRIP: &str = r#""thresholds":{"jitter_m_s2":null,"foot_slide_cm":null,"bone_length_change_pct":null,"joint_limit_excess_deg":null,"floor_penetration_cm":null,"apparel_penetration_cm":null,"fall":null,"popping":null,"floating":null,"com_drift":null}"#;
+
+#[test]
+fn issue_71_grip_peak_frame_focus_and_fix_match_worst_failure() {
+    let tmp = TempDir::new("issue_71_grip_peak");
+    let glb = tmp.path().join("grip_peak.glb");
+
+    let mut bin = Vec::new();
+    let (p, n, i, min_b, max_b) = closed_box_data([-0.02, -0.02, -0.02], [0.02, 0.02, 0.02]);
+    let p_bv = push_f32(&mut bin, &p);
+    let n_bv = push_f32(&mut bin, &n);
+    let i_bv = push_u16(&mut bin, &i);
+
+    // 4 frames @ 32fps (exact IEEE-754 STEP timestamps):
+    // f0: minor drift 1.0 cm (pass), large angle 90 deg (fail)
+    // f1: drift 2.0 cm (fail), angle 80 deg (fail)
+    // f2: peak drift 13.0 cm (fail), angle 0 deg (pass) -> must be peak_frame
+    // f3: tied drift 13.0 cm (fail), angle 40 deg (fail) -> earlier frame 2 stays peak
+    let times: Vec<f32> = (0..4).map(|f| f as f32 / 32.0).collect();
+    let hand_t: Vec<f32> = [0.01f32, 0.02, 0.13, 0.13]
+        .into_iter()
+        .flat_map(|x| [x, 1.0, 0.0])
+        .collect();
+    let prop_r: Vec<f32> = [90.0f32, 80.0, 0.0, 40.0]
+        .into_iter()
+        .flat_map(|deg| {
+            let half = (deg * 0.5).to_radians();
+            [0.0, half.sin(), 0.0, half.cos()]
+        })
+        .collect();
+    let t_bv = push_f32(&mut bin, &times);
+    let ht_bv = push_f32(&mut bin, &hand_t);
+    let pr_bv = push_f32(&mut bin, &prop_r);
+    let j_bv = push_u16(&mut bin, &[0u16; 32]);
+    let w_bv = push_f32(
+        &mut bin,
+        &[1.0f32, 0.0, 0.0, 0.0]
+            .into_iter()
+            .cycle()
+            .take(32)
+            .collect::<Vec<_>>(),
+    );
+    let ibm_bv = push_f32(&mut bin, &mat4_trans([0.0, 0.0, 0.0]));
+
+    let bvs = [p_bv, n_bv, i_bv, t_bv, ht_bv, pr_bv, j_bv, w_bv, ibm_bv];
+    let bv_json: Vec<String> = bvs
+        .iter()
+        .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+        .collect();
+    let doc = format!(
+        r#"{{
+  "asset":{{"version":"2.0"}},
+  "scene":0,
+  "scenes":[{{"nodes":[0,1,3]}}],
+  "nodes":[
+    {{"name":"RightHand","translation":[0.01,1.0,0.0]}},
+    {{"name":"Prop","mesh":0,"translation":[0.0,1.0,0.0],"children":[2]}},
+    {{"name":"PropSocket","translation":[0.0,0.0,0.0]}},
+    {{"name":"HandMesh","mesh":1,"skin":0}}
+  ],
+  "skins":[{{"joints":[0],"inverseBindMatrices":8}}],
+  "buffers":[{{"byteLength":{}}}],
+  "bufferViews":[{}],
+  "accessors":[
+    {{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},
+    {{"bufferView":1,"componentType":5126,"count":8,"type":"VEC3"}},
+    {{"bufferView":2,"componentType":5123,"count":36,"type":"SCALAR"}},
+    {{"bufferView":3,"componentType":5126,"count":4,"type":"SCALAR","min":[0],"max":[0.09375]}},
+    {{"bufferView":4,"componentType":5126,"count":4,"type":"VEC3"}},
+    {{"bufferView":5,"componentType":5126,"count":4,"type":"VEC4"}},
+    {{"bufferView":6,"componentType":5123,"count":8,"type":"VEC4"}},
+    {{"bufferView":7,"componentType":5126,"count":8,"type":"VEC4"}},
+    {{"bufferView":8,"componentType":5126,"count":1,"type":"MAT4"}}
+  ],
+  "meshes":[
+    {{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2}}]}},
+    {{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":6,"WEIGHTS_0":7}},"indices":2}}]}}
+  ],
+  "animations":[{{
+    "name":"Slip",
+    "samplers":[
+      {{"input":3,"output":4,"interpolation":"STEP"}},
+      {{"input":3,"output":5,"interpolation":"STEP"}}
+    ],
+    "channels":[
+      {{"sampler":0,"target":{{"node":0,"path":"translation"}}}},
+      {{"sampler":1,"target":{{"node":1,"path":"rotation"}}}}
+    ]
+  }}]
+}}"#,
+        bin.len(),
+        bv_json.join(","),
+        min_b[0],
+        min_b[1],
+        min_b[2],
+        max_b[0],
+        max_b[1],
+        max_b[2],
+    );
+    fs::write(&glb, build_glb(&doc, &bin)).unwrap();
+
+    let grip = r#"[{"id":"hold","hand_bone":"RightHand","prop_socket":"PropSocket","active_frames":[0,3],"max_distance_cm":1.5,"expected_rel_rot":[0,0,0,1],"max_angle_deg":15.0}]"#;
+    let adv_str = run_json(&format!(
+        r#"{{"op":"score","model":"{}","clip":"Slip","fps":32,"mesh_penetration":false,"grip_checks":{grip},{ONLY_GRIP}}}"#,
+        esc_path(&glb)
+    ));
+    let adv = parse_result(&adv_str);
+    let g0 = &adv.get("grip_checks").as_arr()[0];
+    assert_eq!(g0.get("status").as_str(), "FAIL", "{adv_str}");
+    assert_eq!(g0.get("peak_frame").as_f64() as usize, 2, "{adv_str}");
+    assert!(
+        (g0.get("max_drift_cm").as_f64() - 13.0).abs() <= 0.1,
+        "{adv_str}"
+    );
+    let g_focus = vec3(g0.get("focus_pos"));
+    let g_snap = vec3(g0.get("fix").get("snap_vector_cm"));
+    assert!(
+        (g_snap[0] + 13.0).abs() <= 0.1 && g_snap[1].abs() < 0.1 && g_snap[2].abs() < 0.1,
+        "unexpected snap {g_snap:?}"
+    );
+
+    let gate_str = run_json(&format!(
+        r#"{{"op":"score","model":"{}","clip":"Slip","fps":32,"output_mode":"gate","mesh_penetration":false,"grip_checks":{grip},{ONLY_GRIP}}}"#,
+        esc_path(&glb)
+    ));
+    let gate = parse_result(&gate_str);
+    assert_eq!(gate.get("status").as_str(), "FAIL", "{gate_str}");
+    let i0 = &gate.get("failures").as_arr()[0];
+    assert_eq!(i0.get("metric").as_str(), "grip_drift_cm", "{gate_str}");
+    assert_eq!(i0.get("peak_frame").as_f64() as usize, 2, "{gate_str}");
+    assert_eq!(vec3(i0.get("focus_pos")), g_focus, "{gate_str}");
+    assert_eq!(
+        vec3(i0.get("fix").get("snap_vector_cm")),
+        g_snap,
+        "{gate_str}"
+    );
+}
+
+#[test]
+fn issue_70_part_a_open_panel_boundary_vs_interior_and_peak_frame() {
+    let tmp = TempDir::new("issue_70_a_panel");
+    let glb = tmp.path().join("probe.glb");
+
+    let mut bin = Vec::new();
+    let probe: [f32; 9] = [-0.001, 0.0, 0.001, 0.001, 0.0, 0.001, 0.0, 0.0, -0.001];
+    let joints: [u16; 12] = [0; 12];
+    let weights: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    let ibm = mat4_trans([0.0, 0.0, 0.0]);
+    let quad: [f32; 12] = [
+        -0.05, 0.0, -0.05, -0.05, 0.0, 0.05, 0.05, 0.0, 0.05, 0.05, 0.0, -0.05,
+    ];
+    let faces: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let times: Vec<f32> = (0..5).map(|i| i as f32 / 32.0).collect();
+    // f0: front 0.2 cm; f1: behind interior 1.0 cm; f2: behind interior 4.0 cm;
+    // f3: laterally outside edge x=0.04, y=+0.001; f4: laterally outside edge x=0.04, y=-0.001.
+    let motion: [f32; 15] = [
+        0.0, -0.002, 0.0, 0.0, 0.01, 0.0, 0.0, 0.04, 0.0, 0.09, 0.001, 0.0, 0.09, -0.001, 0.0,
+    ];
+
+    let bvs = [
+        push_f32(&mut bin, &probe),
+        push_u16(&mut bin, &joints),
+        push_f32(&mut bin, &weights),
+        push_f32(&mut bin, &ibm),
+        push_f32(&mut bin, &quad),
+        push_u16(&mut bin, &faces),
+        push_f32(&mut bin, &times),
+        push_f32(&mut bin, &motion),
+    ];
+    let bv_json: Vec<String> = bvs
+        .iter()
+        .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+        .collect();
+    let doc = format!(
+        r#"{{
+  "asset":{{"version":"2.0"}},
+  "scene":0,
+  "scenes":[{{"nodes":[0,1,2]}}],
+  "nodes":[
+    {{"name":"Probe"}},
+    {{"name":"Tip","mesh":0,"skin":0}},
+    {{"name":"Panel","mesh":1}}
+  ],
+  "meshes":[
+    {{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}},
+    {{"primitives":[{{"attributes":{{"POSITION":4}},"indices":5}}]}}
+  ],
+  "skins":[{{"joints":[0],"inverseBindMatrices":3}}],
+  "animations":[{{
+    "name":"Test",
+    "samplers":[{{"input":6,"output":7,"interpolation":"STEP"}}],
+    "channels":[{{"sampler":0,"target":{{"node":2,"path":"translation"}}}}]
+  }}],
+  "buffers":[{{"byteLength":{}}}],
+  "bufferViews":[{}],
+  "accessors":[
+    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-0.001,0,-0.001],"max":[0.001,0,0.001]}},
+    {{"bufferView":1,"componentType":5123,"count":3,"type":"VEC4"}},
+    {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}},
+    {{"bufferView":3,"componentType":5126,"count":1,"type":"MAT4"}},
+    {{"bufferView":4,"componentType":5126,"count":4,"type":"VEC3","min":[-0.05,0,-0.05],"max":[0.05,0,0.05]}},
+    {{"bufferView":5,"componentType":5123,"count":6,"type":"SCALAR"}},
+    {{"bufferView":6,"componentType":5126,"count":5,"type":"SCALAR","min":[0],"max":[0.125]}},
+    {{"bufferView":7,"componentType":5126,"count":5,"type":"VEC3"}}
+  ]
+}}"#,
+        bin.len(),
+        bv_json.join(",")
+    );
+    fs::write(&glb, build_glb(&doc, &bin)).unwrap();
+
+    let adv_str = run_json(&format!(
+        r#"{{
+  "op":"score","model":"{}","clip":"Test","fps":32,"mesh_penetration":false,{ONLY_GRIP},
+  "grip_checks":[
+    {{"id":"0","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[0,0],"max_gap_cm":0.5,"max_penetration_cm":0.5}},
+    {{"id":"1","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[1,1],"max_gap_cm":0.5,"max_penetration_cm":0.5}},
+    {{"id":"2","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[2,2],"max_gap_cm":0.5,"max_penetration_cm":0.5}},
+    {{"id":"3","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[3,3],"max_gap_cm":0.5,"max_penetration_cm":0.5}},
+    {{"id":"4","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[4,4],"max_gap_cm":0.5,"max_penetration_cm":0.5}},
+    {{"id":"peak","mode":"surface_contact","hand_bone":"Probe","prop":"Panel","active_frames":[1,2],"max_gap_cm":0.5,"max_penetration_cm":0.5}}
+  ]
+}}"#,
+        esc_path(&glb)
+    ));
+    let adv = parse_result(&adv_str);
+    let checks = adv.get("grip_checks").as_arr();
+    let by_id = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.get("id").as_str() == id)
+            .unwrap_or_else(|| panic!("missing check {id}: {adv_str}"))
+    };
+
+    let c0 = by_id("0");
+    assert_eq!(c0.get("status").as_str(), "PASS", "{adv_str}");
+    assert_eq!(c0.get("max_penetration_cm").as_f64(), 0.0, "{adv_str}");
+    assert!((c0.get("max_drift_cm").as_f64() - 0.2).abs() <= 0.02);
+
+    let c1 = by_id("1");
+    assert_eq!(c1.get("status").as_str(), "FAIL", "{adv_str}");
+    assert!((c1.get("max_penetration_cm").as_f64() - 1.0).abs() <= 0.02);
+    assert_eq!(c1.get("peak_frame").as_f64() as usize, 1);
+
+    let c2 = by_id("2");
+    assert_eq!(c2.get("status").as_str(), "FAIL", "{adv_str}");
+    assert!((c2.get("max_penetration_cm").as_f64() - 4.0).abs() <= 0.02);
+    assert_eq!(c2.get("peak_frame").as_f64() as usize, 2);
+
+    for id in ["3", "4"] {
+        let c = by_id(id);
+        assert_eq!(c.get("max_penetration_cm").as_f64(), 0.0, "{id}: {adv_str}");
+        assert!(
+            (c.get("max_drift_cm").as_f64() - 3.9013).abs() <= 0.02,
+            "{id}: {adv_str}"
+        );
+        assert_eq!(c.get("status").as_str(), "FAIL", "{id}: {adv_str}");
+        let palm = c.get("fix").get("palm_clearance_cm_delta").as_f64();
+        assert!(
+            (palm + 3.9).abs() <= 0.1,
+            "{id} should suggest closing gap, got {palm}: {adv_str}"
+        );
+    }
+
+    // Issue #71 exact peak_frame check on [1, 2]
+    let cp = by_id("peak");
+    assert!((cp.get("max_penetration_cm").as_f64() - 4.0).abs() <= 0.02);
+    assert_eq!(cp.get("peak_frame").as_f64() as usize, 2, "{adv_str}");
+}
+
+#[test]
+fn issue_70_part_b_double_sided_open_sheet_two_sided_and_crossing() {
+    let tmp = TempDir::new("issue_70_b_sheet");
+    let glb = tmp.path().join("sheet.glb");
+
+    let mut bin = Vec::new();
+    let h = 0.1f32 / std::f32::consts::SQRT_2;
+    let probe: [f32; 12] = [
+        -0.01, -0.01, 0.071, 0.01, -0.01, 0.071, -0.01, 0.01, 0.071, 0.01, 0.01, 0.071,
+    ];
+    let plane: [f32; 12] = [-0.1, h, -h, 0.1, h, -h, -0.1, -h, h, 0.1, -h, h];
+    let tri: [u16; 6] = [0, 1, 2, 1, 3, 2];
+    let joints: [u16; 16] = [0; 16];
+    let weights: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+    ];
+    let ibm = mat4_trans([0.0, 0.0, 0.0]);
+    let times: Vec<f32> = (0..3).map(|i| i as f32 / 32.0).collect();
+    // f0: sheet at z=0 -> probe on -N side at 4.3134..5.7276 cm (no crossing)
+    // f1: sheet at z=0.071 -> cuts through probe at y=0 (straddles +/- 0.7071 cm)
+    // f2: sheet at z=0.142 -> probe on +N side at 4.3134..5.7276 cm (no crossing)
+    let sheet_t: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.071, 0.0, 0.0, 0.142];
+
+    let bvs = [
+        push_f32(&mut bin, &probe),
+        push_u16(&mut bin, &joints),
+        push_f32(&mut bin, &weights),
+        push_f32(&mut bin, &plane),
+        push_u16(&mut bin, &tri),
+        push_f32(&mut bin, &ibm),
+        push_f32(&mut bin, &times),
+        push_f32(&mut bin, &sheet_t),
+    ];
+    let bv_json: Vec<String> = bvs
+        .iter()
+        .map(|&(o, l)| format!(r#"{{"buffer":0,"byteOffset":{o},"byteLength":{l}}}"#))
+        .collect();
+    let doc = format!(
+        r#"{{
+  "asset":{{"version":"2.0"}},
+  "scene":0,
+  "scenes":[{{"nodes":[0,1,2]}}],
+  "nodes":[
+    {{"name":"probe"}},
+    {{"name":"sensor","mesh":0,"skin":0}},
+    {{"name":"OpenSheet","mesh":1}}
+  ],
+  "meshes":[
+    {{"name":"sensor","primitives":[{{"indices":4,"material":0,"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}},
+    {{"name":"OpenSheet","primitives":[{{"indices":4,"material":0,"attributes":{{"POSITION":3}}}}]}}
+  ],
+  "materials":[{{"doubleSided":true}}],
+  "skins":[{{"joints":[0],"inverseBindMatrices":5}}],
+  "animations":[{{
+    "name":"Still",
+    "samplers":[{{"input":6,"output":7,"interpolation":"STEP"}}],
+    "channels":[{{"sampler":0,"target":{{"node":2,"path":"translation"}}}}]
+  }}],
+  "buffers":[{{"byteLength":{}}}],
+  "bufferViews":[{}],
+  "accessors":[
+    {{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[-0.01,-0.01,0.071],"max":[0.01,0.01,0.071]}},
+    {{"bufferView":1,"componentType":5123,"count":4,"type":"VEC4"}},
+    {{"bufferView":2,"componentType":5126,"count":4,"type":"VEC4"}},
+    {{"bufferView":3,"componentType":5126,"count":4,"type":"VEC3","min":[-0.1,{},{}],"max":[0.1,{},{}]}},
+    {{"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"}},
+    {{"bufferView":5,"componentType":5126,"count":1,"type":"MAT4"}},
+    {{"bufferView":6,"componentType":5126,"count":3,"type":"SCALAR","min":[0],"max":[0.0625]}},
+    {{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"}}
+  ]
+}}"#,
+        bin.len(),
+        bv_json.join(","),
+        -h,
+        -h,
+        h,
+        h
+    );
+    fs::write(&glb, build_glb(&doc, &bin)).unwrap();
+
+    let adv_str = run_json(&format!(
+        r#"{{
+  "op":"score","model":"{}","clip":"Still","fps":32,"mesh_penetration":false,{ONLY_GRIP},
+  "grip_checks":[
+    {{"id":"neg_side","mode":"surface_contact","prop":"OpenSheet","hand_bone":"probe","active_frames":[0,0],"max_gap_cm":0.5,"max_penetration_cm":0.2}},
+    {{"id":"crossing","mode":"surface_contact","prop":"OpenSheet","hand_bone":"probe","active_frames":[1,1],"max_gap_cm":0.5,"max_penetration_cm":0.2}},
+    {{"id":"pos_side","mode":"surface_contact","prop":"OpenSheet","hand_bone":"probe","active_frames":[2,2],"max_gap_cm":0.5,"max_penetration_cm":0.2}}
+  ]
+}}"#,
+        esc_path(&glb)
+    ));
+    let adv = parse_result(&adv_str);
+    let checks = adv.get("grip_checks").as_arr();
+    let by_id = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.get("id").as_str() == id)
+            .unwrap_or_else(|| panic!("missing check {id}: {adv_str}"))
+    };
+
+    for id in ["neg_side", "pos_side"] {
+        let c = by_id(id);
+        assert_eq!(c.get("status").as_str(), "FAIL", "{id}: {adv_str}");
+        assert_eq!(c.get("max_penetration_cm").as_f64(), 0.0, "{id}: {adv_str}");
+        assert!(
+            (c.get("max_drift_cm").as_f64() - 4.3134).abs() <= 0.02,
+            "{id}: {adv_str}"
+        );
+        let palm = c.get("fix").get("palm_clearance_cm_delta").as_f64();
+        assert!((palm + 4.3).abs() <= 0.1, "{id}: {palm} {adv_str}");
+    }
+
+    let cc = by_id("crossing");
+    assert_eq!(cc.get("status").as_str(), "FAIL", "{adv_str}");
+    assert_eq!(cc.get("max_drift_cm").as_f64(), 0.0, "{adv_str}");
+    assert!(
+        (cc.get("max_penetration_cm").as_f64() - std::f64::consts::FRAC_1_SQRT_2).abs() <= 0.02,
+        "{adv_str}"
+    );
+    let palm = cc.get("fix").get("palm_clearance_cm_delta").as_f64();
+    assert!((palm - 0.7).abs() <= 0.1, "{palm} {adv_str}");
+}

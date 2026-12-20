@@ -136,6 +136,14 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 ```
 
 
+## 물리 장면 검수
+
+- `direct.physics`를 쓸 때 `applied:true`로 `result.applied.physics.max_step_m`을 확인한다. 한 번에 움직인 거리가 작은 물체의 지름에 가깝다면 `substeps`를 올려 접촉 시각과 궤적이 안정되는지 비교한다. `sweep_static`은 고정된 표면에만 적용된다.
+- `max_step_m`은 접촉 보정 전 이동 거리다. 적재물의 겹침과 이탈은 `trajectory_out`에서도 확인한다. 상자는 회전하지 않아 모서리에 걸쳐 있어도 기울지 않는다. 같은 높이의 받침은 수직 하중을 균등하게 나눠 받는다.
+- `direct.physics`는 출력 시각 기준이므로 `time_scale_keys`와 `hitstops`를 생략한다. 4배 슬로모션은 120fps로 렌더한 프레임을 30fps로 재생한다.
+- 이 충돌로 입자를 터뜨릴 때는 `vfx_particles[].trigger.kind="on_impact"`를 쓴다. `pos`와 `attach`를 생략하면 충돌 위치를 따른다. `physics_event`는 등록된 확장 물리의 이벤트를 받는다.
+- `motion_6dof`는 초당 120번의 계산 간격을 필요에 따라 더 나눠 적분한다. 고속 회전은 높은 출력 fps에서도 확인한다. 실시간 IK와 스프링은 `clip-edit`로 저장한 뒤 `sample`에서 측정한다. 생략된 계산은 `adjusted`의 `not_evaluated_in_sample`로 확인한다.
+
 ## 멀티뷰 모션 파이프라인 개요
 
 멀티뷰 모션 파이프라인에 처음 보는 캐릭터를 넣을 때는 원본 2D 관절과 카메라 JSON, 대상 모델, 원본 영상 경로, 게임이 정한 예고·히트·회복 초만 지정한다. 원본별 폴더와 버전을 사용한다. 모델의 본 목록이나 적중 원본 프레임을 미리 작성할 필요가 없다. 영상 없는 작업은 영상·장노출 단계를 생략할 수 있다.
