@@ -143,12 +143,16 @@ fn keyed_over(job: &J, path: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn override_items(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// `--override` list: comma separated `*.json` fragment files and inline `dotted.key=value` items
 /// (inline items form one fragment named `inline_scope`).
 pub fn load_overrides(list: &str, inline_scope: &str) -> R<Vec<PatchFragment>> {
     let mut frags = Vec::new();
     let mut inline = Vec::new();
-    for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for item in override_items(list) {
         // Any `=` makes a key=value pair, even when the value names a `.json` output file.
         match item.split_once('=') {
             Some((k, v)) => {

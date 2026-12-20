@@ -87,7 +87,11 @@ pub(crate) fn check(j: &J) -> R<()> {
             return fail("direct.physics.substeps must be positive");
         }
         if j["hitstops"] != J::Null || j["time_scale_keys"] != J::Null {
-            return fail("direct.physics uses a fixed output clock; bake time changes separately");
+            return crate::fail_heal(
+                "direct.physics uses a fixed output clock",
+                None,
+                "Remove time_scale_keys and hitstops. For 4x slow motion, render at 120 fps and play the frames at 30 fps.",
+            );
         }
         if p["sphere_radius_m"] != J::Null && p["liquid_radius_m"] != J::Null {
             return fail("direct.physics: choose sphere_radius_m or liquid_radius_m, not both");

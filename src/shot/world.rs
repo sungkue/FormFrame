@@ -19,7 +19,10 @@ impl Write for Preview {
         let prior = self.0.fill_buf()?;
         let n = prior.len().min(bytes.len());
         if n == 0 && !bytes.is_empty() || prior[..n] != bytes[..n] {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "content differs",
+            ));
         }
         self.0.consume(n);
         Ok(n)
@@ -431,12 +434,12 @@ impl World {
             self.encode_trajectory(&mut prior, scene, views)
                 .map_err(|e| {
                     format!(
-                        "trajectory_out already exists: {p}; cannot reuse ({e}), choose a new path"
+                        "trajectory_out already exists: {p}; cannot reuse ({e}), choose a new path with --override trajectory_out=<new_path>"
                     )
                 })?;
             if !prior.0.fill_buf()?.is_empty() {
                 return crate::fail(&format!(
-                    "trajectory_out already exists: {p}; content differs, choose a new path"
+                    "trajectory_out already exists: {p}; content differs, choose a new path with --override trajectory_out=<new_path>"
                 ));
             }
             return Ok(None);

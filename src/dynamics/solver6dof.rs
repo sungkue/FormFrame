@@ -1003,6 +1003,22 @@ fn eval_command(keys: &[CommandKey], t: f64) -> CommandKey {
     }
 }
 
+/// Between these times |throttle| is a single cubic, integrated exactly by RK4.
+fn fuel_boundaries(keys: &[CommandKey]) -> impl Iterator<Item = f64> + '_ {
+    keys.windows(2)
+        .filter(|k| k[0].throttle != k[1].throttle)
+        .flat_map(|k| {
+            let (a, b) = (&k[0], &k[1]);
+            let zero = (a.throttle * b.throttle < 0.).then(|| {
+                // Invert the smoothstep in eval_command at the zero crossing.
+                let s = a.throttle / (a.throttle - b.throttle);
+                let u = 0.5 - ((1. - 2. * s).asin() / 3.).sin();
+                a.t + (b.t - a.t) * u
+            });
+            [Some(a.t), zero, Some(b.t)].into_iter().flatten()
+        })
+}
+
 fn atmo_density(cfg: &SolverConfig, pos: V) -> f64 {
     if !cfg.aero.enabled {
         return 0.0;
@@ -1108,17 +1124,18 @@ fn attitude_target(
 }
 
 fn eval_derivs(cfg: &SolverConfig, st: State6, t: f64) -> (Deriv6, bool, f64) {
-    eval_sample(cfg, st, t, None)
+    eval_sample(cfg, st, t, st.mass, None)
 }
 
 fn eval_sample(
     cfg: &SolverConfig,
     st: State6,
     t: f64,
+    start_mass: f64,
     gravity: Option<&mut V>,
 ) -> (Deriv6, bool, f64) {
     let cmd = eval_command(&cfg.commands, t);
-    let m = st.mass.max(1e-3);
+    let m = st.mass.max(cfg.dry_mass).max(1e-3);
 
     // 1. Gravity (uniform + inverse-square N-body)
     let mut f_world = cfg.uniform_gravity * m;
@@ -1134,8 +1151,8 @@ fn eval_sample(
     }
 
     // 2. Engine thrust + omnidirectional local/world forces (reverser clamped smoothly near zero ground speed).
-    // With burn_rate > 0 the engine stops once the propellant (mass above dry_mass) is gone.
-    let fueled = cfg.burn_rate <= 0.0 || st.mass > cfg.dry_mass;
+    // All RK stages on the powered side of burnout include thrust, even the endpoint.
+    let fueled = cfg.burn_rate <= 0.0 || start_mass > cfg.dry_mass;
     let mut throttle_eff = if fueled { cmd.throttle } else { 0.0 };
     if throttle_eff < 0.0 && cfg.ground.y.is_some() {
         let f_rot = st.q.rot(cfg.axes.fwd);
@@ -1309,6 +1326,59 @@ fn eval_sample(
         on_ground,
         heat_flux,
     )
+}
+
+/// Split only the step that exhausts the propellant. Clamping its final mass alone
+/// would still give the engine a full step of impulse.
+fn advance(cfg: &SolverConfig, state: State6, t: f64, h: f64, k1: Deriv6) -> State6 {
+    let rk4 = |state: State6, t: f64, h: f64, k1: Deriv6| {
+        let s2 = State6::step_combine(state, k1, 0.5 * h);
+        let k2 = eval_sample(cfg, s2, t + 0.5 * h, state.mass, None).0;
+        let s3 = State6::step_combine(state, k2, 0.5 * h);
+        let k3 = eval_sample(cfg, s3, t + 0.5 * h, state.mass, None).0;
+        let s4 = State6::step_combine(state, k3, h);
+        let k4 = eval_sample(cfg, s4, t + h, state.mass, None).0;
+
+        State6 {
+            pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
+            vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
+            q: Q(
+                state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
+                state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
+            )
+            .unit(),
+            omega: state.omega
+                + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
+            mass: state.mass + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0),
+        }
+    };
+    let next = rk4(state, t, h, k1);
+    if next.mass >= cfg.dry_mass {
+        return next;
+    }
+
+    let fuel = state.mass - cfg.dry_mass;
+    let burn = if cfg.commands.len() == 1 {
+        fuel / -k1.dmass
+    } else {
+        // Flow depends only on command time. Find the cutoff with the same RK4
+        // weights as the mass update, including ramps that start at zero.
+        let flow = |dt| cfg.burn_rate * eval_command(&cfg.commands, t + dt).throttle.abs();
+        let (mut lo, mut hi) = (0., h);
+        for _ in 0..52 {
+            let dt = (lo + hi) * 0.5;
+            let used = (-k1.dmass + 4. * flow(dt * 0.5) + flow(dt)) * (dt / 6.);
+            if used < fuel {
+                lo = dt;
+            } else {
+                hi = dt;
+            }
+        }
+        hi
+    };
+    let mut dry = rk4(state, t, burn, k1);
+    dry.mass = cfg.dry_mass;
+    rk4(dry, t + burn, h - burn, eval_derivs(cfg, dry, t + burn).0)
 }
 
 // For constant angular acceleration the largest error of a linear angle between two
@@ -1531,6 +1601,13 @@ fn integrate(
         mut liftoff_s,
         mut touchdown_s,
     } = cp;
+    // A single cursor for the whole solve, including multiple keys inside one tick.
+    let from = samples.len() as f64 * DT;
+    let first = cfg
+        .commands
+        .partition_point(|k| k.t <= from)
+        .saturating_sub(1);
+    let mut boundaries = fuel_boundaries(&cfg.commands[first..]).peekable();
     for step in samples.len()..=steps {
         if step % INTERVAL == 0 {
             crate::system::check_canceled()?;
@@ -1569,7 +1646,7 @@ fn integrate(
         );
 
         let mut gravity = V::default();
-        let (k1, grounded, hflux) = eval_sample(cfg, state, t, Some(&mut gravity));
+        let (k1, grounded, hflux) = eval_sample(cfg, state, t, state.mass, Some(&mut gravity));
         if grounded && !was_grounded && step > 2 && touchdown_s.is_none() {
             touchdown_s = Some(t);
         }
@@ -1594,33 +1671,25 @@ fn integrate(
         let mut anchor_t = t;
         for i in 0..n {
             let t = t + i as f64 * h;
-            let k1 = if i == 0 {
+            let mut k1 = if i == 0 {
                 k1
             } else {
                 eval_derivs(cfg, state, t).0
             };
-            let s2 = State6::step_combine(state, k1, 0.5 * h);
-            let (k2, _, _) = eval_derivs(cfg, s2, t + 0.5 * h);
-            let s3 = State6::step_combine(state, k2, 0.5 * h);
-            let (k3, _, _) = eval_derivs(cfg, s3, t + 0.5 * h);
-            let s4 = State6::step_combine(state, k3, h);
-            let (k4, _, _) = eval_derivs(cfg, s4, t + h);
-
             let previous = state;
-            state = State6 {
-                pos: state.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (h / 6.0),
-                vel: state.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (h / 6.0),
-                q: Q(
-                    state.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (h / 6.0),
-                    state.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (h / 6.0),
-                )
-                .unit(),
-                omega: state.omega
-                    + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (h / 6.0),
-                mass: (state.mass
-                    + (k1.dmass + k2.dmass * 2.0 + k3.dmass * 2.0 + k4.dmass) * (h / 6.0))
-                    .max(cfg.dry_mass),
-            };
+            let mut at = t;
+            while cfg.burn_rate > 0.
+                && state.mass > cfg.dry_mass
+                && let Some(next) = boundaries.next_if(|time| *time < t + h)
+            {
+                if next > at {
+                    crate::system::check_canceled()?;
+                    state = advance(cfg, state, at, next - at, k1);
+                    at = next;
+                    k1 = eval_derivs(cfg, state, at).0;
+                }
+            }
+            state = advance(cfg, state, at, h - (at - t), k1);
             // Store the preceding RK4 pose before a half-turn or a rate change that
             // would be lost by SLERP. Constant spin still needs only the half-turn split.
             if anchor.q.dot(state.q) <= 0.
@@ -2247,6 +2316,79 @@ mod tests {
     }
 
     #[test]
+    fn burnout_gives_only_the_available_impulse_in_either_direction() -> R<()> {
+        let mut spec =
+            parse(br#"{"dry_mass":1.5,"burn_rate":1,"max_thrust_n":6,"forward_axis":"+x"}"#)?;
+        for (fuel, duration, throttle) in [
+            (0., 1., -1.),
+            (1e-6, 100., -1.),
+            (1e-6, 100., 1.),
+            (1e-6, 1., 0.),
+            (0.004, DT, 1.),
+            (DT, 1., -1.),
+            (0.5, 0.49999, 1.),
+            (0.5, 0.5, -1.),
+            (0.5, 0.50001, 1.),
+            (0.5, 1., 1.),
+        ] {
+            spec["mass"] = J::Num(1.5 + fuel);
+            spec["commands"] = arr([obj([("t", J::Num(0.)), ("throttle", J::Num(throttle))])]);
+            let track = solve(&spec, 60., duration)?;
+            // Integrate v(t) = 6 ln(m0 / m(t)) to burnout, then coast at that speed.
+            let burn = fuel.min(duration * throttle.abs());
+            let dry = 1.5 + fuel - burn;
+            let speed = 6. * (burn / dry).ln_1p();
+            let x = throttle * (6. * burn - dry * speed + (duration - burn) * speed);
+            assert!((track.report["final_speed_m_s"].f()? - speed).abs() < 1e-9);
+            assert!(
+                (track.sample(duration).t.0 - x).abs() < 1e-9,
+                "{fuel} {duration} {throttle}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn burnout_follows_the_throttle_ramp_even_from_rest_and_through_reverse() -> R<()> {
+        let mut spec =
+            parse(br#"{"dry_mass":1.5,"burn_rate":1,"max_thrust_n":6,"forward_axis":"+x"}"#)?;
+        for (fuel, start, end, span) in [
+            (1e-6, 0., 1., 1.),
+            (0.123, 0., -1., 1.),
+            (0.25, 0.75, 0.25, 1.),
+            (0.5, 1., -1., 1.),
+            (0.5, 1., -1., 0.99),
+            (0.5, 1., -1., DT),
+            (0.5, 1., -1., 0.001),
+        ] {
+            spec["mass"] = J::Num(1.5 + fuel);
+            spec["commands"] = arr([(0., start), (span, end)]
+                .map(|(t, q)| obj([("t", J::Num(t)), ("throttle", J::Num(q))])));
+            let track = solve(&spec, 60., 1.)?;
+            let mut speed = 6. * (fuel / 1.5).ln_1p();
+            if start * end < 0. {
+                // Smoothstep from +1 to -1 burns 5/16 kg per second of span before zero.
+                speed -= 12. * ((fuel - span * 5. / 16.) / 1.5).ln_1p();
+            }
+            assert!((track.report["final_speed_m_s"].f()? - speed.abs()).abs() < 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_fuel_pulses_inside_one_tick_are_both_integrated() -> R<()> {
+        let spec = parse(
+            br#"{"mass":2,"dry_mass":1.5,"burn_rate":1,"max_thrust_n":6,
+            "commands":[{"t":0,"throttle":0},{"t":0.0005,"throttle":1},
+                {"t":0.001,"throttle":0},{"t":0.002,"throttle":-1},{"t":0.003,"throttle":0}]}"#,
+        )?;
+        let track = solve(&spec, 60., DT)?;
+        let speed = 6. * ((2. / 1.9995f64).ln() - (1.9995 / 1.9985f64).ln());
+        assert!((track.report["final_speed_m_s"].f()? - speed.abs()).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
     fn free_6dof_omnidirectional_torque_and_gyro_conservation() -> R<()> {
         let spec = parse(
             br#"{
@@ -2275,24 +2417,7 @@ mod tests {
         for step in 0..steps {
             let t = step as f64 * DT;
             let (k1, _, _) = eval_derivs(&cfg, st, t);
-            let s2 = State6::step_combine(st, k1, 0.5 * DT);
-            let (k2, _, _) = eval_derivs(&cfg, s2, t + 0.5 * DT);
-            let s3 = State6::step_combine(st, k2, 0.5 * DT);
-            let (k3, _, _) = eval_derivs(&cfg, s3, t + 0.5 * DT);
-            let s4 = State6::step_combine(st, k3, DT);
-            let (k4, _, _) = eval_derivs(&cfg, s4, t + DT);
-            st = State6 {
-                pos: st.pos + (k1.dpos + k2.dpos * 2.0 + k3.dpos * 2.0 + k4.dpos) * (DT / 6.0),
-                vel: st.vel + (k1.dvel + k2.dvel * 2.0 + k3.dvel * 2.0 + k4.dvel) * (DT / 6.0),
-                q: Q(
-                    st.q.0 + (k1.dq.0 + k2.dq.0 * 2.0 + k3.dq.0 * 2.0 + k4.dq.0) * (DT / 6.0),
-                    st.q.1 + (k1.dq.1 + k2.dq.1 * 2.0 + k3.dq.1 * 2.0 + k4.dq.1) * (DT / 6.0),
-                )
-                .unit(),
-                omega: st.omega
-                    + (k1.domega + k2.domega * 2.0 + k3.domega * 2.0 + k4.domega) * (DT / 6.0),
-                mass: st.mass,
-            };
+            st = advance(&cfg, st, t, DT, k1);
         }
         let l1 = st.q.rot(V(
             cfg.inertia.0 * st.omega.0,

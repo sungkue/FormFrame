@@ -3153,7 +3153,7 @@
             "type": "boolean"
           },
           "unreachable_deficit_m": {
-            "description": "Present only when the goal lay out of the chain's reach on some weighted frame: how far past full extension (or inside the fold limit |upper - lower|) it was, at most, in model units (metres on a metre rig; 1e-9 slack). The chain is clamped there (no bone stretch); shot and retarget also add a line to the result warnings (clip-edit does not: the row is the report). max_error_m alone is no verdict: a later look_at or ease blend also moves the chain end off a reachable goal.",
+            "description": "Only for unreachable weighted goals. Maximum excess beyond full stretch or inside |upper - lower| in model units (metres on a metre rig, 1e-9 slack). Bones clamp without stretching. shot and retarget also warn. clip-edit reports here. Later look_at or ease blends can raise max_error_m on reachable goals.",
             "minimum": 0,
             "type": "number"
           },
@@ -17054,7 +17054,7 @@
               "title": "Camera moves layered on the current framing"
             },
             "near_clip": {
-              "description": "Near clip distance in meters (default 0.001, first_person 0.04); geometry closer to the eye is not drawn. Also used by follow_actor chase cameras. No upper limit: the far plane is unbounded and the near plane only culls, so large values (100 m or more at planetary scale) are fine and also keep depth precision on GPUs without reversed-Z. A value beyond the subject hides it.",
+              "description": "Near clip in meters (0.001, first_person 0.04), also for follow_actor. Closer geometry is hidden. No upper limit or far plane. At planet scale 100 m or more helps GPUs without reversed-Z retain depth precision.",
               "minimum": 0.001,
               "title": "Near clip distance, m",
               "type": "number"
@@ -17854,7 +17854,7 @@
                   "type": "object"
                 }
               ],
-              "title": "Gravity and contacts. Default mass and collisions use AABB bounds; sphere_radius_m for solid spheres"
+              "title": "Gravity and contacts on a fixed output clock. Omit time_scale_keys and hitstops. Mass and collisions use AABB bounds by default. Use sphere_radius_m for solid spheres."
             }
           },
           "title": "Motion, physics and optics",
@@ -17947,8 +17947,8 @@
           "x-time": "f:output"
         },
         "events_out": {
-          "description": "JSON file {fps, start_frame, events}: every proximity trigger enter/exit event from frame 0 (frame, time_s, video_s, trigger_id, kind, actor, pos, trigger_pos, distance).",
-          "title": "JSON file of proximity enter/exit events",
+          "description": "JSON {fps,start_frame,events}. Proximity enter/exit from frame 0 (trigger_pos,distance) and direct.physics impact in the output range (other,speed_mps,impulse_ns,surfaces,impact_preset). Each row has frame,kind,trigger_id,actor,pos,time_s from frame 0 and video_s from start_frame. Frame f covers [f/fps,(f+1)/fps). Its image shows the start of that interval.",
+          "title": "Proximity and impact events in JSON",
           "type": "string"
         },
         "exposure": {
@@ -18405,7 +18405,7 @@
           "title": "Actor whose pixels form the hero mask"
         },
         "hitstops": {
-          "description": "Freezes of the actor clock. Animation holds at t for duration_s, then resumes; VFX world time keeps running.",
+          "description": "Freezes of the actor clock. Animation holds at t for duration_s, then resumes. VFX world time keeps running. Incompatible with direct.physics.",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -19723,7 +19723,7 @@
           "type": "integer"
         },
         "time_scale_keys": {
-          "description": "Speed keys {t in shot seconds, scale, curve}: scale eases from each key to the next by that key's curve (default linear; hold or step keeps it); the first key's scale holds before it and the last key's after. Simulation time integrates the scale.",
+          "description": "Speed keys {t in shot seconds, scale, curve} ease from each key to the next using its curve (default linear, hold or step keeps the scale). The first and last scales extend outside the key range. Simulation time integrates the scale. For direct.physics omit time_scale_keys and retime the rendered frames separately.",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -24349,7 +24349,7 @@
       "type": "object"
     },
     "result_mg_table": {
-      "description": "Columns and ordered rows. Null cells are unmeasured.",
+      "description": "Ordered rows. Null means unmeasured.",
       "properties": {
         "cols": {
           "description": "Column names.",
@@ -24359,19 +24359,19 @@
           "type": "array"
         },
         "groups": {
-          "description": "For layout_runs, number of distinct active IDs or pairs in this table.",
+          "description": "Distinct active IDs or pairs in layout_runs.",
           "type": "integer"
         },
         "hits_truncated": {
-          "description": "For expanded, true when the report omits some overlapping IDs. See adjusted for report_truncated.",
+          "description": "Some overlapping IDs were omitted from expanded.",
           "type": "boolean"
         },
         "longest_frames": {
-          "description": "For layout_runs, longest inclusive interval length, zero if empty.",
+          "description": "Longest inclusive layout_runs span, or 0 if empty.",
           "type": "integer"
         },
         "n": {
-          "description": "For layout_runs, the sum of interval lengths in frames.",
+          "description": "Total frames across layout_runs intervals.",
           "type": "integer"
         },
         "rows": {
@@ -28623,28 +28623,41 @@
     "shot_event": {
       "properties": {
         "actor": {
-          "description": "Label of the actor the trigger tracks.",
+          "description": "Actor label.",
           "type": "string"
         },
         "distance": {
-          "description": "Distance in metres between pos and trigger_pos at the event frame.",
+          "description": "Distance to trigger in m.",
           "minimum": 0,
           "type": "number"
         },
         "frame": {
-          "description": "Shot frame counted from frame 0 (not from start_frame).",
+          "description": "Frame f covers [f/fps,(f+1)/fps).",
           "minimum": 0,
           "type": "integer"
         },
+        "impact_preset": {
+          "type": "string"
+        },
+        "impulse_ns": {
+          "description": "Normal impulse in N s.",
+          "minimum": 0,
+          "type": "number"
+        },
         "kind": {
-          "description": "enter = actor came within radius; exit = left radius + hysteresis.",
+          "description": "Enter radius, exit radius + hysteresis, or collide.",
           "enum": [
             "enter",
-            "exit"
+            "exit",
+            "impact"
           ]
         },
+        "other": {
+          "description": "Actor or collider label.",
+          "type": "string"
+        },
         "pos": {
-          "description": "World point in metres sampled on the actor at the event frame.",
+          "description": "Actor point or impact contact in world metres.",
           "items": {
             "type": "number"
           },
@@ -28652,17 +28665,30 @@
           "minItems": 3,
           "type": "array"
         },
+        "speed_mps": {
+          "description": "Normal approach speed.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "surfaces": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
         "time_s": {
-          "description": "frame / fps: seconds from frame 0.",
+          "description": "Seconds from frame 0, including impact substeps.",
           "minimum": 0,
           "type": "number"
         },
         "trigger_id": {
-          "description": "Id of the proximity trigger that fired.",
+          "description": "Proximity or impact ID.",
           "type": "string"
         },
         "trigger_pos": {
-          "description": "The trigger's pos, world metres.",
+          "description": "Trigger centre in world metres.",
           "items": {
             "type": "number"
           },
@@ -28671,7 +28697,7 @@
           "type": "array"
         },
         "video_s": {
-          "description": "(frame - start_frame) / fps: seconds into the rendered video; negative for an event before start_frame.",
+          "description": "time_s - start_frame/fps. Can be negative for proximity.",
           "title": "Seconds into the rendered video",
           "type": "number"
         }
@@ -34728,7 +34754,7 @@
           ]
         },
         "physics_event": {
-          "description": "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
+          "description": "First event CODE or CODE:target from a registered physics pass. Maps the actor event to output time. shockwave_warp inherits the focus if pos is absent. No event suppresses the effect. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
           "minLength": 1,
           "type": "string"
         },
@@ -35281,7 +35307,7 @@
           "title": "Procedural decal pattern"
         },
         "physics_event": {
-          "description": "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
+          "description": "First event CODE or CODE:target from a registered physics pass. Maps the actor event to world time and sets pos to its focus if absent. No event suppresses the burst. off keeps authored timing. For direct.physics use trigger.kind=on_impact.",
           "minLength": 1,
           "type": "string"
         },

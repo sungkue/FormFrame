@@ -549,7 +549,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                             ty: TypeSpec::One("number"),
                             title: Some("Near clip distance, m"),
                             description: Some(
-                                "Near clip distance in meters (default 0.001, first_person 0.04); geometry closer to the eye is not drawn. Also used by follow_actor chase cameras. No upper limit: the far plane is unbounded and the near plane only culls, so large values (100 m or more at planetary scale) are fine and also keep depth precision on GPUs without reversed-Z. A value beyond the subject hides it.",
+                                "Near clip in meters (0.001, first_person 0.04), also for follow_actor. Closer geometry is hidden. No upper limit or far plane. At planet scale 100 m or more helps GPUs without reversed-Z retain depth precision.",
                             ),
                             minimum: Some(0.001),
                             ..SchemaSpec::EMPTY
@@ -1641,7 +1641,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                         name: "physics",
                         schema: SchemaSpec {
                             title: Some(
-                                "Gravity and contacts. Default mass and collisions use AABB bounds; sphere_radius_m for solid spheres",
+                                "Gravity and contacts on a fixed output clock. Omit time_scale_keys and hitstops. Mass and collisions use AABB bounds by default. Use sphere_radius_m for solid spheres.",
                             ),
                             one_of: &[
                                 SchemaSpec {
@@ -2139,9 +2139,9 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             name: "events_out",
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
-                title: Some("JSON file of proximity enter/exit events"),
+                title: Some("Proximity and impact events in JSON"),
                 description: Some(
-                    "JSON file {fps, start_frame, events}: every proximity trigger enter/exit event from frame 0 (frame, time_s, video_s, trigger_id, kind, actor, pos, trigger_pos, distance).",
+                    "JSON {fps,start_frame,events}. Proximity enter/exit from frame 0 (trigger_pos,distance) and direct.physics impact in the output range (other,speed_mps,impulse_ns,surfaces,impact_preset). Each row has frame,kind,trigger_id,actor,pos,time_s from frame 0 and video_s from start_frame. Frame f covers [f/fps,(f+1)/fps). Its image shows the start of that interval.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -2960,7 +2960,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
                 description: Some(
-                    "Freezes of the actor clock. Animation holds at t for duration_s, then resumes; VFX world time keeps running.",
+                    "Freezes of the actor clock. Animation holds at t for duration_s, then resumes. VFX world time keeps running. Incompatible with direct.physics.",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("object"),
@@ -5321,7 +5321,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("array"),
                 title: Some("Speed ramp keys for the actor and VFX clock"),
                 description: Some(
-                    "Speed keys {t in shot seconds, scale, curve}: scale eases from each key to the next by that key's curve (default linear; hold or step keeps it); the first key's scale holds before it and the last key's after. Simulation time integrates the scale.",
+                    "Speed keys {t in shot seconds, scale, curve} ease from each key to the next using its curve (default linear, hold or step keeps the scale). The first and last scales extend outside the key range. Simulation time integrates the scale. For direct.physics omit time_scale_keys and retime the rendered frames separately.",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("object"),
@@ -21241,7 +21241,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "actor",
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
-                description: Some("Label of the actor the trigger tracks."),
+                description: Some("Actor label."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -21249,9 +21249,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "distance",
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
-                description: Some(
-                    "Distance in metres between pos and trigger_pos at the event frame.",
-                ),
+                description: Some("Distance to trigger in m."),
                 minimum: Some(0.0),
                 ..SchemaSpec::EMPTY
             },
@@ -21260,18 +21258,44 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "frame",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
-                description: Some("Shot frame counted from frame 0 (not from start_frame)."),
+                description: Some("Frame f covers [f/fps,(f+1)/fps)."),
                 minimum: Some(0.0),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "impact_preset",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("string"),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "impulse_ns",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                minimum: Some(0.0),
+                description: Some("Normal impulse in N s."),
                 ..SchemaSpec::EMPTY
             },
         },
         FieldSpec {
             name: "kind",
             schema: SchemaSpec {
-                description: Some(
-                    "enter = actor came within radius; exit = left radius + hysteresis.",
-                ),
-                enum_vals: Some(&[ConstVal::Str("enter"), ConstVal::Str("exit")]),
+                description: Some("Enter radius, exit radius + hysteresis, or collide."),
+                enum_vals: Some(&[
+                    ConstVal::Str("enter"),
+                    ConstVal::Str("exit"),
+                    ConstVal::Str("impact"),
+                ]),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "other",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("string"),
+                description: Some("Actor or collider label."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -21279,7 +21303,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "pos",
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
-                description: Some("World point in metres sampled on the actor at the event frame."),
+                description: Some("Actor point or impact contact in world metres."),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("number"),
                     ..SchemaSpec::EMPTY
@@ -21290,10 +21314,32 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "speed_mps",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                minimum: Some(0.0),
+                description: Some("Normal approach speed."),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "surfaces",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    ..SchemaSpec::EMPTY
+                }),
+                min_items: Some(2),
+                max_items: Some(2),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "time_s",
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
-                description: Some("frame / fps: seconds from frame 0."),
+                description: Some("Seconds from frame 0, including impact substeps."),
                 minimum: Some(0.0),
                 ..SchemaSpec::EMPTY
             },
@@ -21302,7 +21348,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "trigger_id",
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
-                description: Some("Id of the proximity trigger that fired."),
+                description: Some("Proximity or impact ID."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -21310,7 +21356,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             name: "trigger_pos",
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
-                description: Some("The trigger's pos, world metres."),
+                description: Some("Trigger centre in world metres."),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("number"),
                     ..SchemaSpec::EMPTY
@@ -21325,9 +21371,7 @@ pub const FACET_SHOT_EVENT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
                 title: Some("Seconds into the rendered video"),
-                description: Some(
-                    "(frame - start_frame) / fps: seconds into the rendered video; negative for an event before start_frame.",
-                ),
+                description: Some("time_s - start_frame/fps. Can be negative for proximity."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -26802,7 +26846,7 @@ pub const FACET_VFX_IMPACT_FRAME: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
+                    "First event CODE or CODE:target from a registered physics pass. Maps the actor event to output time. shockwave_warp inherits the focus if pos is absent. No event suppresses the effect. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
                 ),
                 min_length: Some(1),
                 ..SchemaSpec::EMPTY
@@ -27814,7 +27858,7 @@ pub const FACET_VFX_PARTICLE: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "First event CODE or CODE:target emitted by a registered physics pass, such as RIGID_IMPACT. Uses actor time and the event focus when pos is absent. An absent event suppresses the burst. off keeps authored timing. For direct.physics use a particle trigger with kind=on_impact.",
+                    "First event CODE or CODE:target from a registered physics pass. Maps the actor event to world time and sets pos to its focus if absent. No event suppresses the burst. off keeps authored timing. For direct.physics use trigger.kind=on_impact.",
                 ),
                 min_length: Some(1),
                 ..SchemaSpec::EMPTY

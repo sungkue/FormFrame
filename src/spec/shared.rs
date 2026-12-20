@@ -2556,7 +2556,7 @@ pub const FACET_IK_REPORT: SchemaSpec = SchemaSpec {
                 schema: SchemaSpec {
                     ty: TypeSpec::One("number"),
                     description: Some(
-                        "Present only when the goal lay out of the chain's reach on some weighted frame: how far past full extension (or inside the fold limit |upper - lower|) it was, at most, in model units (metres on a metre rig; 1e-9 slack). The chain is clamped there (no bone stretch); shot and retarget also add a line to the result warnings (clip-edit does not: the row is the report). max_error_m alone is no verdict: a later look_at or ease blend also moves the chain end off a reachable goal.",
+                        "Only for unreachable weighted goals. Maximum excess beyond full stretch or inside |upper - lower| in model units (metres on a metre rig, 1e-9 slack). Bones clamp without stretching. shot and retarget also warn. clip-edit reports here. Later look_at or ease blends can raise max_error_m on reachable goals.",
                     ),
                     minimum: Some(0.0),
                     ..SchemaSpec::EMPTY
@@ -6573,7 +6573,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
 
 pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
-    description: Some("Columns and ordered rows. Null cells are unmeasured."),
+    description: Some("Ordered rows. Null means unmeasured."),
     properties: &[
         FieldSpec {
             name: "cols",
@@ -6591,9 +6591,7 @@ pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
             name: "groups",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
-                description: Some(
-                    "For layout_runs, number of distinct active IDs or pairs in this table.",
-                ),
+                description: Some("Distinct active IDs or pairs in layout_runs."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -6601,9 +6599,7 @@ pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
             name: "hits_truncated",
             schema: SchemaSpec {
                 ty: TypeSpec::One("boolean"),
-                description: Some(
-                    "For expanded, true when the report omits some overlapping IDs. See adjusted for report_truncated.",
-                ),
+                description: Some("Some overlapping IDs were omitted from expanded."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -6611,9 +6607,7 @@ pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
             name: "longest_frames",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
-                description: Some(
-                    "For layout_runs, longest inclusive interval length, zero if empty.",
-                ),
+                description: Some("Longest inclusive layout_runs span, or 0 if empty."),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -6621,7 +6615,7 @@ pub const FACET_RESULT_MG_TABLE: SchemaSpec = SchemaSpec {
             name: "n",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
-                description: Some("For layout_runs, the sum of interval lengths in frames."),
+                description: Some("Total frames across layout_runs intervals."),
                 ..SchemaSpec::EMPTY
             },
         },

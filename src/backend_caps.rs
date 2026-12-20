@@ -118,6 +118,14 @@ pub struct GpuRequirement {
 }
 
 impl GpuRequirement {
+    pub fn point_glow(j: &J) -> R<bool> {
+        Ok(std::iter::once(j).chain(j["light_keys"].list()?).any(|k| {
+            k["point_lights"]
+                .list()
+                .is_ok_and(|lights| lights.iter().any(|l| l["glow"] != J::Null))
+        }))
+    }
+
     pub const fn must_gpu(self) -> bool {
         self.needs_gpu_custom_shader
             || self.has_glow
