@@ -197,6 +197,7 @@ pub const CAPABILITY_FACETS: &[CapabilityFacetSpec] = &[
             "camera_keys",
             "exposure",
             "hdri",
+            "allow_extension_fallback",
         ],
         cli_note: Some(
             "formframe shot JOB.json --photoreal on (static or clip-animated GLB + camera motion)",

@@ -61,7 +61,21 @@ def check_instances(path):
         with np.testing.assert_raises(ValueError):
             scene_bounds(path)
 
+def check_dof_wire(path):
+    """Verify optional trailing (focus_m, lens_radius_m) camera DOF pairs."""
+    cam = struct.pack('<8f', 0., 1., 5., 0., 1., 0., 45., 0.)
+    pinhole = struct.pack('<I', 1) + cam
+    assert len(pinhole) == 4 + 32
+    dof_data = struct.pack('<I', 2) + cam * 2 + struct.pack('<4f', 5., 0.05, 10., 0.1)
+    assert len(dof_data) == 4 + 2 * 40
+    path.write_bytes(dof_data)
+    poses = np.fromfile(path, dtype='V32', offset=4, count=2)
+    assert len(poses) == 2
+    pairs = np.fromfile(path, dtype='<2f4', offset=4 + 2 * 32, count=2)
+    assert np.allclose(pairs, [[5., 0.05], [10., 0.1]])
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         check(Path(tmp) / 'scene')
         check_instances(Path(tmp) / 'scene')
+        check_dof_wire(Path(tmp) / 'cams')

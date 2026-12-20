@@ -293,10 +293,54 @@ impl FlatBvh {
         }
     }
 
+    /// Visits every triangle index whose BVH leaf overlaps `qbb`.
+    pub fn visit_overlaps(&self, qbb: Aabb, mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        let mut heap_stack: Vec<u32> = Vec::new();
+        while sp > 0 || !heap_stack.is_empty() {
+            let ni = if sp > 0 {
+                sp -= 1;
+                stack[sp]
+            } else {
+                heap_stack.pop().unwrap()
+            };
+            let n = self.nodes[ni as usize];
+            if !n.bb.overlaps(qbb) {
+                continue;
+            }
+            if n.count > 0 {
+                let s = n.start as usize;
+                let e = s + n.count as usize;
+                for &ti in &self.tri_order[s..e] {
+                    visit(ti);
+                }
+            } else {
+                for ch in [n.left, n.right] {
+                    if sp < stack.len() {
+                        stack[sp] = ch;
+                        sp += 1;
+                    } else {
+                        heap_stack.push(ch);
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns `(dist, closest_pt, unit_face_normal)` to the mesh surface.
     pub fn nearest_surface(&self, p: V, verts: &[V], tris: &[[usize; 3]]) -> (f64, V, V) {
+        let (dist, closest, unit_n, _) = self.nearest_surface_tri(p, verts, tris);
+        (dist, closest, unit_n)
+    }
+
+    fn nearest_surface_tri(&self, p: V, verts: &[V], tris: &[[usize; 3]]) -> (f64, V, V, usize) {
         if self.nodes.is_empty() {
-            return (f64::INFINITY, p, V::Y);
+            return (f64::INFINITY, p, V::Y, 0);
         }
         let mut best_d2 = f64::INFINITY;
         let mut best_off = V(f64::INFINITY, 0.0, 0.0);
@@ -360,7 +404,7 @@ impl FlatBvh {
         } else {
             V::Y
         };
-        (best_d2.sqrt(), p + best_off, unit_n)
+        (best_d2.sqrt(), p + best_off, unit_n, best_tri as usize)
     }
 
     /// Point-in-mesh by 3-axis ray parity majority vote: one ray grazing an edge/vertex is outvoted.
@@ -479,6 +523,63 @@ impl FlatBvh {
         }
     }
 
+    fn is_on_open_boundary(
+        &self,
+        closest: V,
+        best_tri: usize,
+        verts: &[V],
+        tris: &[[usize; 3]],
+    ) -> bool {
+        let qkey = |v: V| -> [i64; 3] {
+            [
+                (v.0 * 1e5).round() as i64,
+                (v.1 * 1e5).round() as i64,
+                (v.2 * 1e5).round() as i64,
+            ]
+        };
+        let ekey = |a: [i64; 3], b: [i64; 3]| -> ([i64; 3], [i64; 3]) {
+            if a <= b { (a, b) } else { (b, a) }
+        };
+        let [i0, i1, i2] = tris[best_tri];
+        let v_tri = [verts[i0], verts[i1], verts[i2]];
+        let k_tri = [qkey(v_tri[0]), qkey(v_tri[1]), qkey(v_tri[2])];
+        let mut near_edges: Vec<([i64; 3], [i64; 3])> = Vec::with_capacity(3);
+        for &(u, v) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+            if k_tri[u] != k_tri[v] && dist_point_to_seg(closest, v_tri[u], v_tri[v]) < 1e-5 {
+                let ek = ekey(k_tri[u], k_tri[v]);
+                if !near_edges.contains(&ek) {
+                    near_edges.push(ek);
+                }
+            }
+        }
+        if near_edges.is_empty() {
+            return false;
+        }
+        let pad = 1e-4;
+        let ca = closest.a();
+        let qbb = Aabb {
+            lo: [ca[0] - pad, ca[1] - pad, ca[2] - pad],
+            hi: [ca[0] + pad, ca[1] + pad, ca[2] + pad],
+        };
+        let mut counts = [0usize; 3];
+        self.visit_overlaps(qbb, |ti| {
+            let [a, b, c] = tris[ti as usize];
+            let ks = [qkey(verts[a]), qkey(verts[b]), qkey(verts[c])];
+            for &(u, v) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+                if ks[u] == ks[v] {
+                    continue;
+                }
+                let ek = ekey(ks[u], ks[v]);
+                for (idx, ne) in near_edges.iter().enumerate() {
+                    if *ne == ek {
+                        counts[idx] += 1;
+                    }
+                }
+            }
+        });
+        counts[..near_edges.len()].contains(&1)
+    }
+
     pub fn signed_distance(
         &self,
         p: V,
@@ -487,7 +588,7 @@ impl FlatBvh {
         is_closed: bool,
         normal_sign: f64,
     ) -> (f64, V) {
-        let (dist, closest, face_n) = self.nearest_surface(p, verts, tris);
+        let (dist, closest, face_n, best_tri) = self.nearest_surface_tri(p, verts, tris);
         if !dist.is_finite() {
             return (f64::INFINITY, p);
         }
@@ -495,10 +596,30 @@ impl FlatBvh {
         let inside = if is_closed {
             self.contains_point(p, verts, tris)
         } else {
-            self.root_bb().contains_point(p, 0.05) && (p - closest).dot(out_n) < -1e-6
+            let delta = p - closest;
+            let nd = delta.dot(out_n);
+            if self.root_bb().contains_point(p, 0.05) && nd < -1e-6 {
+                let tang = delta - out_n * nd;
+                let clamped = tang.dot(tang) > 1e-12;
+                !(clamped && self.is_on_open_boundary(closest, best_tri, verts, tris))
+            } else {
+                false
+            }
         };
         (if inside { -dist } else { dist }, closest)
     }
+}
+
+#[inline]
+fn dist_point_to_seg(p: V, a: V, b: V) -> f64 {
+    let ab = b - a;
+    let ab2 = ab.dot(ab);
+    let t = if ab2 > 1e-25 {
+        ((p - a).dot(ab) / ab2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * t)).len()
 }
 
 /// Exact Möller triangle-triangle intersection test returning midpoint of intersection segment.
@@ -2089,6 +2210,63 @@ mod tests {
                 &ct
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn open_mesh_signed_distance_boundary_vs_interior_and_shared_edge() {
+        // Quad on y = 0 facing +Y: x in [-0.05, 0.05], z in [-0.05, 0.05].
+        let verts = vec![
+            V(-0.05, 0.0, -0.05),
+            V(-0.05, 0.0, 0.05),
+            V(0.05, 0.0, 0.05),
+            V(0.05, 0.0, -0.05),
+        ];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let bvh = FlatBvh::build(&verts, &tris);
+
+        // Directly behind interior face -> negative signed distance (real penetration).
+        let (sd_in, _) = bvh.signed_distance(V(0.0, -0.01, 0.0), &verts, &tris, false, 1.0);
+        assert!((sd_in + 0.01).abs() < 1e-9, "interior behind face: {sd_in}");
+
+        // Laterally outside boundary edge x = 0.05, slightly behind plane -> positive distance.
+        let (sd_edge, _) = bvh.signed_distance(V(0.089, -0.001, 0.0), &verts, &tris, false, 1.0);
+        let expect_edge = 0.039f64.hypot(0.001);
+        assert!(
+            (sd_edge - expect_edge).abs() < 1e-9,
+            "outside boundary edge: {sd_edge} vs {expect_edge}"
+        );
+
+        // Laterally outside corner vertex -> positive distance.
+        let (sd_corner, _) = bvh.signed_distance(V(0.08, -0.002, 0.08), &verts, &tris, false, 1.0);
+        let expect_corner = (0.03f64 * 0.03 + 0.03 * 0.03 + 0.002 * 0.002).sqrt();
+        assert!(
+            (sd_corner - expect_corner).abs() < 1e-9,
+            "outside corner vertex: {sd_corner} vs {expect_corner}"
+        );
+
+        // The two faces meet along the y axis. Their normals are -X and +Z.
+        let f_verts = vec![
+            V(0.0, 0.0, -1.0),
+            V(0.0, 0.0, 0.0),
+            V(0.0, 1.0, 0.0),
+            V(1.0, 0.0, 0.0),
+        ];
+        let f_tris = vec![[0, 1, 2], [1, 3, 2]];
+        let f_bvh = FlatBvh::build(&f_verts, &f_tris);
+        // Both perpendicular projections lie on their faces, 0.2 from the query.
+        let (sd_face, _) = f_bvh.signed_distance(V(0.2, 0.5, -0.2), &f_verts, &f_tris, false, 1.0);
+        assert!((sd_face + 0.2).abs() < 1e-9, "inside fold: {sd_face}");
+
+        // Outside both face extents the projections clamp to the shared edge.
+        // Reverse the normals so the query is behind both faces, within the 5 cm pad.
+        let (sd_shared, closest) =
+            f_bvh.signed_distance(V(-0.02, 0.5, 0.02), &f_verts, &f_tris, false, -1.0);
+        assert!((closest - V(0.0, 0.5, 0.0)).len() < 1e-9);
+        let expect_shared = -0.02f64.hypot(0.02);
+        assert!(
+            (sd_shared - expect_shared).abs() < 1e-9,
+            "behind shared internal edge: {sd_shared} vs {expect_shared}"
         );
     }
 

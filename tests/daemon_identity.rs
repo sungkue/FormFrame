@@ -322,3 +322,80 @@ fn client_autotune_dir_holds_the_gate_state_of_daemon_renders() {
         );
     }
 }
+
+#[test]
+fn no_daemon_flag_and_env_run_in_process_without_spawning_daemon() {
+    let temp = TempDir::new("ident_nodaemon");
+    let namespace = format!("{:016x}{:016x}", std::process::id(), 3);
+    let run = |args: &[&str], env_no_daemon: Option<&str>, job: &str| {
+        let mut c = cmd(Path::new(bin()), temp.path());
+        c.current_dir(temp.path())
+            .env("FORMFRAME_TEST_NAMESPACE", &namespace)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(v) = env_no_daemon {
+            c.env("FORMFRAME_NO_DAEMON", v);
+        } else {
+            c.env_remove("FORMFRAME_NO_DAEMON");
+        }
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(job.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (pid, out)
+    };
+
+    for (args, env_val) in [
+        (&["submit", "--no-daemon", "--json", "-"][..], None),
+        (&["submit", "--json", "-"][..], Some("1")),
+    ] {
+        let (pid, out) = run(args, env_val, PING);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply = parse_json(&text);
+        assert!(
+            reply.get("result").get("jobs").as_arr().is_empty(),
+            "{text}"
+        );
+        assert_eq!(reply.get("metrics").get("server_pid").as_f64() as u32, pid);
+    }
+
+    let (pid, out) = run(
+        &["submit", "--no-daemon", "--json", "-"],
+        None,
+        r#"{"op":"sound","duration_s":0.25,"layers":[{"id":"cue","preset":"impact"}],"output":"nd.wav"}"#,
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply = parse_json(&text);
+    assert_eq!(reply.get("metrics").get("server_pid").as_f64() as u32, pid);
+    assert!(temp.path().join("nd.wav").is_file(), "{text}");
+
+    let (_, bad) = run(
+        &["submit", "--no-daemon", "--json", "-"],
+        None,
+        r#"{"op":"job-status","job_id":"j-1"}"#,
+    );
+    assert!(!bad.status.success(), "{bad:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(combined.contains("--no-daemon"), "{combined}");
+}

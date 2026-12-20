@@ -16795,6 +16795,11 @@
           "$ref": "#/$defs/film_aerial_fog",
           "description": "Depth haze. True or omitted distance fields fit one range per shot from median focus and projected scene extent. Any explicit distance selects metre-based controls. With applied:true see aerial_fog_range_m."
         },
+        "allow_extension_fallback": {
+          "description": "Fall back to base PBR for unsupported optional glTF extensions in Path.",
+          "title": "Allow non-required glTF extensions to fall back in Path",
+          "type": "boolean"
+        },
         "ao_strength": {
           "description": "SSAO darkening, default 1, 0 = off; w, h = frame size in px, r = tap radius in px, each tap compares the pixel's normal with its 3D offset to a neighbour (len, depth in px via the focal length; facing = cosine). Exactly 1 (|ao_strength - 1| < 1e-6): 8 fixed taps at r = clamp(0.013 x min(w, h), 2, 16), visibility -= 0.085 x max(facing - 0.12, 0) x max(1 - len / 4r, 0) each, no floor. Any other value: 12 taps, 6 at clamp(0.008 x min(w, h), 2, 10) and 6 at clamp(0.026 x min(w, h), 5, 34), rotated per pixel by interleaved gradient noise, visibility -= 0.055 x ao_strength x max(facing - 0.10, 0) x max(1 - len / 4r, 0) each, then clamped to 0.14..=1. Same on CPU and GPU.",
           "maximum": 3,
@@ -31971,10 +31976,8 @@
                   ]
                 },
                 "decay_ms": {
-                  "default": 1,
-                  "description": "Impulse decay time constant in ms.",
-                  "exclusiveMinimum": 0,
-                  "type": "number"
+                  "$ref": "#/$defs/sound_param",
+                  "description": "Impulse decay time constant in ms; default 1.0."
                 },
                 "density_hz": {
                   "$ref": "#/$defs/sound_param",

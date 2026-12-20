@@ -90,22 +90,101 @@ fn read_request(f: &mut impl Read) -> R<J> {
     Ok(job)
 }
 
-pub fn request(j: &J, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
-    // An already-running daemon may still advertise a retired module.
-    crate::ext::check_community_pro_request(j)?;
+static INPROC_RUNTIME: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
+static NO_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn no_daemon_env() -> bool {
+    std::env::var("FORMFRAME_NO_DAEMON")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn set_no_daemon(on: bool) {
+    NO_DAEMON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn no_daemon() -> bool {
+    NO_DAEMON.load(std::sync::atomic::Ordering::Relaxed) || no_daemon_env()
+}
+
+pub(crate) fn is_permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io) = err.downcast_ref::<std::io::Error>() {
+        if io.kind() == std::io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        #[cfg(windows)]
+        if io.raw_os_error() == Some(5) {
+            return true;
+        }
+        #[cfg(unix)]
+        if io.raw_os_error() == Some(13) {
+            return true;
+        }
+    }
+    false
+}
+
+fn inproc_runtime(opts: crate::autostart::LaunchOptions<'_>) -> Arc<Runtime> {
+    INPROC_RUNTIME
+        .get_or_init(|| {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let default_threads =
+                (cores.saturating_mul(opts.cpu_pct.unwrap_or(75)) / 100).clamp(1, 256);
+            let threads = opts.threads.unwrap_or(default_threads).clamp(1, 256);
+            let renders = opts.renders.unwrap_or(threads).clamp(1, 256);
+            if let Some(mode) = opts.renderer {
+                let _ = system::set_default_renderer(mode);
+            }
+            let _ = system::init(
+                threads,
+                opts.pin.unwrap_or(false),
+                opts.cpu_pct,
+                opts.mem_mb,
+            );
+            Arc::new(Runtime::standalone(threads, renders))
+        })
+        .clone()
+}
+
+fn connect_or_spawn(opts: crate::autostart::LaunchOptions<'_>) -> R<impl Read + Write> {
     let name = pipe_name(opts.pipe)?;
-    let mut conn = if let Some(conn) = connect(&name)? {
-        conn
+    if let Some(conn) = connect(&name)? {
+        Ok(conn)
     } else {
         // Serialize cold starts only. Recheck after waiting and release before sending work.
         let startup = lock_file(&name, "startup")?;
         startup.lock()?;
         if let Some(conn) = connect(&name)? {
-            conn
+            Ok(conn)
         } else {
             crate::autostart::launch(opts)?;
-            connect(&name)?.ok_or("daemon startup failed; inspect formframe-server.jsonl")?
+            connect(&name)?
+                .ok_or_else(|| "daemon startup failed; inspect formframe-server.jsonl".into())
         }
+    }
+}
+
+pub fn request(j: &J, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+    // An already-running daemon may still advertise a retired module.
+    crate::ext::check_community_pro_request(j)?;
+    let op = j["op"].s().unwrap_or("");
+    let daemon_job_ctl = matches!(op, "job-status" | "job-wait" | "job-cancel");
+    if no_daemon() {
+        if daemon_job_ctl {
+            return fail(&format!(
+                "{op} requires a background daemon and is unavailable with --no-daemon / FORMFRAME_NO_DAEMON"
+            ));
+        }
+        return Ok(reply(j, &inproc_runtime(opts), 0.0).0);
+    }
+    let mut conn = match connect_or_spawn(opts) {
+        Ok(conn) => conn,
+        Err(e) if is_permission_denied(e.as_ref()) && !daemon_job_ctl => {
+            return Ok(reply(j, &inproc_runtime(opts), 0.0).0);
+        }
+        Err(e) => return Err(e),
     };
     conn.write_all(&identity().to_le_bytes())?;
     write_frame(&mut conn, j)?;
@@ -114,7 +193,14 @@ pub fn request(j: &J, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
 /// Only the requesting client waits. Other clients may still have work in flight.
 pub fn wait_for(id: &str, opts: crate::autostart::LaunchOptions<'_>) -> R<()> {
     let wait = obj([("op", st("job-wait")), ("job_id", st(id))]);
-    let reply = request(&wait, opts)?;
+    let inproc_prefix = format!("j-{:x}-", std::process::id());
+    let reply = if let Some(rt) = INPROC_RUNTIME.get()
+        && (no_daemon() || id.starts_with(&inproc_prefix))
+    {
+        self::reply(&wait, rt, 0.0).0
+    } else {
+        request(&wait, opts)?
+    };
     if let Ok(error) = reply["error"].s() {
         // A finished record can leave the history before a long stream reaches EOF.
         let same_daemon = reply["metrics"]["server_pid"]
@@ -1033,6 +1119,19 @@ mod tests {
         let seq: Vec<u64> = (0..8).map(crate::contract_types::backoff_ms).collect();
         assert_eq!(seq, [5, 10, 20, 40, 40, 40, 40, 40]);
         assert_eq!(crate::contract_types::backoff_ms(u32::MAX), 40);
+    }
+    #[test]
+    fn permission_denied_classification() {
+        let pd = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(is_permission_denied(&pd));
+        #[cfg(windows)]
+        assert!(is_permission_denied(&std::io::Error::from_raw_os_error(5)));
+        #[cfg(unix)]
+        assert!(is_permission_denied(&std::io::Error::from_raw_os_error(13)));
+        let nf = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(!is_permission_denied(&nf));
+        let boxed: Box<dyn std::error::Error + Send + Sync> = "plain error".into();
+        assert!(!is_permission_denied(boxed.as_ref()));
     }
     #[test]
     fn an_extension_op_with_a_builtin_name_replaces_the_builtin() -> R<()> {

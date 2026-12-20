@@ -6275,10 +6275,10 @@ pub const FACET_SOUND_SOURCE: SchemaSpec = SchemaSpec {
                         FieldSpec {
                             name: "decay_ms",
                             schema: SchemaSpec {
-                                ty: TypeSpec::One("number"),
-                                description: Some("Impulse decay time constant in ms."),
-                                default: Some(ConstVal::Num(1.0)),
-                                exclusive_minimum: Some(0.0),
+                                description: Some(
+                                    "Impulse decay time constant in ms; default 1.0.",
+                                ),
+                                ref_name: Some("sound_param"),
                                 ..SchemaSpec::EMPTY
                             },
                         },

@@ -25,4 +25,5 @@ struct Params {
  int sampleStart,batch;
  int hasSSS; float nearClip; float ior; int glassMaterial; float density; float3 albedo,lower,upper;
  int writeDepth,flatSky;
+ float focusDist,lensRadius;
 };

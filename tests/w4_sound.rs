@@ -239,3 +239,55 @@ fn beat_detect_without_tempo_reads_null_and_a_cut_file_is_reported() {
     assert_eq!(rows(&r, "audio").len(), 0);
     assert_eq!(r.get("result").get("duration_s").as_f64(), 3.);
 }
+
+/// High-frequency energy ratio via RMS of first differences normalized by signal RMS.
+fn hf_tilt_ratio(wav_bytes: &[u8]) -> f64 {
+    let pcm = &wav_bytes[44..];
+    let samples: Vec<f64> = pcm
+        .chunks_exact(4)
+        .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32768.0)
+        .collect();
+    let rms = (samples.iter().map(|s| s * s).sum::<f64>() / samples.len() as f64).sqrt();
+    assert!(rms > 1e-4, "dust render is unexpectedly silent: rms={rms}");
+    let diff_sq: f64 = samples.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+    (diff_sq / (samples.len() - 1) as f64).sqrt() / rms
+}
+
+#[test]
+fn dust_color_enum_matches_noise_and_orders_spectral_tilt() {
+    let t = TempDir::new("w4_sound_dust_color");
+    let job = |color: &str| {
+        format!(
+            r#"{{"op":"sound","seed":7,"duration_s":1.0,"layers":[{{"id":"d","source":{{"dust":{{"density_hz":200,"decay_ms":1{color}}}}}}}]}}"#
+        )
+    };
+    sound(t.path(), "default.wav", &job(""));
+    sound(t.path(), "white.wav", &job(r#","color":"white""#));
+    sound(t.path(), "pink.wav", &job(r#","color":"pink""#));
+    sound(t.path(), "brown.wav", &job(r#","color":"brown""#));
+
+    let default_bytes = fs::read(t.path().join("default.wav")).unwrap();
+    let white_bytes = fs::read(t.path().join("white.wav")).unwrap();
+    let pink_bytes = fs::read(t.path().join("pink.wav")).unwrap();
+    let brown_bytes = fs::read(t.path().join("brown.wav")).unwrap();
+    assert_eq!(
+        default_bytes, white_bytes,
+        "omitted dust.color must match \"white\""
+    );
+
+    let r_white = hf_tilt_ratio(&white_bytes);
+    let r_pink = hf_tilt_ratio(&pink_bytes);
+    let r_brown = hf_tilt_ratio(&brown_bytes);
+    assert!(
+        r_brown < r_pink && r_pink < r_white,
+        "expected brown < pink < white HF tilt ratio, got brown={r_brown} pink={r_pink} white={r_white}"
+    );
+
+    let err_str = refused(&job(r#","color":"purple""#));
+    assert!(
+        err_str.contains("color") && (err_str.contains("purple") || err_str.contains("white")),
+        "{err_str}"
+    );
+    let err_num = refused(&job(r#","color":1200"#));
+    assert!(err_num.contains("color"), "{err_num}");
+}

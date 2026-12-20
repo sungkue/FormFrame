@@ -1546,3 +1546,42 @@ fn edge_wear_keeps_face_colours_and_capsule_chains_face_outward() {
         }
     }
 }
+
+#[test]
+fn eval_shot_help_names_png_and_refuses_json_even_with_overwrite() {
+    let help = run_cli(&["make-model", "help", "eval"], None, None);
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help.status.success(), "{help_text}");
+    assert!(help_text.contains("[--shot OUT.png]"), "{help_text}");
+    assert!(!help_text.contains("[--shot JOB.json]"), "{help_text}");
+
+    let tmp = TempDir::new("mm_shot_ext");
+    fs::write(tmp.path().join("cube.mm"), "cube = box(1, 1, 1)").unwrap();
+    let existing = tmp.path().join("existing.json");
+    let original = br#"{"keep":true}"#;
+    fs::write(&existing, original).unwrap();
+    let out_glb = tmp.path().join("cube.glb");
+    let res = run_cli(
+        &[
+            "make-model",
+            "eval",
+            "cube.mm",
+            "-o",
+            "cube.glb",
+            "--shot",
+            "existing.json",
+            "--overwrite",
+        ],
+        None,
+        Some(tmp.path()),
+    );
+    assert!(!res.status.success(), "{res:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(combined.contains(".png"), "{combined}");
+    assert_eq!(fs::read(&existing).unwrap(), original);
+    assert!(!out_glb.exists());
+}

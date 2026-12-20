@@ -1371,6 +1371,7 @@ fn kind(node: &J, defs: &J, depth: usize, overview: bool) -> String {
         match t {
             "integer" => "int",
             "boolean" if overview => "bool",
+            "number" if overview => "num",
             "object" if overview => "obj",
             "string" if overview => "str",
             _ => t,
@@ -1427,7 +1428,10 @@ fn brief(node: &J, defs: &J, all_values: bool) -> String {
     let mut s = kind(node, defs, 0, !all_values);
     let count = props_of(n, defs, 0).len();
     if count > 0 {
-        s.push_str(&format!(" ({count} fields)"));
+        if all_values {
+            s.push(' ');
+        }
+        s.push_str(&format!("({count} fields)"));
     }
     if let Ok(vals) = n["enum"].items() {
         let joined = vals

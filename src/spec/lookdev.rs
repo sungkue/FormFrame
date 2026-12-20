@@ -53,6 +53,17 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "allow_extension_fallback",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("boolean"),
+                title: Some("Allow non-required glTF extensions to fall back in Path"),
+                description: Some(
+                    "Fall back to base PBR for unsupported optional glTF extensions in Path.",
+                ),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "ao_strength",
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),

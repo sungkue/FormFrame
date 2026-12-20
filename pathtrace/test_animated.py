@@ -97,23 +97,38 @@ def check(bin_dir: Path):
         out_dir = root / 'out_anim'
         seen_x = []
         seen_first = []
+        seen_step = []
         seen_hold = []
         seen_cam_x = []
+        worker_calls = []
 
         real_popen = subprocess.Popen
 
         class FakeWorker:
             def __init__(self, cmd, stdout=None, text=None, env=None):
+                worker_calls.append(cmd)
                 scene = Path(cmd[2])
                 cams = Path(cmd[4])
                 tmp_dir = Path(cmd[5])
                 w, h = int(cmd[6]), int(cmd[7])
+                cam_bytes = cams.read_bytes()
+                n_cams = struct.unpack_from('<I', cam_bytes, 0)[0]
+                for i in range(n_cams):
+                    seen_cam_x.append(struct.unpack_from('<f', cam_bytes, 4 + i * 32)[0])
                 seen_x.append(struct.unpack_from('<f', scene.read_bytes(), 20)[0])
-                seen_cam_x.append(struct.unpack_from('<f', cams.read_bytes(), 4)[0])
+                delta_prefix = env.get('FORMFRAME_PT_VERT_DELTAS')
+                for i in range(1, n_cams):
+                    assert delta_prefix, 'expected FORMFRAME_PT_VERT_DELTAS'
+                    dbytes = Path(f'{delta_prefix}.{i:04}.verts').read_bytes()
+                    magic, span_count, v_start, v_count = struct.unpack_from('<4I', dbytes, 0)
+                    assert magic == 0x31565450 and span_count == 1 and v_start == 0 and v_count == 3
+                    seen_x.append(struct.unpack_from('<f', dbytes, 16)[0])
                 seen_first.append(env['FORMFRAME_PT_FIRST'])
+                seen_step.append(env['FORMFRAME_PT_STEP'])
                 seen_hold.append('FORMFRAME_PT_HOLD' in env)
-                np.zeros((h, w, 3), '<f4').tofile(tmp_dir / '0000.raw')
-                self.stdout = iter(['ready=0\n'])
+                for i in range(n_cams):
+                    np.zeros((h, w, 3), '<f4').tofile(tmp_dir / f'{i:04}.raw')
+                self.stdout = iter([f'ready={i}\n' for i in range(n_cams)])
                 self.returncode = 0
 
             def __enter__(self):
@@ -162,20 +177,26 @@ def check(bin_dir: Path):
             assert render.run() == 0
 
         expected_x = [0.0, (2.0 / 24.0) * 2.0, (4.0 / 24.0) * 2.0]
+        assert len(worker_calls) == 1, worker_calls
         assert np.allclose(seen_x, expected_x, atol=1e-5), (seen_x, expected_x)
         assert np.allclose(seen_cam_x, [0.5, 0.5, 0.5], atol=1e-5), seen_cam_x
-        assert seen_first == ['0', '2', '4'], seen_first
-        assert seen_hold == [False, False, False], seen_hold
+        assert seen_first == ['0'] and seen_step == ['2'], (seen_first, seen_step)
+        assert seen_hold == [False], seen_hold
         for f in (0, 2, 4):
             assert (out_dir / f'{f:04}.exr').is_file()
         timelog = json.loads((out_dir / 'timelog.json').read_text(encoding='utf8'))
         assert timelog['settings']['animated'] is True, timelog
+        assert timelog['worker_launches'] == 1, timelog
+        assert timelog['static_reused_bytes'] > 0, timelog
+        assert timelog['delta_bytes_total'] > 0, timelog
 
         # 3b. Camera keys + animated GLB clip advance together on frame / fps timeline
         seen_x.clear()
         seen_first.clear()
+        seen_step.clear()
         seen_hold.clear()
         seen_cam_x.clear()
+        worker_calls.clear()
         cam_job = root / 'move_cam.json'
         cam_job.write_text(
             json.dumps({
@@ -219,9 +240,10 @@ def check(bin_dir: Path):
             contextlib.redirect_stdout(buf),
         ):
             assert render.run() == 0
+        assert len(worker_calls) == 1, worker_calls
         assert np.allclose(seen_x, [0.0, 1.0], atol=1e-5), seen_x
         assert np.allclose(seen_cam_x, [0.0, 3.0], atol=1e-5), seen_cam_x
-        assert seen_first == ['0', '1'], seen_first
+        assert seen_first == ['0'] and seen_step == ['1'], (seen_first, seen_step)
 
 
 if __name__ == '__main__':

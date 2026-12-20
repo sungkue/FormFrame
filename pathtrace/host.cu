@@ -68,7 +68,7 @@ static CUdeviceptr allocate(size_t bytes) {
 }
 
 // Builds and compacts one acceleration structure. Adds its size to total.
-static OptixTraversableHandle buildAccel(OptixDeviceContext ctx,const OptixBuildInput& input,uint64_t& total,OptixAabb* bounds=nullptr) {
+static OptixTraversableHandle buildAccel(OptixDeviceContext ctx,const OptixBuildInput& input,uint64_t& total,OptixAabb* bounds=nullptr,CUdeviceptr* outBuf=nullptr) {
     OptixAccelBuildOptions opts={};
     opts.buildFlags=OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
     opts.operation=OPTIX_BUILD_OPERATION_BUILD;
@@ -89,13 +89,52 @@ static OptixTraversableHandle buildAccel(OptixDeviceContext ctx,const OptixBuild
     auto bytes=result.bytes;
     check(cudaFree((void*)scratch));
     check(cudaFree((void*)emit[0].result));
+    CUdeviceptr finalBuf=accel;
     if(bytes && bytes<sizes.outputSizeInBytes){
         auto compact=allocate(bytes);
         check(optixAccelCompact(ctx,0,handle,compact,bytes,&handle));
         check(cudaFree((void*)accel));
+        finalBuf=compact;
     }
+    if(outBuf) *outBuf=finalBuf;
     total+=bytes;
     return handle;
+}
+
+static int unpackBaseMap(int slot) { return slot < -1 ? ((-(slot + 2)) & 0x3ff) - 1 : slot; }
+static int unpackMrMap(int slot) { return slot < -1 ? ((-(slot + 2)) & 0x7fff) - 1 : slot; }
+static int unpackEmissiveMap(int slot) { return slot < -1 ? (-(slot + 2)) >> 15 : -1; }
+static int unpackNormalMap(int slot) { return slot < -1 ? -(slot + 2) / 256 - 1 : slot; }
+
+struct SceneState {
+    unsigned nv=0, nt=0, baseTris=0;
+    bool instanced=false, hasEmissive=false;
+    CUdeviceptr baseGasBuf=0, iasBuf=0;
+    std::vector<OptixInstance> instances;
+    std::vector<Vertex> cpuVerts;
+    std::vector<uint4> cpuTris;
+    std::vector<Mat> cpuMats;
+};
+
+static bool buildLightCdf(const std::vector<Vertex>& vertices,const std::vector<uint4>& tri,const std::vector<Mat>& mats,std::vector<float>& cdf,unsigned& emissiveEnd) {
+    unsigned nt=unsigned(tri.size());
+    std::vector<double> sums(nt);
+    double sum=0;
+    emissiveEnd=0;
+    for(unsigned i=0;i<nt;i++){
+        auto q=tri[i];
+        auto a=vertices[q.x].p,b=vertices[q.y].p,c=vertices[q.z].p,e=mats[q.w].emission;
+        if(e.x+e.y+e.z>0) emissiveEnd=i+1;
+        double x=b.x-a.x,y=b.y-a.y,z=b.z-a.z,u=c.x-a.x,v=c.y-a.y,w=c.z-a.z;
+        sum+=std::hypot(y*w-z*v,z*u-x*w,x*v-y*u)*(.2126*e.x+.7152*e.y+.0722*e.z);
+        sums[i]=sum;
+    }
+    if(sum>0){
+        cdf.resize(nt);
+        for(unsigned i=0;i<nt;i++) cdf[i]=float(sums[i]/sum);
+        return true;
+    }
+    return false;
 }
 
 // The diagonal cone encloses every jittered pinhole ray, including camera roll.
@@ -124,13 +163,15 @@ static bool cameraVisible(const std::vector<ViewCone>& views,const OptixAabb& bo
 }
 
 // One worker owns one scene for the sequence. Its CUDA context is released at process exit.
-static void loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::vector<Camera>& cameras) {
+static SceneState loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::vector<Camera>& cameras,bool keepForDeltas) {
+    SceneState state;
     unsigned magic=in.integer();
     bool instanced=magic==0x32544646; // FFT2 appends instance groups to FFT1
     if(!instanced && magic!=0x31544646) throw runtime_error("invalid scene magic");
     unsigned nv=in.integer(), nt=in.integer(), nm=in.integer(), nx=in.integer();
     if(p.glassMaterial < -1 || (p.glassMaterial>=0 && unsigned(p.glassMaterial)>=nm)) throw runtime_error("invalid glass material index");
     if(!nv || !nt || !nm || nx>in.left/8) throw runtime_error("invalid scene counts");
+    state.nv=nv; state.nt=nt; state.instanced=instanced;
     p.nTriangles=nt;
     p.lightCdf=nullptr;
     auto vertices=in.read<Vertex>(nv);
@@ -151,40 +192,54 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::ve
         if(m.normalMap<-1 && (-(m.normalMap+2)&255)==0)p.hasSSS=1;
         emits |= e.x+e.y+e.z>0;
     }
+    state.hasEmissive=emits;
     if(emits){
-        std::vector<double> sums(nt);
-        double sum=0;
-        for(unsigned i=0;i<nt;i++){
-            auto q=tri[i];
-            auto a=vertices[q.x].p,b=vertices[q.y].p,c=vertices[q.z].p,e=mats[q.w].emission;
-            if(e.x+e.y+e.z>0) emissiveEnd=i+1;
-            double x=b.x-a.x,y=b.y-a.y,z=b.z-a.z,u=c.x-a.x,v=c.y-a.y,w=c.z-a.z;
-            sum+=std::hypot(y*w-z*v,z*u-x*w,x*v-y*u)*(.2126*e.x+.7152*e.y+.0722*e.z);
-            sums[i]=sum;
-        }
-        if(sum>0){
-            std::vector<float> cdf(nt);
-            for(unsigned i=0;i<nt;i++) cdf[i]=float(sums[i]/sum);
-            p.lightCdf=upload(cdf);
-        }
+        std::vector<float> cdf;
+        if(buildLightCdf(vertices,tri,mats,cdf,emissiveEnd)) p.lightCdf=upload(cdf);
     }
-    std::vector<Vertex>().swap(vertices);
-    std::vector<uint4>().swap(tri);
-    for(auto& m:mats)
-        for(int i:{m.baseMap,m.mrMap,m.normalMap < -1 ? -(m.normalMap+2)/256-1 : m.normalMap})
+    if(keepForDeltas && emits){
+        state.cpuVerts=std::move(vertices);
+        state.cpuTris=std::move(tri);
+        state.cpuMats=mats;
+    } else {
+        std::vector<Vertex>().swap(vertices);
+        std::vector<uint4>().swap(tri);
+    }
+    for(auto& m:mats){
+        for(int i:{unpackBaseMap(m.baseMap),unpackMrMap(m.mrMap),unpackEmissiveMap(m.mrMap),unpackNormalMap(m.normalMap)})
             if(i < -1 || (i>=0 && unsigned(i)>=nx)) throw runtime_error("invalid texture index");
+    }
     // Each color view decodes sRGB before bilinear filtering. Keep the raw
     // handle for packed scalar data even when an image serves both roles.
     if(nx>unsigned(INT_MAX)/2) throw runtime_error("too many textures");
     std::vector<bool> color(nx,false);
-    for(auto& m:mats) if(m.baseMap>=0) {
-        color[m.baseMap]=true;
-        m.baseMap+=int(nx);
+    for(auto& m:mats){
+        if(m.baseMap>=0){
+            color[m.baseMap]=true;
+            m.baseMap+=int(nx);
+        } else if(m.baseMap<-1){
+            int packed=-(m.baseMap+2);
+            int bm=(packed&0x3ff)-1;
+            if(bm>=0){
+                if(unsigned(bm)+nx+1u>0x3ffu) throw runtime_error("packed base texture index overflow");
+                color[bm]=true;
+                int newPacked=((bm+int(nx)+1)&0x3ff)|(packed&~0x3ff);
+                m.baseMap=-2-newPacked;
+            }
+        }
+        if(m.mrMap<-1){
+            int packed=-(m.mrMap+2);
+            int mr=(packed&0x7fff)-1;
+            int em=packed>>15;
+            if(unsigned(em)+nx>0x7fffu) throw runtime_error("packed emissive texture index overflow");
+            color[em]=true;
+            m.mrMap=-2-(((mr+1)&0x7fff)|((em+int(nx))<<15));
+        }
     }
     p.materials=upload(mats);
     uint64_t bytes=0;
     // Indices and hit ids stay global, so every range shares one vertex and triangle buffer.
-    auto geometry=[&](unsigned first,unsigned count,OptixAabb* bounds=nullptr) {
+    auto geometry=[&](unsigned first,unsigned count,OptixAabb* bounds=nullptr,CUdeviceptr* outBuf=nullptr) {
         OptixBuildInput input={};
         input.type=OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
         auto& a=input.triangleArray;
@@ -201,9 +256,12 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::ve
         unsigned flags=OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
         a.flags=&flags;
         a.numSbtRecords=1;
-        return buildAccel(ctx,input,bytes,bounds);
+        return buildAccel(ctx,input,bytes,bounds,outBuf);
     };
-    if(!instanced) p.scene=geometry(0,nt);
+    if(!instanced){
+        state.baseTris=nt;
+        p.scene=geometry(0,nt,nullptr,&state.baseGasBuf);
+    }
     std::vector<cudaTextureObject_t> textures(2*nx);
     for(unsigned i=0;i<nx;i++) {
         unsigned w=in.integer(),h=in.integer();
@@ -263,7 +321,10 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::ve
                 // Light selection stores one mass per triangle, not per placed copy.
                 if(emissiveEnd>first) throw runtime_error("emissive instance geometry is unsupported; export it as static faces");
                 const float identity[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-                if(first) place(geometry(0,first),identity);
+                if(first){
+                    state.baseTris=first;
+                    place(geometry(0,first,nullptr,&state.baseGasBuf),identity);
+                }
                 next=first;
             }
             if(first!=next || !count || count>nt-first || !copies) throw runtime_error("invalid instance range");
@@ -288,14 +349,16 @@ static void loadScene(Input& in, Params& p, OptixDeviceContext ctx,const std::ve
         input.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES;
         input.instanceArray.instances=CUdeviceptr(buffer);
         input.instanceArray.numInstances=unsigned(instances.size());
-        p.scene=buildAccel(ctx,input,bytes);
+        p.scene=buildAccel(ctx,input,bytes,nullptr,&state.iasBuf);
         check(cudaFree(buffer));
         p.transforms=upload(transforms);
-        printf("instance_groups=%u instances=%zu indirect_only=%zu\n",groups,instances.size(),indirectOnly);
+        if(keepForDeltas) state.instances=std::move(instances);
+        printf("instance_groups=%u instances=%zu indirect_only=%zu\n",groups,transforms.size(),indirectOnly);
     }
     in.end();
     p.textures=upload(textures);
     printf("vertices=%u triangles=%u textures=%u gas_bytes=%llu\n",nv,nt,nx,(unsigned long long)bytes);
+    return state;
 }
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record { char header[OPTIX_SBT_RECORD_HEADER_SIZE]; };
 static OptixPipeline makePipeline(OptixDeviceContext ctx,Input& ptx,OptixShaderBindingTable& sbt,const Params& p) {
@@ -399,10 +462,19 @@ int main(int argc,char** argv) try {
     }
     if(p.width<1 || p.height<1 || uint64_t(p.width)*p.height>(1u<<30) || p.spp<1 || p.depth<1)
         throw runtime_error("invalid render dimensions or samples");
+    p.focusDist=1.f;
+    p.lensRadius=0.f;
     Input scene(argv[2]), sky(argv[3]), frames(argv[4]), ptx(argv[1]);
-    auto cameras=frames.read<Camera>(frames.integer());
+    unsigned nCams=frames.integer();
+    if(!nCams) throw runtime_error("no cameras");
+    auto cameras=frames.read<Camera>(nCams);
+    std::vector<float2> dof(nCams,{1.f,0.f});
+    if(frames.left==size_t(nCams)*sizeof(float2)) dof=frames.read<float2>(nCams);
     frames.end();
-    if(cameras.empty()) throw runtime_error("no cameras");
+    for(auto d:dof)
+        if(!std::isfinite(d.x)||!std::isfinite(d.y)||d.y<0.f||(d.y>0.f&&d.x<=0.f))
+            throw runtime_error("invalid camera DOF parameters");
+    const char* deltaPrefix=std::getenv("FORMFRAME_PT_VERT_DELTAS");
     fs::path out(argv[5]);
     fs::create_directories(out);
     check(cudaFree(nullptr));
@@ -424,7 +496,7 @@ int main(int argc,char** argv) try {
     OptixShaderBindingTable sbt={};
 
     auto loaded=Clock::now();
-    loadScene(scene,p,ctx,cameras);
+    auto state=loadScene(scene,p,ctx,cameras,deltaPrefix!=nullptr);
     p.ew=sky.integer(); p.eh=sky.integer();
     if(p.ew<1||p.eh<1||size_t(p.ew)*p.eh>INT_MAX) throw runtime_error("invalid sky dimensions");
     p.env=upload(sky.read<float3>(size_t(p.ew)*p.eh));
@@ -484,7 +556,10 @@ int main(int argc,char** argv) try {
         p.pilot=1;
         p.batch=2;
         for(size_t k=0;k<std::min(size_t(3),cameras.size());++k){
-            p.camera=cameras[(cameras.size()-1)*k/2];
+            size_t idx=(cameras.size()-1)*k/2;
+            p.camera=cameras[idx];
+            p.focusDist=dof[idx].x;
+            p.lensRadius=dof[idx].y;
             p.seed=int(unsigned(seed)^0x85ebca77u^unsigned(k));
             check(cudaMemcpy((void*)params,&p,sizeof(p),cudaMemcpyHostToDevice));
             check(optixLaunch(pipeline,0,params,sizeof(p),&sbt,p.width,p.height,1));
@@ -495,18 +570,104 @@ int main(int argc,char** argv) try {
     const char *first=std::getenv("FORMFRAME_PT_FIRST"), *step=std::getenv("FORMFRAME_PT_STEP");
     unsigned startFrame=first?number<unsigned>(first):0u, stride=step?number<unsigned>(step):1u;
     std::future<void> writer;
-    const bool hold=std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
+    const bool hold=!deltaPrefix && std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
     auto publish=[&](size_t i){
         if(writer.valid()){ writer.get(); printf("ready=%zu\n",i); fflush(stdout); }
     };
     for(size_t i=0;i<cameras.size();i++){
-        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0){
+        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0 &&
+           dof[i].x==dof[i-1].x && dof[i].y==dof[i-1].y){
             publish(i-1);
             printf("hold=%zu\n",i); fflush(stdout);
             continue;
         }
         auto frame=Clock::now();
+        if(deltaPrefix && i>0){
+            char suffix[16];
+            snprintf(suffix,sizeof(suffix),".%04zu.verts",i);
+            Input d(std::string(deltaPrefix)+suffix);
+            if(d.integer()!=0x31565450u) throw runtime_error("invalid vertex delta magic");
+            unsigned spanCount=d.integer();
+            if(spanCount && !state.baseTris) throw runtime_error("vertex delta for empty base geometry");
+            bool touchedEmissive=false;
+            std::vector<std::pair<unsigned,unsigned>> spans;
+            spans.reserve(spanCount);
+            for(unsigned s=0;s<spanCount;++s){
+                unsigned vStart=d.integer(), vCount=d.integer();
+                if(vStart>state.nv || vCount>state.nv-vStart) throw runtime_error("vertex delta out of range");
+                auto verts=d.read<Vertex>(vCount);
+                for(auto& v:verts)
+                    if(!std::isfinite(v.p.x)||!std::isfinite(v.p.y)||!std::isfinite(v.p.z)||!std::isfinite(v.n.x+v.n.y+v.n.z+v.uv.x+v.uv.y+v.color.x+v.color.y+v.color.z))
+                        throw runtime_error("invalid delta vertex");
+                if(vCount){
+                    check(cudaMemcpy(p.vertices+vStart,verts.data(),size_t(vCount)*sizeof(Vertex),cudaMemcpyHostToDevice));
+                    if(p.lightCdf && state.hasEmissive){
+                        std::memcpy(state.cpuVerts.data()+vStart,verts.data(),size_t(vCount)*sizeof(Vertex));
+                        spans.push_back({vStart,vStart+vCount});
+                    }
+                }
+            }
+            d.end();
+            if(!spans.empty()){
+                for(const auto& q:state.cpuTris){
+                    const float3 e=state.cpuMats[q.w].emission;
+                    if(!(e.x+e.y+e.z>0.f)) continue;
+                    for(auto [lo,hi]:spans){
+                        if((q.x>=lo&&q.x<hi)||(q.y>=lo&&q.y<hi)||(q.z>=lo&&q.z<hi)){
+                            touchedEmissive=true;
+                            break;
+                        }
+                    }
+                    if(touchedEmissive) break;
+                }
+            }
+            if(spanCount){
+                uint64_t gasBytes=0;
+                if(state.baseGasBuf) check(cudaFree((void*)state.baseGasBuf));
+                state.baseGasBuf=0;
+                OptixBuildInput input={};
+                input.type=OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+                auto& a=input.triangleArray;
+                CUdeviceptr vertex=CUdeviceptr(p.vertices);
+                a.vertexBuffers=&vertex;
+                a.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
+                a.numVertices=state.nv;
+                a.vertexStrideInBytes=sizeof(Vertex);
+                a.indexBuffer=CUdeviceptr(p.triangles);
+                a.indexFormat=OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+                a.numIndexTriplets=state.baseTris;
+                a.indexStrideInBytes=sizeof(uint4);
+                a.primitiveIndexOffset=0;
+                unsigned flags=OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+                a.flags=&flags;
+                a.numSbtRecords=1;
+                OptixTraversableHandle newBaseGas=buildAccel(ctx,input,gasBytes,nullptr,&state.baseGasBuf);
+                if(!state.instanced){
+                    p.scene=newBaseGas;
+                } else {
+                    state.instances[0].traversableHandle=newBaseGas;
+                    if(state.iasBuf) check(cudaFree((void*)state.iasBuf));
+                    state.iasBuf=0;
+                    auto buffer=upload(state.instances);
+                    OptixBuildInput ias={};
+                    ias.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+                    ias.instanceArray.instances=CUdeviceptr(buffer);
+                    ias.instanceArray.numInstances=unsigned(state.instances.size());
+                    p.scene=buildAccel(ctx,ias,gasBytes,nullptr,&state.iasBuf);
+                    check(cudaFree(buffer));
+                }
+            }
+            if(touchedEmissive){
+                std::vector<float> cdf;
+                unsigned emissiveEnd=0;
+                if(buildLightCdf(state.cpuVerts,state.cpuTris,state.cpuMats,cdf,emissiveEnd))
+                    check(cudaMemcpy(p.lightCdf,cdf.data(),cdf.size()*sizeof(float),cudaMemcpyHostToDevice));
+            }
+            printf("delta_frame=%zu spans=%u\n",i,spanCount);
+        }
         p.camera=cameras[i];
+        p.focusDist=dof[i].x;
+        p.lensRadius=dof[i].y;
         p.seed=int(unsigned(seed)+startFrame+unsigned(i)*stride);
         for(p.sampleStart=0;p.sampleStart<p.spp;p.sampleStart+=p.batch){
             // Bound kernel duration under WDDM. Preserve all samples and their order.

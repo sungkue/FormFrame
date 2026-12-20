@@ -49,11 +49,45 @@ static void waitForGPU(id<MTLCommandBuffer> commands) {
         throw runtime_error(commands.error.localizedDescription.UTF8String ?: "Metal command failed");
 }
 
+static int unpackBaseMap(int slot) { return slot < -1 ? ((-(slot + 2)) & 0x3ff) - 1 : slot; }
+static int unpackMrMap(int slot) { return slot < -1 ? ((-(slot + 2)) & 0x7fff) - 1 : slot; }
+static int unpackEmissiveMap(int slot) { return slot < -1 ? (-(slot + 2)) >> 15 : -1; }
+static int unpackNormalMap(int slot) { return slot < -1 ? -(slot + 2) / 256 - 1 : slot; }
+
+struct SceneState {
+    unsigned nv=0, nt=0;
+    bool hasEmissive=false;
+    std::vector<Vertex> cpuVerts;
+    std::vector<uint4> cpuTris;
+    std::vector<Mat> cpuMats;
+};
+
+static bool buildLightCdf(const std::vector<Vertex>& vertices,const std::vector<uint4>& tri,const std::vector<Mat>& mats,std::vector<float>& cdf) {
+    unsigned nt=unsigned(tri.size());
+    std::vector<double> sums(nt);
+    double sum=0;
+    for(unsigned i=0;i<nt;i++){
+        auto q=tri[i];
+        auto a=vertices[q.x].p,b=vertices[q.y].p,c=vertices[q.z].p,e=mats[q.w].emission;
+        double x=b.x-a.x,y=b.y-a.y,z=b.z-a.z,u=c.x-a.x,v=c.y-a.y,w=c.z-a.z;
+        sum+=std::hypot(y*w-z*v,z*u-x*w,x*v-y*u)*(.2126*e.x+.7152*e.y+.0722*e.z);
+        sums[i]=sum;
+    }
+    if(sum>0){
+        cdf.resize(nt);
+        for(unsigned i=0;i<nt;i++) cdf[i]=float(sums[i]/sum);
+        return true;
+    }
+    return false;
+}
+
 struct Renderer {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLComputePipelineState> pipeline = nil;
     id<MTLAccelerationStructure> acceleration = nil;
+    id<MTLBuffer> indexBuffer = nil;
+    NSUInteger triangleCount = 0;
     id<MTLBuffer> buffers[15] = {};
 
     Renderer() {
@@ -70,20 +104,14 @@ struct Renderer {
     template<class T> void upload(int slot,const std::vector<T>& data) {
         if(!data.empty()) buffers[slot]=allocate(data.size()*sizeof(T),data.data());
     }
-    void build(const std::vector<uint4>& triangles) {
-        // Metal requires packed index triplets. The fourth word is a material ID.
-        auto indices=allocate(triangles.size()*3*sizeof(unsigned));
-        auto dst=static_cast<unsigned*>(indices.contents);
-        for(auto& t:triangles) {
-            *dst++=t.x; *dst++=t.y; *dst++=t.z;
-        }
+    void rebuild() {
         auto geom=[MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
         geom.vertexBuffer=buffers[2];
         geom.vertexStride=sizeof(Vertex);
         geom.vertexFormat=MTLAttributeFormatFloat3;
-        geom.indexBuffer=indices;
+        geom.indexBuffer=indexBuffer;
         geom.indexType=MTLIndexTypeUInt32;
-        geom.triangleCount=triangles.size();
+        geom.triangleCount=triangleCount;
         geom.opaque=YES;
         auto desc=[MTLPrimitiveAccelerationStructureDescriptor descriptor];
         desc.geometryDescriptors=@[geom];
@@ -98,6 +126,16 @@ struct Renderer {
         [enc endEncoding];
         [commands commit];
         waitForGPU(commands);
+    }
+    void build(const std::vector<uint4>& triangles) {
+        // Metal requires packed index triplets. The fourth word is a material ID.
+        indexBuffer=allocate(triangles.size()*3*sizeof(unsigned));
+        triangleCount=triangles.size();
+        auto dst=static_cast<unsigned*>(indexBuffer.contents);
+        for(auto& t:triangles) {
+            *dst++=t.x; *dst++=t.y; *dst++=t.z;
+        }
+        rebuild();
     }
     void compile(const char* path,const Params& p) {
         NSError* error=nil;
@@ -138,11 +176,13 @@ struct Renderer {
     }
 };
 
-static void loadScene(Input& in, Params& p, Renderer& gpu) {
+static SceneState loadScene(Input& in, Params& p, Renderer& gpu, bool keepForDeltas) {
+    SceneState state;
     if(in.integer()!=0x31544646) throw runtime_error("invalid scene magic");
     unsigned nv=in.integer(), nt=in.integer(), nm=in.integer(), nx=in.integer();
     if(p.glassMaterial < -1 || (p.glassMaterial>=0 && unsigned(p.glassMaterial)>=nm)) throw runtime_error("invalid glass material index");
     if(!nv || !nt || !nm || nx>in.left/8) throw runtime_error("invalid scene counts");
+    state.nv=nv; state.nt=nt;
     p.nTriangles=nt;
     auto vertices=in.read<Vertex>(nv);
     for(auto& v:vertices)
@@ -162,27 +202,24 @@ static void loadScene(Input& in, Params& p, Renderer& gpu) {
         if(m.normalMap<-1 && (-(m.normalMap+2)&255)==0)p.hasSSS=1;
         emits |= e.x+e.y+e.z>0;
     }
+    state.hasEmissive=emits;
     if(emits){
-        std::vector<double> sums(nt);
-        double sum=0;
-        for(unsigned i=0;i<nt;i++){
-            auto q=tri[i];
-            auto a=vertices[q.x].p,b=vertices[q.y].p,c=vertices[q.z].p,e=mats[q.w].emission;
-            double x=b.x-a.x,y=b.y-a.y,z=b.z-a.z,u=c.x-a.x,v=c.y-a.y,w=c.z-a.z;
-            sum+=std::hypot(y*w-z*v,z*u-x*w,x*v-y*u)*(.2126*e.x+.7152*e.y+.0722*e.z);
-            sums[i]=sum;
-        }
-        if(sum>0){
-            std::vector<float> cdf(nt);
-            for(unsigned i=0;i<nt;i++) cdf[i]=float(sums[i]/sum);
+        std::vector<float> cdf;
+        if(buildLightCdf(vertices,tri,mats,cdf)){
             p.hasLights=1;
             gpu.upload(12,cdf);
         }
     }
-    std::vector<Vertex>().swap(vertices);
-    std::vector<uint4>().swap(tri);
+    if(keepForDeltas && emits){
+        state.cpuVerts=std::move(vertices);
+        state.cpuTris=std::move(tri);
+        state.cpuMats=mats;
+    } else {
+        std::vector<Vertex>().swap(vertices);
+        std::vector<uint4>().swap(tri);
+    }
     for(auto& m:mats)
-        for(int i:{m.baseMap,m.mrMap,m.normalMap < -1 ? -(m.normalMap+2)/256-1 : m.normalMap})
+        for(int i:{unpackBaseMap(m.baseMap),unpackMrMap(m.mrMap),unpackEmissiveMap(m.mrMap),unpackNormalMap(m.normalMap)})
             if(i < -1 || (i>=0 && unsigned(i)>=nx)) throw runtime_error("invalid texture index");
 
     gpu.upload(4,mats);
@@ -199,6 +236,7 @@ static void loadScene(Input& in, Params& p, Renderer& gpu) {
     gpu.upload(13,textures);
     gpu.upload(14,pixels);
     printf("vertices=%u triangles=%u textures=%u\n",nv,nt,nx);
+    return state;
 }
 
 template<class T> static T number(const char* s) {
@@ -249,10 +287,19 @@ static int render(int argc,char** argv) {
     }
     if(p.width<1 || p.height<1 || uint64_t(p.width)*p.height>(1u<<30) || p.spp<1 || p.depth<1)
         throw runtime_error("invalid render dimensions or samples");
+    p.focusDist=1.f;
+    p.lensRadius=0.f;
     Input scene(argv[2]), sky(argv[3]), frames(argv[4]);
-    auto cameras=frames.read<Camera>(frames.integer());
+    unsigned nCams=frames.integer();
+    if(!nCams) throw runtime_error("no cameras");
+    auto cameras=frames.read<Camera>(nCams);
+    std::vector<float2> dof(nCams,{1.f,0.f});
+    if(frames.left==size_t(nCams)*sizeof(float2)) dof=frames.read<float2>(nCams);
     frames.end();
-    if(cameras.empty()) throw runtime_error("no cameras");
+    for(auto d:dof)
+        if(!std::isfinite(d.x)||!std::isfinite(d.y)||d.y<0.f||(d.y>0.f&&d.x<=0.f))
+            throw runtime_error("invalid camera DOF parameters");
+    const char* deltaPrefix=std::getenv("FORMFRAME_PT_VERT_DELTAS");
     fs::path out(argv[5]);
     fs::create_directories(out);
 
@@ -267,7 +314,7 @@ static int render(int argc,char** argv) {
 
     gpu.buffers[5]=gpu.allocate(sizeof(energyTable),energyTable);
     gpu.buffers[6]=gpu.allocate(sizeof(sobol),sobol);
-    loadScene(scene,p,gpu);
+    auto state=loadScene(scene,p,gpu,deltaPrefix!=nullptr);
     p.ew=sky.integer(); p.eh=sky.integer();
     if(p.ew<1||p.eh<1||size_t(p.ew)*p.eh>INT_MAX) throw runtime_error("invalid sky dimensions");
     gpu.upload(7,sky.read<float3>(size_t(p.ew)*p.eh));
@@ -313,7 +360,10 @@ static int render(int argc,char** argv) {
         p.pilot=1;
         p.batch=2;
         for(size_t k=0;k<std::min(size_t(3),cameras.size());++k){
-            p.camera=cameras[(cameras.size()-1)*k/2];
+            size_t idx=(cameras.size()-1)*k/2;
+            p.camera=cameras[idx];
+            p.focusDist=dof[idx].x;
+            p.lensRadius=dof[idx].y;
             p.seed=int(unsigned(seed)^0x85ebca77u^unsigned(k));
             waitForGPU(gpu.dispatch(p));
         }
@@ -322,18 +372,68 @@ static int render(int argc,char** argv) {
     const char *first=std::getenv("FORMFRAME_PT_FIRST"), *step=std::getenv("FORMFRAME_PT_STEP");
     unsigned startFrame=first?number<unsigned>(first):0u, stride=step?number<unsigned>(step):1u;
     std::future<void> writer;
-    const bool hold=std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
+    const bool hold=!deltaPrefix && std::getenv("FORMFRAME_PT_HOLD")!=nullptr;
     auto publish=[&](size_t i){
         if(writer.valid()){ writer.get(); printf("ready=%zu\n",i); fflush(stdout); }
     };
     for(size_t i=0;i<cameras.size();i++){
-        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0){
+        if(hold && i && std::memcmp(&cameras[i],&cameras[i-1],sizeof(Camera))==0 &&
+           dof[i].x==dof[i-1].x && dof[i].y==dof[i-1].y){
             publish(i-1);
             printf("hold=%zu\n",i); fflush(stdout);
             continue;
         }
         auto frame=Clock::now();
+        if(deltaPrefix && i>0){
+            char suffix[16];
+            snprintf(suffix,sizeof(suffix),".%04zu.verts",i);
+            Input d(std::string(deltaPrefix)+suffix);
+            if(d.integer()!=0x31565450u) throw runtime_error("invalid vertex delta magic");
+            unsigned spanCount=d.integer();
+            bool touchedEmissive=false;
+            std::vector<std::pair<unsigned,unsigned>> spans;
+            spans.reserve(spanCount);
+            Vertex* dst=static_cast<Vertex*>(gpu.buffers[2].contents);
+            for(unsigned s=0;s<spanCount;++s){
+                unsigned vStart=d.integer(), vCount=d.integer();
+                if(vStart>state.nv || vCount>state.nv-vStart) throw runtime_error("vertex delta out of range");
+                auto verts=d.read<Vertex>(vCount);
+                for(auto& v:verts)
+                    if(!std::isfinite(v.p.x)||!std::isfinite(v.p.y)||!std::isfinite(v.p.z)||!std::isfinite(v.n.x+v.n.y+v.n.z+v.uv.x+v.uv.y+v.color.x+v.color.y+v.color.z))
+                        throw runtime_error("invalid delta vertex");
+                if(vCount){
+                    std::memcpy(dst+vStart,verts.data(),size_t(vCount)*sizeof(Vertex));
+                    if(p.hasLights && state.hasEmissive){
+                        std::memcpy(state.cpuVerts.data()+vStart,verts.data(),size_t(vCount)*sizeof(Vertex));
+                        spans.push_back({vStart,vStart+vCount});
+                    }
+                }
+            }
+            d.end();
+            if(!spans.empty()){
+                for(const auto& q:state.cpuTris){
+                    const float3 e=state.cpuMats[q.w].emission;
+                    if(!(e.x+e.y+e.z>0.f)) continue;
+                    for(auto [lo,hi]:spans){
+                        if((q.x>=lo&&q.x<hi)||(q.y>=lo&&q.y<hi)||(q.z>=lo&&q.z<hi)){
+                            touchedEmissive=true;
+                            break;
+                        }
+                    }
+                    if(touchedEmissive) break;
+                }
+            }
+            if(spanCount) gpu.rebuild();
+            if(touchedEmissive){
+                std::vector<float> cdf;
+                if(buildLightCdf(state.cpuVerts,state.cpuTris,state.cpuMats,cdf))
+                    std::memcpy(gpu.buffers[12].contents,cdf.data(),cdf.size()*sizeof(float));
+            }
+            printf("delta_frame=%zu spans=%u\n",i,spanCount);
+        }
         p.camera=cameras[i];
+        p.focusDist=dof[i].x;
+        p.lensRadius=dof[i].y;
         p.seed=int(unsigned(seed)+startFrame+unsigned(i)*stride);
         // One tracked queue preserves accumulation order. setBytes snapshots p.
         // Submit the next batch before retiring the previous one (at most two live).

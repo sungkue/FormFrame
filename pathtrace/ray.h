@@ -1,7 +1,7 @@
 #pragma once
 
-// Jittered pinhole ray. Pixel (0,0) is top left; fov is vertical, in degrees.
-D float3 primary(int x, int y, float jx, float jy, float3 &origin, float3 &dir) {
+// Jittered pinhole or thin-lens ray. Pixel (0,0) is top left; fov is vertical, in degrees.
+D float3 primary(int x, int y, float jx, float jy, float lu, float lv, float3 &origin, float3 &dir) {
   const Camera &cam = params.camera;
   float3 fwd = norm(sub(cam.target, cam.pos));
 
@@ -22,8 +22,15 @@ D float3 primary(int x, int y, float jx, float jy, float3 &origin, float3 &dir) 
   float sx = (2.f * (float(x) + jx) / float(params.width) - 1.f) * halfW;
   float sy = (1.f - 2.f * (float(y) + jy) / float(params.height)) * halfH;
 
-  origin = cam.pos;
-  dir = norm(add(fwd, add(mul(right, sx), mul(up, sy))));
+  float3 ray = add(fwd, add(mul(right, sx), mul(up, sy)));
+  if (lu != 0.f || lv != 0.f) {
+    float3 lens = add(mul(right, lu), mul(up, lv));
+    origin = add(cam.pos, lens);
+    dir = norm(sub(mul(ray, params.focusDist), lens));
+  } else {
+    origin = cam.pos;
+    dir = norm(ray);
+  }
   if(params.nearClip>0)origin=add(origin,mul(dir,params.nearClip/dot(fwd,dir)));
   return fwd;
 }

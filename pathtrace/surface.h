@@ -1,6 +1,6 @@
 #pragma once
 
-struct Surface {float3 p,ng,n,base,emission; float metal,rough,thin,eps;};
+struct Surface {float3 p,ng,n,base,emission,spec; float metal,rough,thin,eps;};
 
 // A hit names a global triangle and, on RTX, the instance that placed it.
 #ifdef __METAL_VERSION__
@@ -30,6 +30,16 @@ D float3 surf_lerp(float3 a,float3 b,float3 c,float u,float v) {
  return add(mul(a,1.f-u-v),add(mul(b,u),mul(c,v)));
 }
 
+D float3 sampleEmissive(const Mat &m, float tu, float tv) {
+ float3 e = m.emission;
+ if (m.mrMap < -1) {
+  int emissiveMap = (-(m.mrMap + 2)) >> 15;
+  float4 t = tex2D<float4>(params.textures[emissiveMap],tu,tv);
+  e = mul(e, make_float3(t.x, t.y, t.z));
+ }
+ return e;
+}
+
 // wo points from the hit toward the viewer. Returned ng and n both face wo.
 D Surface surface(HitId id,float u,float v,float3 wo) {
  const uint4 tri=params.triangles[id]; // xyz = vertex indices, w = material
@@ -56,16 +66,26 @@ D Surface surface(HitId id,float u,float v,float3 wo) {
   s.eps=(sqrtf(dot(s.p,s.p))+sqrtf(dot(world.t,world.t)))*(1.f/524288.f);
  }
 #endif
- s.emission=m.emission;
+ s.emission=sampleEmissive(m,tu,tv);
  s.metal=m.metallic;
  s.rough=m.roughness;
  s.base=mul(m.base,surf_lerp(a.color,b.color,c.color,u,v));
- if(m.baseMap>=0) {
-  const float4 t=tex2D<float4>(params.textures[m.baseMap],tu,tv);
+ int baseMap=m.baseMap;
+ s.spec=make_float3(1.f,1.f,1.f);
+ if(baseMap<-1){
+  int packed=-(baseMap+2);
+  baseMap=(packed&0x3ff)-1;
+  s.spec=make_float3(((packed>>10)&127)*(1.f/64.f),
+                     ((packed>>17)&127)*(1.f/64.f),
+                     ((packed>>24)&127)*(1.f/64.f));
+ }
+ if(baseMap>=0) {
+  const float4 t=tex2D<float4>(params.textures[baseMap],tu,tv);
   s.base=mul(s.base,make_float3(t.x,t.y,t.z));
  }
- if(m.mrMap>=0) {
-  const float4 t=tex2D<float4>(params.textures[m.mrMap],tu,tv);
+ int rawMr=m.mrMap, mrMap=rawMr<-1?((-(rawMr+2))&0x7fff)-1:rawMr;
+ if(mrMap>=0) {
+  const float4 t=tex2D<float4>(params.textures[mrMap],tu,tv);
   s.rough*=t.y;
   s.metal*=t.z;
  }

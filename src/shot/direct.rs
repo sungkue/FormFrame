@@ -131,7 +131,7 @@ fn selection(m: &J, n: usize) -> R<Vec<usize>> {
     Ok(ids)
 }
 
-pub(super) fn focus(keys: &[J], f: usize) -> R<f64> {
+pub(crate) fn focus(keys: &[J], f: usize) -> R<f64> {
     let b = keys.partition_point(|k| k["frame"].u().is_ok_and(|n| n <= f));
     if b == 0 {
         return keys[0]["m"].f();
