@@ -189,6 +189,7 @@ fn new_tex(
 ) -> GLuint {
     let t = gl.gen_texture();
     gl.bind_texture(GL_TEXTURE_2D, t);
+    // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
     unsafe {
         gl.tex_image_2d(
             GL_TEXTURE_2D,

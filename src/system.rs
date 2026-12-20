@@ -9,13 +9,8 @@ use std::{
     time::Instant,
 };
 
-#[cfg(windows)]
-use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
-
-#[cfg(windows)]
-type ChildRef = OwnedHandle;
-#[cfg(unix)]
-type ChildRef = u32;
+use crate::pal::resource::{self, ChildMeters, ChildRef, GpuPeak, physical_ram_bytes};
+pub use crate::pal::resource::{job_cpu_cap, trim_working_set, warm_gpu_counter};
 
 #[derive(Default)]
 pub struct JobContext {
@@ -31,15 +26,7 @@ impl JobContext {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
         for h in self.children.lock().unwrap().iter() {
-            #[cfg(windows)]
-            unsafe {
-                win::TerminateProcess(h.as_raw_handle(), 1);
-                win::WaitForSingleObject(h.as_raw_handle(), 2000);
-            }
-            #[cfg(unix)]
-            unsafe {
-                unix::kill(*h as i32, 9);
-            }
+            resource::terminate(h);
         }
     }
     pub fn finish(&self, canceled: bool) {
@@ -84,14 +71,11 @@ pub fn publish(tmp: &Path, path: &Path) -> R<()> {
     Ok(())
 }
 pub(crate) fn publish_staged(tmp: &mut std::path::PathBuf, path: &Path) -> R<()> {
-    #[cfg(windows)]
-    {
-        check_canceled()?;
-        if win::move_new(tmp, path) {
-            tmp.clear();
-            record_output(path);
-            return Ok(());
-        }
+    check_canceled()?;
+    if resource::move_new(tmp, path) {
+        tmp.clear();
+        record_output(path);
+        return Ok(());
     }
     publish(tmp, path)
 }
@@ -169,65 +153,6 @@ fn default_cache_bytes() -> usize {
     })
 }
 
-#[cfg(windows)]
-fn physical_ram_bytes() -> Option<u64> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct MemoryStatusEx {
-        length: u32,
-        load: u32,
-        total_phys: u64,
-        remaining: [u64; 6],
-    }
-    unsafe extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
-    }
-    let mut status = MemoryStatusEx {
-        length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        ..Default::default()
-    };
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_phys)
-}
-
-#[cfg(target_os = "macos")]
-fn physical_ram_bytes() -> Option<u64> {
-    use std::ffi::{c_char, c_void};
-    unsafe extern "C" {
-        fn sysctlbyname(
-            name: *const c_char,
-            old: *mut c_void,
-            len: *mut usize,
-            new: *mut c_void,
-            newlen: usize,
-        ) -> i32;
-    }
-    let mut bytes = 0u64;
-    let mut len = std::mem::size_of_val(&bytes);
-    let rc = unsafe {
-        sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut bytes).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (rc == 0 && len == std::mem::size_of_val(&bytes)).then_some(bytes)
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn physical_ram_bytes() -> Option<u64> {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)
-}
-
 pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
     match mem_mb {
         Some(mb) => mb.max(256).saturating_mul(1 << 20),
@@ -244,427 +169,16 @@ pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
     Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
 }
 
-#[cfg(windows)]
-mod win {
-    use super::*;
-    use std::{
-        ffi::c_void,
-        mem::{size_of, zeroed},
-        ptr::{null, null_mut},
-    };
-    pub type Handle = *mut c_void;
-
-    // Both paths are siblings. Flags zero forbids replacement and cross-volume copying.
-    pub(super) fn move_new(tmp: &Path, path: &Path) -> bool {
-        use std::os::windows::ffi::OsStrExt;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let from = wide(tmp);
-        let to = wide(path);
-        if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
-            return false;
-        }
-        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+static LIMIT_WARNING: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<usize>) -> R<()> {
+    let (count, warning) = resource::init(threads, pin, effective_cpu_cap(cpu_pct))?;
+    CPU_LIMIT.store(count, Ordering::Relaxed);
+    MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
+    if let Some(msg) = warning {
+        let _ = LIMIT_WARNING.set(msg);
     }
-
-    #[repr(C)]
-    struct Limits {
-        a: i64,
-        b: i64,
-        flags: u32,
-        min: usize,
-        max: usize,
-        active: u32,
-        aff: usize,
-        priority: u32,
-        sched: u32,
-    }
-    #[repr(C)]
-    struct Extended {
-        basic: Limits,
-        io: [u64; 6],
-        proc_mem: usize,
-        job_mem: usize,
-        peak_p: usize,
-        peak_j: usize,
-    }
-    #[repr(C)]
-    pub struct Memory {
-        pub size: u32,
-        pub faults: u32,
-        pub peak: usize,
-        pub current: usize,
-        pub other: [usize; 6],
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct ProcessorInfo {
-        mask: usize,
-        relationship: u32,
-        reserved: [u64; 2],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
-        pub fn TerminateProcess(p: Handle, code: u32) -> i32;
-        pub fn WaitForSingleObject(p: Handle, ms: u32) -> u32;
-        fn CreateJobObjectW(sec: Handle, name: *const u16) -> Handle;
-        fn SetInformationJobObject(j: Handle, kind: u32, v: *const c_void, len: u32) -> i32;
-        fn QueryInformationJobObject(
-            j: Handle,
-            kind: u32,
-            v: *mut c_void,
-            len: u32,
-            written: *mut u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(j: Handle, p: Handle) -> i32;
-        pub fn GetCurrentProcess() -> Handle;
-        fn GetProcessTimes(p: Handle, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
-        fn GetCurrentProcessorNumber() -> u32;
-        fn GetLogicalProcessorInformation(buffer: *mut ProcessorInfo, size: *mut u32) -> i32;
-        fn GetProcessAffinityMask(p: Handle, a: *mut usize, b: *mut usize) -> i32;
-        fn SetProcessAffinityMask(p: Handle, mask: usize) -> i32;
-        pub fn K32GetProcessMemoryInfo(p: Handle, v: *mut Memory, size: u32) -> i32;
-        fn K32EmptyWorkingSet(p: Handle) -> i32;
-    }
-    #[repr(C)]
-    struct CounterValue {
-        status: u32,
-        value: i64,
-    }
-    #[repr(C)]
-    struct Item {
-        name: *const u16,
-        value: CounterValue,
-    }
-    #[link(name = "pdh")]
-    unsafe extern "system" {
-        fn PdhOpenQueryW(source: *const u16, user: usize, q: *mut Handle) -> u32;
-        fn PdhAddEnglishCounterW(q: Handle, path: *const u16, user: usize, c: *mut Handle) -> u32;
-        fn PdhCollectQueryData(q: Handle) -> u32;
-        fn PdhGetFormattedCounterArrayW(
-            c: Handle,
-            fmt: u32,
-            len: *mut u32,
-            items: *mut u32,
-            out: *mut Item,
-        ) -> u32;
-        fn PdhCloseQuery(q: Handle) -> u32;
-    }
-    pub fn trim_working_set() {
-        unsafe {
-            K32EmptyWorkingSet(GetCurrentProcess());
-        }
-    }
-    pub fn job_cpu_cap() -> Option<u32> {
-        let mut rate = [0u32; 2];
-        let ok = unsafe {
-            QueryInformationJobObject(
-                null_mut(),
-                15,
-                rate.as_mut_ptr().cast(),
-                size_of_val(&rate) as u32,
-                null_mut(),
-            )
-        };
-        (ok != 0 && rate[0] & 5 == 5).then_some(rate[1] / 100)
-    }
-    pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<usize>) -> R<()> {
-        MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
-        unsafe {
-            let p = GetCurrentProcess();
-            if !pin || threads > 64 {
-                if threads == 0 {
-                    return fail("invalid CPU affinity");
-                }
-                CPU_LIMIT.store(threads, Ordering::Relaxed);
-            } else {
-                let (mut allowed, mut all) = (0, 0);
-                if threads == 0 || GetProcessAffinityMask(p, &mut allowed, &mut all) == 0 {
-                    return fail("invalid CPU affinity");
-                }
-                let mut size = 0;
-                GetLogicalProcessorInformation(null_mut(), &mut size);
-                let mut topology =
-                    vec![ProcessorInfo::default(); size as usize / size_of::<ProcessorInfo>()];
-                let mut preferred = 0usize;
-                if !topology.is_empty()
-                    && GetLogicalProcessorInformation(topology.as_mut_ptr(), &mut size) != 0
-                {
-                    for core in topology.iter().filter(|c| c.relationship == 0) {
-                        let available = core.mask & allowed;
-                        preferred |= available.isolate_lowest_one();
-                    }
-                }
-                let mut mask = 0usize;
-                let start = GetCurrentProcessorNumber();
-                for candidates in [preferred, allowed & !preferred] {
-                    let mut candidates = candidates.rotate_right(start);
-                    while candidates != 0 && (mask.count_ones() as usize) < threads {
-                        let bit = candidates.isolate_lowest_one();
-                        mask |= bit.rotate_left(start);
-                        candidates ^= bit;
-                    }
-                }
-                CPU_LIMIT.store(
-                    mask.count_ones() as usize,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                if SetProcessAffinityMask(p, mask) == 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            }
-        }
-        let cap = effective_cpu_cap(cpu_pct);
-        join_job(cap).map_err(Into::into)
-    }
-    fn join_job(cap: Option<usize>) -> Result<(), String> {
-        use std::os::windows::io::FromRawHandle;
-        let step = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
-        unsafe {
-            let j = CreateJobObjectW(null_mut(), null());
-            if j.is_null() {
-                return Err(step("CreateJobObjectW"));
-            }
-            let handle = OwnedHandle::from_raw_handle(j);
-            {
-                let mut info: Extended = zeroed();
-                info.basic.flags = 0x2000;
-                if SetInformationJobObject(
-                    j,
-                    9,
-                    (&raw const info).cast(),
-                    size_of::<Extended>() as u32,
-                ) == 0
-                {
-                    return Err(step("SetInformationJobObject(limits)"));
-                }
-            }
-            if let Some(pct) = cap {
-                let rate = [0x1u32 | 0x4, pct as u32 * 100];
-                if SetInformationJobObject(j, 15, rate.as_ptr().cast(), size_of_val(&rate) as u32)
-                    == 0
-                {
-                    return Err(step("SetInformationJobObject(cpu rate)"));
-                }
-            }
-            if AssignProcessToJobObject(j, GetCurrentProcess()) == 0 {
-                return Err(step("AssignProcessToJobObject"));
-            }
-            std::mem::forget(handle);
-        }
-        Ok(())
-    }
-    struct Gpu {
-        query: Handle,
-        counter: Handle,
-        prefix: String,
-    }
-    unsafe impl Send for Gpu {}
-    static QUERY: std::sync::OnceLock<Mutex<Option<Gpu>>> = std::sync::OnceLock::new();
-    /// Opens the GPU memory counter on the calling thread (1-5 s on a loaded machine).
-    pub fn warm_gpu_counter() {
-        QUERY.get_or_init(|| {
-            let counter = Gpu::open();
-            // The first PDH collection can also block. Prime before publishing the query.
-            if let Some(gpu) = &counter {
-                let _ = gpu.read(&[]);
-            }
-            Mutex::new(counter)
-        });
-    }
-    /// `None` while the counter is still opening: a sample never waits for it.
-    pub fn gpu_sample(children: &[(OwnedHandle, Option<String>)]) -> Option<usize> {
-        let Some(query) = QUERY.get() else {
-            static OPENING: std::sync::Once = std::sync::Once::new();
-            OPENING.call_once(|| {
-                let _ = std::thread::Builder::new()
-                    .name("gpu-counter".into())
-                    .spawn(warm_gpu_counter);
-            });
-            return None;
-        };
-        query.lock().unwrap().as_ref()?.read(children)
-    }
-    impl Gpu {
-        fn open() -> Option<Self> {
-            unsafe {
-                let (mut q, mut c) = (null_mut(), null_mut());
-                if PdhOpenQueryW(null(), 0, &mut q) != 0 {
-                    return None;
-                }
-                let s: Vec<u16> = r"\GPU Process Memory(*)\Dedicated Usage"
-                    .encode_utf16()
-                    .chain([0])
-                    .collect();
-                if PdhAddEnglishCounterW(q, s.as_ptr(), 0, &mut c) != 0 {
-                    PdhCloseQuery(q);
-                    return None;
-                }
-                Some(Self {
-                    query: q,
-                    counter: c,
-                    prefix: format!("pid_{}_", std::process::id()),
-                })
-            }
-        }
-        fn read(&self, children: &[(OwnedHandle, Option<String>)]) -> Option<usize> {
-            unsafe {
-                if PdhCollectQueryData(self.query) != 0 {
-                    return None;
-                }
-                let (mut len, mut count) = (0, 0);
-                let rc = PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    0x400,
-                    &mut len,
-                    &mut count,
-                    null_mut(),
-                );
-                if rc != 0x800007d2 || len == 0 {
-                    return None;
-                }
-                let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-                if PdhGetFormattedCounterArrayW(
-                    self.counter,
-                    0x400,
-                    &mut len,
-                    &mut count,
-                    buf.as_mut_ptr().cast(),
-                ) != 0
-                {
-                    return None;
-                }
-                let mut total = 0;
-                for i in std::slice::from_raw_parts(buf.as_ptr().cast::<Item>(), count as usize) {
-                    if i.name.is_null() {
-                        continue;
-                    }
-                    let mut n = 0;
-                    while *i.name.add(n) != 0 {
-                        n += 1
-                    }
-                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(i.name, n));
-                    if name.starts_with(&self.prefix)
-                        || children
-                            .iter()
-                            .any(|(_, p)| p.as_ref().is_some_and(|prefix| name.starts_with(prefix)))
-                    {
-                        if i.value.status > 1 {
-                            return None;
-                        }
-                        total += i.value.value.max(0) as usize
-                    }
-                }
-                Some(total)
-            }
-        }
-    }
-    impl Drop for Gpu {
-        fn drop(&mut self) {
-            unsafe {
-                PdhCloseQuery(self.query);
-            }
-        }
-    }
-    pub fn process_cpu(h: Handle) -> f64 {
-        unsafe {
-            let (mut c, mut e, mut k, mut u) = (0, 0, 0, 0);
-            GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
-            (k + u) as f64 / 1e7
-        }
-    }
-    pub fn cpu() -> f64 {
-        process_cpu(unsafe { GetCurrentProcess() })
-    }
+    Ok(())
 }
-
-#[cfg(unix)]
-mod unix {
-    use super::*;
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct TimeVal {
-        tv_sec: i64,
-        #[cfg(target_os = "macos")]
-        tv_usec: i32,
-        #[cfg(target_os = "macos")]
-        _pad: i32,
-        #[cfg(not(target_os = "macos"))]
-        tv_usec: i64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RUsage {
-        ru_utime: TimeVal,
-        ru_stime: TimeVal,
-        ru_maxrss: isize,
-        _rest: [isize; 13],
-    }
-    unsafe extern "C" {
-        pub fn kill(pid: i32, sig: i32) -> i32;
-        fn getrusage(who: i32, usage: *mut RUsage) -> i32;
-    }
-    pub fn trim_working_set() {}
-    pub fn job_cpu_cap() -> Option<u32> {
-        None
-    }
-    pub fn init(
-        threads: usize,
-        _pin: bool,
-        _cpu_pct: Option<usize>,
-        mem_mb: Option<usize>,
-    ) -> R<()> {
-        if threads == 0 {
-            return fail("invalid CPU affinity");
-        }
-        MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
-        CPU_LIMIT.store(threads, Ordering::Relaxed);
-        Ok(())
-    }
-    fn usage(who: i32) -> RUsage {
-        let mut ru = RUsage::default();
-        unsafe {
-            let _ = getrusage(who, &mut ru);
-        }
-        ru
-    }
-    pub fn cpu() -> f64 {
-        let s = usage(0); // RUSAGE_SELF
-        let c = usage(-1); // RUSAGE_CHILDREN
-        let tv = |t: TimeVal| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
-        tv(s.ru_utime) + tv(s.ru_stime) + tv(c.ru_utime) + tv(c.ru_stime)
-    }
-    pub fn ram_bytes() -> (usize, usize) {
-        let to_bytes = |v: isize| -> usize {
-            let n = v.max(0) as usize;
-            #[cfg(target_os = "macos")]
-            {
-                n
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                n.saturating_mul(1024)
-            }
-        };
-        (to_bytes(usage(0).ru_maxrss), to_bytes(usage(-1).ru_maxrss))
-    }
-}
-
-#[cfg(unix)]
-pub use unix::{init, job_cpu_cap, trim_working_set};
-#[cfg(windows)]
-pub use win::{init, job_cpu_cap, trim_working_set, warm_gpu_counter};
-
-#[cfg(windows)]
-#[derive(Default)]
-struct ChildSamples {
-    handles: Vec<(OwnedHandle, Option<String>)>,
-    cpu_at_join: f64,
-}
-#[cfg(windows)]
-type ChildMeters = Arc<Mutex<ChildSamples>>;
-#[cfg(unix)]
-type ChildMeters = Arc<Mutex<Vec<u32>>>;
 
 /// One meter's `adjusted` rows, shared with the helper threads `worker_context` starts.
 type Adjusted = Arc<Mutex<Vec<J>>>;
@@ -735,41 +249,19 @@ struct Meter {
     adjusted: Adjusted,
     gpu_cache: Option<J>,
     children: ChildMeters,
-    child_ram: usize,
+    peaks: resource::Peaks,
     start: Instant,
     previous: Instant,
     initial: f64,
     last: f64,
     peak: f64,
     peak_window_s: f64,
-    ram: usize,
-    os_peak: usize,
     gpu: bool,
     gpu_active: bool,
-    gpu_peak: GpuPeak,
     cache_events: std::collections::BTreeMap<&'static str, usize>,
     stages: std::collections::BTreeMap<&'static str, f64>,
 }
-/// What the GPU memory counter told the job meter (`metrics.gpu_dedicated_sample_peak_bytes`).
-#[derive(Clone, Copy, PartialEq, Debug)]
-#[cfg_attr(not(windows), allow(dead_code))]
-enum GpuPeak {
-    Unsampled,
-    /// sampled only while the job used no GPU
-    Idle,
-    /// the job used the GPU before the counter gave its first reading: unknown, not 0
-    Unread,
-    Bytes(usize),
-}
 impl GpuPeak {
-    /// A sample while the job uses the GPU; `read` is None while the counter opens or where it is missing.
-    fn active(self, read: Option<usize>) -> Self {
-        match (self, read) {
-            (Self::Bytes(b), n) => Self::Bytes(n.map_or(b, |n| n.max(b))),
-            (_, Some(n)) => Self::Bytes(n),
-            (_, None) => Self::Unread,
-        }
-    }
     fn reply(self) -> J {
         match self {
             Self::Unsampled | Self::Unread => J::Null,
@@ -880,40 +372,31 @@ pub(crate) fn log_line(v: &J) {
         eprintln!("{}", v.dump());
     }
 }
-fn current_cpu() -> f64 {
-    #[cfg(windows)]
-    {
-        win::cpu()
-    }
-    #[cfg(unix)]
-    {
-        unix::cpu()
-    }
-}
+
 pub fn begin(full: bool) {
+    begin_with_warning(full, LIMIT_WARNING.get().copied());
+}
+fn begin_with_warning(full: bool, warning: Option<&str>) {
     let t = Instant::now();
-    let c = current_cpu();
+    let c = resource::current_cpu();
     M.with(|v| {
         *v.borrow_mut() = Some(Meter {
             queue_wait_s: 0.,
             gpu_wait_s: 0.,
             png_times: None,
-            input_warnings: Vec::new(),
+            input_warnings: warning.into_iter().map(str::to_owned).collect(),
             adjusted: Default::default(),
             gpu_cache: None,
             children: Default::default(),
-            child_ram: 0,
+            peaks: Default::default(),
             start: t,
             previous: t,
             initial: c,
             last: c,
             peak: 0.,
             peak_window_s: 0.,
-            ram: 0,
-            os_peak: 0,
             gpu: full,
             gpu_active: false,
-            gpu_peak: GpuPeak::Unsampled,
             cache_events: Default::default(),
             stages: Default::default(),
         })
@@ -925,31 +408,16 @@ pub fn encoder(child: &std::process::Child) -> R<()> {
 }
 
 pub(crate) fn track_child(child: &std::process::Child, may_use_gpu: bool) -> R<()> {
-    #[cfg(unix)]
-    let _ = may_use_gpu;
     if let Some(c) = context() {
         let mut children = c.children.lock().unwrap();
         check_canceled()?;
-        #[cfg(windows)]
-        children.push(child.as_handle().try_clone_to_owned()?);
-        #[cfg(unix)]
-        children.push(child.id());
+        children.push(resource::child_ref(child)?);
     }
     let parent = M
         .with(|v| v.borrow().as_ref().map(|m| m.children.clone()))
         .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.0.clone())));
     if let Some(m) = parent {
-        #[cfg(windows)]
-        {
-            let handle = child.as_handle().try_clone_to_owned()?;
-            let mut children = m.lock().unwrap();
-            children.cpu_at_join += win::process_cpu(handle.as_raw_handle());
-            children
-                .handles
-                .push((handle, may_use_gpu.then(|| format!("pid_{}_", child.id()))));
-        }
-        #[cfg(unix)]
-        m.lock().unwrap().push(child.id());
+        resource::register(&m, child, may_use_gpu)?;
         M.with(|v| {
             if let Some(m) = v.borrow_mut().as_mut() {
                 sample(m, true);
@@ -958,33 +426,6 @@ pub(crate) fn track_child(child: &std::process::Child, may_use_gpu: bool) -> R<(
     }
     Ok(())
 }
-fn total_cpu(m: &Meter) -> (f64, f64) {
-    #[cfg(windows)]
-    {
-        let children = m.children.lock().unwrap();
-        let cpu = children
-            .handles
-            .iter()
-            .map(|(c, _)| win::process_cpu(c.as_raw_handle()))
-            .sum::<f64>();
-        (win::cpu() + cpu, children.cpu_at_join)
-    }
-    #[cfg(unix)]
-    {
-        let _ = m;
-        (unix::cpu(), 0.)
-    }
-}
-#[cfg(windows)]
-fn force_gpu_sample() -> bool {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| {
-        std::env::var("FORMFRAME_GPU_SAMPLE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
 fn record_cpu(m: &mut Meter, (cpu, at_join): (f64, f64), t: Instant) {
     let dt = t.duration_since(m.previous).as_secs_f64();
     // Forced memory samples at child registration and shutdown can be closer than
@@ -1007,42 +448,8 @@ fn sample(m: &mut Meter, last: bool) {
     if !last && m.previous.elapsed().as_secs_f64() < 0.1 {
         return;
     }
-    record_cpu(m, total_cpu(m), Instant::now());
-    #[cfg(windows)]
-    {
-        unsafe {
-            let mut mem: win::Memory = std::mem::zeroed();
-            mem.size = std::mem::size_of::<win::Memory>() as u32;
-            if win::K32GetProcessMemoryInfo(win::GetCurrentProcess(), &mut mem, mem.size) != 0 {
-                m.ram = m.ram.max(mem.current);
-                m.os_peak = mem.peak;
-                for (c, _) in &m.children.lock().unwrap().handles {
-                    if win::K32GetProcessMemoryInfo(c.as_raw_handle(), &mut mem, mem.size) != 0 {
-                        m.child_ram = m.child_ram.max(mem.peak)
-                    }
-                }
-            }
-        }
-        if m.gpu {
-            let children = m.children.lock().unwrap();
-            let handles = &children.handles;
-            if m.gpu_active || force_gpu_sample() || handles.iter().any(|(_, p)| p.is_some()) {
-                m.gpu_peak = m.gpu_peak.active(win::gpu_sample(handles));
-            } else if m.gpu_peak == GpuPeak::Unsampled {
-                m.gpu_peak = GpuPeak::Idle;
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        let (self_peak, child_peak) = unix::ram_bytes();
-        m.ram = m.ram.max(self_peak);
-        m.os_peak = m.os_peak.max(self_peak);
-        m.child_ram = m.child_ram.max(child_peak);
-        if m.gpu {
-            m.gpu_peak = GpuPeak::Idle;
-        }
-    }
+    record_cpu(m, resource::total_cpu(&m.children), Instant::now());
+    resource::sample(&mut m.peaks, &m.children, m.gpu, m.gpu_active);
 }
 pub fn tick() -> R<()> {
     check_canceled()?;
@@ -1075,7 +482,7 @@ pub fn end() -> J {
             return J::Null;
         };
         sample(&mut m, true);
-        let (cpu, _) = total_cpu(&m);
+        let (cpu, _) = resource::total_cpu(&m.children);
         let dt = m.start.elapsed().as_secs_f64();
         let avg = (cpu - m.initial) * 100. / dt.max(1e-6);
         let window = if m.peak > avg { m.peak_window_s } else { dt };
@@ -1087,17 +494,14 @@ pub fn end() -> J {
             ("queue_wait_s", J::Num(m.queue_wait_s)),
             ("gpu_wait_s", J::Num(m.gpu_wait_s)),
             ("server_pid", num(std::process::id() as usize)),
-            ("encoder_peak_bytes", num(m.child_ram)),
-            #[cfg(windows)]
-            ("cpu_scope", st("process+registered_children")),
-            #[cfg(unix)]
-            ("cpu_scope", st("process+waited_children")),
+            ("encoder_peak_bytes", num(m.peaks.child_ram)),
+            ("cpu_scope", st(resource::CPU_SCOPE)),
             ("cpu_avg_core_pct", J::Num(avg)),
             ("cpu_peak_sample_core_pct", J::Num(m.peak.max(avg))),
             ("cpu_peak_window_s", J::Num(window)),
-            ("working_set_sample_peak_bytes", num(m.ram)),
-            ("process_lifetime_peak_bytes", num(m.os_peak)),
-            ("gpu_dedicated_sample_peak_bytes", m.gpu_peak.reply()),
+            ("working_set_sample_peak_bytes", num(m.peaks.ram)),
+            ("process_lifetime_peak_bytes", num(m.peaks.os_peak)),
+            ("gpu_dedicated_sample_peak_bytes", m.peaks.gpu_peak.reply()),
             ("warnings", arr(warnings)),
         ]);
         if let Some((write, publish)) = m.png_times {
@@ -1148,6 +552,15 @@ pub fn child_output(cmd: &mut std::process::Command) -> R<std::process::Output> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn nested_job_access_denied_reaches_request_warnings() {
+        let warning = resource::assignment_failure(std::io::Error::from_raw_os_error(5)).unwrap();
+        assert!(warning.unwrap().contains("os error 5"));
+        begin_with_warning(false, warning);
+        input_warning("other".into());
+        assert_eq!(end()["warnings"], arr([st(warning.unwrap()), st("other")]));
+        assert!(resource::assignment_failure(std::io::Error::from_raw_os_error(6)).is_err());
+    }
     #[test]
     fn forced_samples_accumulate_until_a_full_cpu_window() {
         use std::time::Duration;

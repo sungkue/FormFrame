@@ -1,0 +1,59 @@
+{
+  "op": "shot",
+  "width": 960,
+  "height": 540,
+  "fps": 30,
+  "model": "lake.glb",
+  "camera": {
+    "pos": [
+      0.0,
+      4.22,
+      8.0
+    ],
+    "target": [
+      0.0,
+      1.115,
+      0.0
+    ],
+    "fov_deg": 32.9
+  },
+  "renderer": "gpu",
+  "quality": "fast",
+  "appearance": "material",
+  "pbr": true,
+  "tonemap": true,
+  "tonemap_mode": "aces",
+  "shadows": false,
+  "bloom": {
+    "radius": 10,
+    "intensity": 0.37,
+    "threshold": 0.74
+  },
+  "ssaa": 2,
+  "ssao": false,
+  "background": [
+    7,
+    14,
+    29
+  ],
+  "passes": [
+    "rgb"
+  ],
+  "material_overrides": [
+    {
+      "match": "Lake",
+      "custom_shader": {
+        "glsl": "lake.glsl",
+        "blend": "opaque",
+        "double_sided": true,
+        "depth_test": true,
+        "uniforms": {
+          "activeFx": 0.0,
+          "sun": 0.0
+        }
+      }
+    }
+  ],
+  "frame": 0,
+  "output": "plate.png"
+}

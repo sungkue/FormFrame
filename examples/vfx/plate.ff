@@ -1,0 +1,4 @@
+camera = dict(pos=[0, 0, 6], target=[0, 0, 0], projection="ortho", ortho_scale=4)
+sky = dict(top=[4, 7, 20], horizon=[17, 24, 45], bottom=[4, 6, 16], horizon_y=.42)
+shot(output="plate.png", frame=0, width=1280, height=720, renderer="gpu",
+     camera=camera, background=sky, floor=False)

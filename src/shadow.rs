@@ -170,6 +170,9 @@ pub struct PerspectiveShadow {
     near: f64,
     range: f64,
     size: usize,
+    /// Inverse depth buffer (`1 / z`, cleared to `0.0`). Cloning cached static faces and
+    /// rasterizing dynamic casters on top is bit-identical because `f32::max` on finite
+    /// non-NaN depth values is associative and commutative.
     depth: Vec<f32>,
     texel_at_unit: f64,
 }
@@ -531,6 +534,82 @@ impl LocalShadow {
     }
 }
 
+/// Cache key for static-caster `PerspectiveShadow` faces in a resident daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StaticShadowKey {
+    pub scene_hash: u64,
+    pub light_transform_hash: u64,
+}
+
+impl StaticShadowKey {
+    /// Deterministic FNV-1a hash over exact `f64::to_bits` light parameters.
+    #[allow(dead_code)]
+    pub(crate) fn light_transform_hash(
+        size: usize,
+        origin: V,
+        dir: V,
+        tan_half_fov: f64,
+        range: f64,
+    ) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&(size as u64).to_le_bytes());
+        for c in [
+            origin.0,
+            origin.1,
+            origin.2,
+            dir.0,
+            dir.1,
+            dir.2,
+            tan_half_fov,
+            range,
+        ] {
+            feed(&c.to_bits().to_le_bytes());
+        }
+        h
+    }
+}
+
+static STATIC_PERSPECTIVE_CACHE: crate::bake_cache::BakeCache<
+    StaticShadowKey,
+    Vec<PerspectiveShadow>,
+> = crate::bake_cache::BakeCache::new();
+
+/// Returns cached static-caster perspective shadow faces (building on miss), recording
+/// `static_shadow_hit` or `static_shadow_miss` in the per-request cache events.
+#[allow(dead_code)]
+pub(crate) fn cached_static_perspective_faces<F>(
+    key: StaticShadowKey,
+    build: F,
+) -> crate::R<(std::sync::Arc<Vec<PerspectiveShadow>>, bool)>
+where
+    F: FnOnce() -> crate::R<Vec<PerspectiveShadow>>,
+{
+    let limit = crate::system::cache_budget().shared;
+    let (faces, hit) = STATIC_PERSPECTIVE_CACHE.get_or_bake(key, limit, build, |_, faces| {
+        faces
+            .iter()
+            .map(|f| f.depth.capacity() * size_of::<f32>())
+            .sum::<usize>()
+            .saturating_add(faces.capacity() * size_of::<PerspectiveShadow>())
+    })?;
+    crate::system::cache_event(if hit {
+        "static_shadow_hit"
+    } else {
+        "static_shadow_miss"
+    });
+    Ok((faces, hit))
+}
+
+pub(crate) fn cache_usage() -> crate::system::CacheUsage {
+    STATIC_PERSPECTIVE_CACHE.usage()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +677,56 @@ mod tests {
         assert!(point.visibility(V(0., 0., 0.), normal) < 0.1);
         assert_eq!(point.visibility(V(0., 1.6, 0.), normal), 1.);
         assert_eq!(point.visibility(V(0., 0., 3.2), -normal), 1.);
+    }
+
+    #[test]
+    fn static_perspective_cache_is_bit_identical_and_reuses_faces() {
+        let static_tri = [V(-0.6, -0.6, 1.0), V(0.6, -0.6, 1.0), V(0.0, 0.7, 1.0)];
+        let dyn_tri = [V(-0.2, -0.2, 1.3), V(0.3, -0.2, 1.3), V(0.0, 0.4, 1.3)];
+        let origin = V(0.0, 0.0, 3.0);
+        let dir = V(0.0, 0.0, -1.0);
+        let key = StaticShadowKey {
+            scene_hash: 0x5eed_cafe_1234_5678,
+            light_transform_hash: StaticShadowKey::light_transform_hash(64, origin, dir, 1.0, 8.0),
+        };
+        assert_ne!(
+            key.light_transform_hash,
+            StaticShadowKey::light_transform_hash(64, V(0.0, 0.0, 3.0001), dir, 1.0, 8.0)
+        );
+        let (first, hit1) = cached_static_perspective_faces(key.clone(), || {
+            let mut face = PerspectiveShadow::new(64, origin, dir, 1.0, 8.0);
+            face.caster(&static_tri, &[[0, 1, 2]], None, 0);
+            Ok(vec![face])
+        })
+        .unwrap();
+        let (second, hit2) =
+            cached_static_perspective_faces(key, || panic!("expected static shadow cache hit"))
+                .unwrap();
+        assert!(!hit1);
+        assert!(hit2);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Cloning cached static face + dynamic caster must be bit-identical to building fresh.
+        let mut from_cache = second[0].clone();
+        from_cache.caster(&dyn_tri, &[[0, 1, 2]], None, 0);
+
+        let mut fresh = PerspectiveShadow::new(64, origin, dir, 1.0, 8.0);
+        fresh.caster(&static_tri, &[[0, 1, 2]], None, 0);
+        fresh.caster(&dyn_tri, &[[0, 1, 2]], None, 0);
+
+        let mut reversed = PerspectiveShadow::new(64, origin, dir, 1.0, 8.0);
+        reversed.caster(&dyn_tri, &[[0, 1, 2]], None, 0);
+        reversed.caster(&static_tri, &[[0, 1, 2]], None, 0);
+
+        for (i, ((a, b), c)) in from_cache
+            .depth
+            .iter()
+            .zip(&fresh.depth)
+            .zip(&reversed.depth)
+            .enumerate()
+        {
+            assert_eq!(a.to_bits(), b.to_bits(), "texel {i} cache vs fresh");
+            assert_eq!(a.to_bits(), c.to_bits(), "texel {i} cache vs reversed");
+        }
     }
 }

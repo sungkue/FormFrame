@@ -1,4 +1,4 @@
-use crate::R;
+use crate::{R, pal::digest::Digest};
 use std::{fs::File, io::Read, path::Path};
 
 const SHA256_K: [u32; 64] = [
@@ -103,16 +103,7 @@ impl Hash {
 
     // Fingerprint the bytes actually decoded, without reopening the model on a cache miss.
     pub(crate) fn add_source(&mut self, parts: &[&[u8]]) -> R<()> {
-        #[cfg(windows)]
-        if parts.iter().map(|p| p.len()).sum::<usize>() >= CNG_MIN
-            && let Some(mut h) = cng::Sha256::new()
-        {
-            for part in parts {
-                h.add(part)?;
-            }
-            return self.add(h.finish()?.as_bytes());
-        }
-        let mut h = Self::new()?;
+        let mut h = Digest::new(parts.iter().map(|p| p.len() as u64).sum())?;
         for part in parts {
             h.add(part)?;
         }
@@ -141,87 +132,8 @@ impl Hash {
     }
 }
 
-// For small inputs the first CNG call can cost more than hashing the whole model.
-#[cfg(windows)]
-const CNG_MIN: usize = 8 << 10;
-
-// CNG dispatches to the host's accelerated SHA-256 implementation. Older
-// Windows versions can reject the pseudo-handle and use the portable path.
-#[cfg(windows)]
-mod cng {
-    use crate::R;
-    use std::ptr::null_mut;
-
-    #[link(name = "bcrypt")]
-    unsafe extern "system" {
-        fn BCryptCreateHash(
-            alg: usize,
-            hash: *mut usize,
-            object: *mut u8,
-            object_len: u32,
-            secret: *const u8,
-            secret_len: u32,
-            flags: u32,
-        ) -> i32;
-        fn BCryptHashData(hash: usize, data: *const u8, len: u32, flags: u32) -> i32;
-        fn BCryptFinishHash(hash: usize, out: *mut u8, len: u32, flags: u32) -> i32;
-        fn BCryptDestroyHash(hash: usize) -> i32;
-    }
-
-    pub(super) struct Sha256(usize);
-    impl Sha256 {
-        pub fn new() -> Option<Self> {
-            const BCRYPT_SHA256_ALG_HANDLE: usize = 0x41;
-            let mut h = 0;
-            // CNG owns the state buffer until BCryptDestroyHash.
-            let status = unsafe {
-                BCryptCreateHash(
-                    BCRYPT_SHA256_ALG_HANDLE,
-                    &mut h,
-                    null_mut(),
-                    0,
-                    std::ptr::null(),
-                    0,
-                    0,
-                )
-            };
-            if status < 0 { None } else { Some(Self(h)) }
-        }
-        pub fn add(&mut self, data: &[u8]) -> R<()> {
-            let len = u32::try_from(data.len())?;
-            let status = unsafe { BCryptHashData(self.0, data.as_ptr(), len, 0) };
-            if status < 0 {
-                return Err(format!("BCryptHashData failed: {status:#x}").into());
-            }
-            Ok(())
-        }
-        pub fn finish(self) -> R<String> {
-            let mut out = [0u8; 32];
-            let status = unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), out.len() as u32, 0) };
-            if status < 0 {
-                return Err(format!("BCryptFinishHash failed: {status:#x}").into());
-            }
-            use std::fmt::Write;
-            let mut hex = String::with_capacity(64);
-            for byte in out {
-                write!(&mut hex, "{byte:02x}")?;
-            }
-            Ok(hex)
-        }
-    }
-    impl Drop for Sha256 {
-        fn drop(&mut self) {
-            unsafe {
-                BCryptDestroyHash(self.0);
-            }
-        }
-    }
-}
-
 pub(crate) fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
-    #[cfg(windows)]
-    let mut fast = (len >= CNG_MIN as u64).then(cng::Sha256::new).flatten();
-    let mut hash = Hash::new()?;
+    let mut hash = Digest::new(len)?;
     let mut buf = vec![0u8; len.clamp(4096, 256 << 10) as usize];
     loop {
         let n = file.read(&mut buf)?;
@@ -229,16 +141,7 @@ pub(crate) fn stream_digest(mut file: impl Read, len: u64) -> R<String> {
             break;
         }
         crate::system::check_canceled()?;
-        #[cfg(windows)]
-        if let Some(h) = &mut fast {
-            h.add(&buf[..n])?;
-            continue;
-        }
         hash.add(&buf[..n])?
-    }
-    #[cfg(windows)]
-    if let Some(h) = fast {
-        return h.finish();
     }
     hash.finish()
 }

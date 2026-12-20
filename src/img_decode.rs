@@ -261,7 +261,7 @@ impl DeflateHuff {
     }
 }
 
-fn inflate_zlib(zlib: &[u8], expected_max: usize) -> R<Vec<u8>> {
+pub(crate) fn inflate_zlib(zlib: &[u8], expected_max: usize) -> R<Vec<u8>> {
     if zlib.len() < 6 {
         return fail("zlib stream too short");
     }

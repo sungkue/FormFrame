@@ -1,0 +1,16 @@
+[package]
+name = "ff_korean"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+formframe = { path = ".." }
+
+[profile.release]
+strip = true
+opt-level = 3

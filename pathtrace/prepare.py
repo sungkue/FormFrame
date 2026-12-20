@@ -1,15 +1,84 @@
 import numpy as np,cv2,struct
 
-def scene_bounds(scene):
+def _instance_sample(f,xyz,faces,nm,nt):
+ # Keep static surfaces and each scatter group represented independently.
+ # ponytail: camera probes can miss thin occluders in dense forests. Only
+ # camera heuristics use this sample; the worker traces every instance.
+ def read(fmt):
+  b=f.read(struct.calcsize(fmt))
+  if len(b)!=struct.calcsize(fmt):raise ValueError('truncated scene')
+  return struct.unpack(fmt,b)
+ end=f.seek(0,2)
+ f.seek(20+44*len(xyz)+16*len(faces)+48*nm)
+ for _ in range(nt):
+  w,h=read('<II')
+  if not w or not h or w*h*4>end-f.tell():raise ValueError('invalid scene texture')
+  f.seek(w*h*4,1)
+ groups,=read('<I')
+ if not groups or groups>len(faces) or groups*76>end-f.tell():raise ValueError('invalid instance count')
+ for j in range(0,len(faces),65536):
+  chunk=faces[j:j+65536]
+  if chunk[:,:3].max()>=len(xyz) or chunk[:,3].max()>=nm:raise ValueError('invalid scene index')
+ budget=120000
+ points=np.empty((budget,3,3),'<f4')
+ sampled=np.empty((budget,4),'<u4')
+ used=0
+ def sample(group,start,count,matrices=None):
+  nonlocal used
+  total=count*(len(matrices) if matrices is not None else 1)
+  n=min(total,budget*(group+1)//(groups+1)-budget*group//(groups+1))
+  if not n:return
+  copies,indices=divmod(np.linspace(0,total-1,n,dtype=np.int64),count)
+  selected=faces[start+indices]
+  p=xyz[selected[:,:3],:3]
+  if matrices is not None:
+   m=matrices[copies]
+   p=p@m[:,:3,:3]+m[:,3:4,:3]
+  points[used:used+n]=p
+  sampled[used:used+n,3]=selected[:,3]
+  used+=n
+ for i in range(groups):
+  start,count,copies=read('<III')
+  if not count or not copies or start+count>len(faces) or copies*64>end-f.tell() or (i and start!=stop):
+   raise ValueError('invalid instance range')
+  if i==0:sample(0,0,start)
+  stop=start+count
+  offset=f.tell()
+  # The file stores columns, so points multiply these rows on the right.
+  matrices=np.memmap(f,mode='r',dtype='<f4',offset=offset,shape=(copies,4,4))
+  for j in range(0,copies,65536):
+   chunk=matrices[j:j+65536]
+   if not np.isfinite(chunk).all() or not (chunk[:,:,3]==[0,0,0,1]).all():raise ValueError('invalid instance matrix')
+  sample(i+1,start,count,matrices)
+  f.seek(offset+64*copies)
+ if stop!=len(faces) or f.tell()!=end or not np.isfinite(points[:used]).all():raise ValueError('invalid instance scene')
+ sampled[:used,:3]=np.arange(3*used).reshape(-1,3)
+ return points[:used].reshape(-1,3),sampled[:used]
+
+def _geometry(scene):
  with open(scene,'rb') as f:
-  magic,nv,*_=struct.unpack('<5I',f.read(20))
-  if magic!=0x31544646 or not nv:raise ValueError('invalid scene')
+  header=f.read(20)
+  if len(header)!=20:raise ValueError('truncated scene')
+  magic,nv,nf,nm,nt=struct.unpack('<5I',header)
+  if magic not in (0x31544646,0x32544646) or not nv:raise ValueError('invalid scene')
   xyz=np.memmap(f,mode='r',dtype='<f4',offset=20,shape=(nv,11))
-  # Bounded sampling avoids a full copy for dense scans.
-  points=xyz[::max(1,nv//100000),:3]
-  lo,hi=np.percentile(points,[1,99],axis=0)
-  if not np.any(hi>lo):lo,hi=points.min(0).astype(float),points.max(0).astype(float)
-  return lo,hi
+  faces=np.memmap(f,mode='r',dtype='<u4',offset=20+44*nv,shape=(nf,4))
+  mats=np.memmap(f,mode='r',dtype='<f4',offset=20+44*nv+16*nf,shape=(nm,12))
+  if magic==0x32544646:
+   xyz,faces=_instance_sample(f,xyz,faces,nm,nt)
+  return xyz,faces,mats
+
+def _points(xyz):
+ # FFT2 triangles are already sampled. Keep all three corners.
+ return xyz if xyz.shape[1]==3 else xyz[::max(1,len(xyz)//100000),:3]
+
+def scene_bounds(scene):
+ xyz,_,_=_geometry(scene)
+ # Bounded sampling avoids a full copy for dense scans.
+ points=_points(xyz)
+ lo,hi=np.percentile(points,[1,99],axis=0)
+ if not np.any(hi>lo):lo,hi=points.min(0).astype(float),points.max(0).astype(float)
+ return lo,hi
 
 def outdoor_air(bounds,keys):
  lo,hi=bounds
@@ -69,12 +138,9 @@ def auto_camera(scene,bounds,width,height,night):
  lo,hi=bounds
  span=max(hi-lo)
  if not span:return {}
- with open(scene,'rb') as f:
-  _,nv,nf,nm,_=struct.unpack('<5I',f.read(20))
+ xyz,faces,mats=_geometry(scene)
+ nf=len(faces)
  if not nf:return {}
- xyz=np.memmap(scene,mode='r',dtype='<f4',offset=20,shape=(nv,11))
- faces=np.memmap(scene,mode='r',dtype='<u4',offset=20+44*nv,shape=(nf,4))
- mats=np.memmap(scene,mode='r',dtype='<f4',offset=20+44*nv+16*nf,shape=(nm,12))
  # One vote per material region rather than per triangle: foliage and
  # tessellated ground should not displace the subject.
  # Each exported mesh is one contiguous run of faces sharing its material.
@@ -100,7 +166,7 @@ def auto_camera(scene,bounds,width,height,night):
  if broad:
   # Include the base and crown of a tall subject even when its centre
   # of detail is high up. Ignore distant terrain in both dimensions.
-  points=xyz[::max(1,nv//100000),:3]
+  points=_points(xyz)
   vertical=points[np.linalg.norm((points-aim)[:,[0,2]],axis=1)<radius*.5,1]
   bottom,top=subject[:,1].min(),subject[:,1].max()
   if len(vertical):
@@ -218,6 +284,9 @@ def setup(img,sky,job,cams,first,count,step,outdoor=False,night=False):
  if c[-1]<=0:raise ValueError("environment has no light")
  with open(sky,'wb') as f:
   f.write(struct.pack('<II',w,h));a.tofile(f);(c/c[-1]).astype('<f4').tofile(f)
+ write_cameras(job,cams,first,count,step)
+
+def write_cameras(job,cams,first,count,step):
  keys={k['frame']:k for k in job['camera_keys']}
  with open(cams,'wb') as f:
   f.write(struct.pack('<I',count))

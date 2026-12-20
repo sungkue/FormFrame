@@ -358,7 +358,9 @@ fn grip_failure(g: &GripConstraintSummary, spec: &GripSpec) -> (&'static str, f6
         _ => spec.max_distance_cm,
     };
     let fix = match (g.fix, metric) {
-        (GripFix::Snap(v), _) => Some(("snap_vector_cm", nums(crate::gate::round1_pos(v)))),
+        (GripFix::Snap(v), "grip_drift_cm") => {
+            Some(("snap_vector_cm", nums(crate::gate::round1_pos(v))))
+        }
         (GripFix::PalmClearance, "grip_penetration_cm") => {
             Some(("palm_clearance_cm_delta", J::Num(crate::gate::round1(val))))
         }
@@ -932,6 +934,59 @@ pub(super) fn advisory_report(j: &J, s: &Setup, a: Advisory) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grip_peak_and_fix_follow_the_reported_metric() {
+        use crate::grip_qa::{GripConstraintSet, GripFrameSample};
+        let set = GripConstraintSet {
+            specs: vec![GripSpec {
+                id: "hold".into(),
+                mode_label: "socket",
+                hand_bone: 0,
+                active_start: 0,
+                active_end: 3,
+                max_distance_cm: 1.5,
+                max_angle_deg: 15.,
+                expected_rel_rot: Some(Q::default()),
+                rot_ref_node: Some(1),
+                mode: GripMode::Socket {
+                    socket_node: 1,
+                    hand_offset: V::default(),
+                },
+            }],
+            prop_names: Default::default(),
+            unit_scale_to_cm: 100.,
+        };
+        let sample = |drift_cm: f64, angle_deg: f64| {
+            vec![Some(GripFrameSample {
+                drift_cm,
+                angle_deg,
+                pen_cm: 0.,
+                failed_dist: drift_cm > 1.5,
+                failed_pen: false,
+                failed_angle: angle_deg > 15.,
+                focus_pos: [drift_cm, 0., 0.],
+                fix: GripFix::Snap([-drift_cm, 0., 0.]),
+            })]
+        };
+        let rows = [
+            sample(1., 90.),
+            sample(2., 80.),
+            sample(13., 0.),
+            sample(13., 40.),
+        ];
+        let g = &set.aggregate(&rows)[0];
+        assert_eq!(g.frame_ranges, "0-3");
+        assert_eq!(g.peak_frame, 2);
+        assert_eq!(g.focus_pos, [13., 0., 0.]);
+        let (metric, value, _, fix) = grip_failure(g, &set.specs[0]);
+        assert_eq!((metric, value), ("grip_drift_cm", 13.));
+        assert_eq!(fix.unwrap()["snap_vector_cm"], nums([-13., 0., 0.]));
+
+        let angle = &set.aggregate(&[sample(1., 20.), sample(0., 30.)])[0];
+        assert_eq!(angle.peak_frame, 1);
+        assert_eq!(grip_failure(angle, &set.specs[0]).3, None);
+    }
 
     #[test]
     fn score_gate_preserves_the_full_framing_span() {

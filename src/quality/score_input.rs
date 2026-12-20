@@ -1,4 +1,4 @@
-use super::{Bodies, Capsules, Fidelity, apparel, joints, load_thresholds, marker};
+use super::{Bodies, Capsules, Fidelity, QaExemptions, apparel, joints, load_thresholds, marker};
 use crate::{R, fail, json::*, math::*, model::*, tracks::rate};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,11 +25,9 @@ pub(super) struct Setup {
     pub(super) warn: Warns,
     pub(super) clip: Clip,
     pub(super) cfg: J,
-    pub(super) allow_fall: bool,
-    /// Interpenetration is the intended performance (stab, face buried in hands): pairs stay
-    /// listed in `mesh_penetrations` but are not rated and get no issues or patches.
-    pub(super) allow_penetration: bool,
-    allow_bone_stretch: Vec<String>,
+    /// Explicit QA exemptions (`allow_fall`, `allow_penetration`, `allow_bone_stretch`).
+    /// Interpenetration stays listed in `mesh_penetrations` when waived, with no issues or patches.
+    pub(super) exemptions: QaExemptions,
     pub(super) fps: f64,
     pub(super) n: usize,
     pub(super) units: f64,
@@ -104,13 +102,7 @@ impl Setup {
                 cfg[k.as_str()] = v
             }
         }
-        let allow_fall = qa_flag(j, &cfg, "allow_fall")?;
-        let allow_penetration = qa_flag(j, &cfg, "allow_penetration")?;
-        let allow_bone_stretch = qa_opt(j, &cfg, "allow_bone_stretch")
-            .list()?
-            .iter()
-            .map(|v| v.s().map(str::to_owned))
-            .collect::<R<Vec<_>>>()?;
+        let exemptions = QaExemptions::resolve(j, &cfg)?;
         let fps = rate(&j["fps"], 30.)?;
         let n = (clip.duration * fps).round() as usize + 1;
         // score keeps one world pose per frame; within the old 36001-frame cap it always fit
@@ -193,9 +185,7 @@ impl Setup {
             warn,
             clip,
             cfg,
-            allow_fall,
-            allow_penetration,
-            allow_bone_stretch,
+            exemptions,
             fps,
             n,
             units,
@@ -223,29 +213,6 @@ impl Setup {
             game,
             event_window,
         })
-    }
-
-    /// A segment parent->child is exempt when either endpoint is listed (or "*").
-    pub(super) fn stretch_allowed(&self, name: &str) -> bool {
-        self.allow_bone_stretch
-            .iter()
-            .any(|a| a == "*" || a.eq_ignore_ascii_case(name))
-    }
-}
-
-/// Directorial overrides: job-level value wins over `config`.
-fn qa_opt(j: &J, cfg: &J, k: &str) -> J {
-    if j[k] != J::Null {
-        j[k].clone()
-    } else {
-        cfg[k].clone()
-    }
-}
-
-fn qa_flag(j: &J, cfg: &J, k: &str) -> R<bool> {
-    match qa_opt(j, cfg, k) {
-        J::Null => Ok(false),
-        v => v.flag(),
     }
 }
 

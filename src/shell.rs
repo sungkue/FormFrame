@@ -2068,22 +2068,52 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         has_uv: geom.has_uv,
     };
 
-    let (renderer_used, outputs) = match cfg.renderer {
+    let (exec_meta, outputs) = match cfg.renderer {
         RendererMode::Cpu => (
-            "cpu",
+            crate::backend_caps::RenderExecutionMeta {
+                requested: cfg.renderer,
+                executed: crate::backend_caps::BackendId::Cpu,
+                fallback_reason: None,
+                gpu_device: None,
+                depth_mode: None,
+            },
             cpu_render_views(&geom.verts, &geom.indices, &uniforms, &views, cfg.cell_size),
         ),
         RendererMode::Gpu => {
             let gpu_out =
                 gpu_render_views(&geom.verts, &geom.indices, &uniforms, &views, cfg.cell_size)
                     .map_err(|e| format!("shell GPU renderer unavailable: {e}"))?;
-            ("gpu", gpu_out)
+            (
+                crate::backend_caps::RenderExecutionMeta {
+                    requested: cfg.renderer,
+                    executed: crate::backend_caps::BackendId::OpenGl,
+                    fallback_reason: None,
+                    gpu_device: None,
+                    depth_mode: None,
+                },
+                gpu_out,
+            )
         }
         RendererMode::Auto => {
             match gpu_render_views(&geom.verts, &geom.indices, &uniforms, &views, cfg.cell_size) {
-                Ok(out) => ("gpu", out),
-                Err(_) => (
-                    "cpu",
+                Ok(out) => (
+                    crate::backend_caps::RenderExecutionMeta {
+                        requested: cfg.renderer,
+                        executed: crate::backend_caps::BackendId::OpenGl,
+                        fallback_reason: None,
+                        gpu_device: None,
+                        depth_mode: None,
+                    },
+                    out,
+                ),
+                Err(e) => (
+                    crate::backend_caps::RenderExecutionMeta {
+                        requested: cfg.renderer,
+                        executed: crate::backend_caps::BackendId::Cpu,
+                        fallback_reason: Some(e),
+                        gpu_device: None,
+                        depth_mode: None,
+                    },
                     cpu_render_views(&geom.verts, &geom.indices, &uniforms, &views, cfg.cell_size),
                 ),
             }
@@ -2154,7 +2184,6 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
 
     let mut result = obj([
         ("op", st("shell")),
-        ("renderer_used", st(renderer_used)),
         ("mode", st(cfg.quality_mode)),
         ("preset", cfg.preset.as_deref().map_or(J::Null, st)),
         ("grid_image", st(&out_path.to_string_lossy())),
@@ -2253,6 +2282,7 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if let Some(exp) = export_report {
         result["export"] = exp;
     }
+    exec_meta.write_shell_fields(j["renderer"].s().ok(), &mut result);
     // every diagnostic view draws each shell layer over the source triangles
     let (triangles, views) = (geom.indices.len() / 3, outputs.views.len());
     let cost = crate::cost::entry(

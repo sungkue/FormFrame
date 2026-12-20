@@ -65,13 +65,17 @@ fn identical_rock_seeds_write_identical_glb() {
 }
 
 #[test]
-fn malformed_rock_styles_are_rejected() {
+fn invalid_nature_settings_are_rejected() {
     for gens in [
         r#"{"kind":"rock","style":"pine"}"#,
         r#"{"kind":"rock","style":"Fractured"}"#,
         r#"{"kind":"rock","style":""}"#,
         r#"{"kind":"rock","style":3}"#,
         r#"{"kind":"tree","style":"river"}"#,
+        r#"{"kind":"tree","style":"pine","trunk_bend":1.2}"#,
+        r#"{"kind":"tree","style":"broadleaf","branch_bend":-0.2}"#,
+        r#"{"kind":"tree","style":"shrub","branch_bend":0.5}"#,
+        r#"{"kind":"grass","style":"pine"}"#,
     ] {
         let out = run_cli(
             &["submit", "--standalone", "--json", "-"],
@@ -84,10 +88,41 @@ fn malformed_rock_styles_are_rejected() {
             !out.status.success(),
             "accepted malformed generator {gens}: {text}"
         );
-        // A non-string style fails JSON typing with a generic message, so only check named-style errors.
-        assert!(
-            !gens.contains(r#""style":""#) || text.contains("style"),
-            "error for {gens} does not name the style: {text}"
-        );
+        if gens.contains("trunk_bend") {
+            assert!(text.contains("trunk_bend"), "{text}");
+        } else if gens.contains("branch_bend") {
+            assert!(text.contains("bend"), "{text}");
+        } else if gens.contains(r#""style":""#) {
+            assert!(
+                text.contains("style"),
+                "error for {gens} does not name the style: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn meadow_and_wild_share_one_blade_texture_set() {
+    let tmp = TempDir::new("nature_grass");
+    let grass = r#"{"kind":"grass","style":"meadow","seed":36},{"kind":"grass","style":"wild","seed":17,"at":[1,0,0]}"#;
+    let response = run_cli_checked(tmp.path(), None, &job("grass.glb", grass));
+    let result = response.get("result");
+    for i in 0..2 {
+        assert!((-0.05..=0.0).contains(&min_y(result, i)));
+    }
+    assert_eq!(
+        result.get("photo_materials").get("image_count").as_f64(),
+        3.
+    );
+    let glb = fs::read(tmp.path().join("grass.glb")).unwrap();
+    for map in [
+        "blade_0",
+        "blade_1",
+        "blade_2",
+        "baseColorTexture",
+        "normalTexture",
+        "metallicRoughnessTexture",
+    ] {
+        assert!(glb.windows(map.len()).any(|w| w == map.as_bytes()));
     }
 }

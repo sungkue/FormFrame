@@ -40,6 +40,28 @@ def check(path):
             assert np.linalg.norm(portrait['pos']) > np.linalg.norm(cam['pos'])
 
 
+def check_instances(path):
+    # Local trunk offset +X, quarter turn about Y with scale and translation.
+    v = np.zeros((6, 11), '<f4')
+    v[:, :3] = [(98,0,-2),(102,0,-2),(100,0,2),(0,0,0),(1,0,0),(0,1,0)]
+    faces = np.array([[0,1,2,0],[3,4,5,1]], '<u4')
+    m = np.array([[0,0,2,100],[0,3,0,0],[-2,0,0,0],[0,0,0,1]], '<f4')
+    header = struct.pack('<5I', 0x32544646, 6, 2, 2, 1)
+    data = header + v.tobytes() + faces.tobytes() + bytes(96) + struct.pack('<III',1,1,0)
+    data += struct.pack('<4I',1,1,1,2) + m.T.tobytes()
+    m[0,3] = 102
+    data += m.T.tobytes()
+    path.write_bytes(data)
+    bounds = scene_bounds(path)
+    assert np.allclose(bounds, [[98.16,0,-2],[102,3,1.84]]), bounds
+    cam = auto_camera(path, bounds, 960, 540, False)
+    assert np.allclose(cam['target'], [100,1.5,0]), cam
+    for bad in (data[:-1], data+bytes(1), data[:-4]+struct.pack('<f',float('nan'))):
+        path.write_bytes(bad)
+        with np.testing.assert_raises(ValueError):
+            scene_bounds(path)
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         check(Path(tmp) / 'scene')
+        check_instances(Path(tmp) / 'scene')

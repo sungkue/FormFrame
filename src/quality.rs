@@ -610,10 +610,14 @@ fn worse(a: &'static str, b: &str) -> &'static str {
     }
 }
 
+mod analyzers;
 mod diagnostics;
+mod exemptions;
 mod score_input;
 mod score_report;
 mod score_scan;
+
+pub(crate) use exemptions::QaExemptions;
 
 pub fn score(m: &Model, j: &J) -> R<J> {
     score_impl(m, j, &load_model, false)
@@ -649,6 +653,17 @@ fn score_impl(
     let s = score_input::Setup::read(m, j)?;
     let mut gate_acc = GateAccum::default();
     let mut metrics = score_scan::Metrics::default();
+    let (scan, dyn_out) =
+        analyzers::analyze_pose_and_arc_kinematics(m, j, &s, &mut gate_acc, &mut metrics)?;
+    let geo = analyzers::analyze_bvh_and_apparel_penetration(
+        m,
+        j,
+        &s,
+        &scan.worlds,
+        load,
+        &mut gate_acc,
+        &mut metrics,
+    )?;
     let score_scan::PoseScan {
         worlds,
         feet,
@@ -658,36 +673,21 @@ fn score_impl(
         event_peak,
         fidelity,
         silhouette,
-    } = score_scan::scan_poses(m, &s, &mut gate_acc, &mut metrics)?;
-    let geo = score_scan::scan_geometry(m, j, &s, &worlds, load, &mut gate_acc, &mut metrics)?;
+    } = scan;
     let diag = diagnostics::evaluate(m, j, &s, &worlds, load)?;
 
     let worst_limit = limits.worst;
     let mut detail = score_report::contact_detail(&s, &feet, limits);
     detail["frame_jumps"] = diag.frame_jumps;
-    score_report::timing_detail(&s, &event_speed, &event_peak, &mut detail, &mut metrics)?;
-    let score_scan::FidelityRows {
-        sums,
-        peak_bones,
-        worst,
-    } = fidelity;
-    if s.fidelity.is_some() {
-        score_report::fidelity_detail(worst, &sums, &mut detail, &metrics);
-    }
-    if let Some(r) = &s.silhouette {
-        score_report::silhouette_detail(
-            r,
-            silhouette,
-            s.n,
-            s.frame_parts,
-            &mut detail,
-            &mut metrics,
-        )?;
-    }
-    // kinetics reads its detection limits from the request `thresholds` (same defaults as the
-    // bundled table) and returns a patch only for a key the request names
-    let dyn_out = crate::dynamics::analyze(m, j, &s.cfg, &worlds, s.fps, &s.dyn_markers)?;
-    score_report::kinetic_peaks(&dyn_out.kinetics, &mut metrics);
+    let peak_bones = analyzers::analyze_reference_and_silhouette_iou(
+        &s,
+        &event_speed,
+        &event_peak,
+        fidelity,
+        silhouette,
+        &mut detail,
+        &mut metrics,
+    )?;
     let (mut status, results, mut patches) = rate_metrics(
         j,
         &s,
@@ -705,7 +705,7 @@ fn score_impl(
         &geo.mesh_pen_aggs,
         &geo.grip_summaries,
         &geo.grip_specs,
-        s.allow_penetration,
+        s.exemptions.allow_penetration,
         &mut gate_issues,
     );
     score_report::motion_issues(
@@ -775,6 +775,14 @@ fn score_impl(
             score_report::framing_issues(f, &mut gate_issues);
         }
         gate_issues.extend(hook_issues);
+        let mut active_metrics: Vec<String> = results
+            .obj()
+            .into_iter()
+            .flat_map(|map| map.iter())
+            .filter(|(_, v)| matches!(v["status"].s(), Ok("warn" | "fail")))
+            .map(|(k, _)| k.clone())
+            .collect();
+        active_metrics.extend(gate_issues.iter().map(|i| i.metric.clone()));
         let mut report = crate::gate::build_gate_report(
             status,
             [0, s.n.saturating_sub(1)],
@@ -801,6 +809,12 @@ fn score_impl(
         }
         if let Some(cc) = diag.cloth_checks {
             report["cloth_checks"] = arr(cc);
+        }
+        if let Some(aff) = pack_quality_affordances(&active_metrics) {
+            let aff_len = format!(r#","affordances":{}"#, aff.dump()).len();
+            if report.dump().len() + aff_len + 360 <= 1_800 {
+                report["affordances"] = aff;
+            }
         }
         return Ok(report);
     }
@@ -851,7 +865,71 @@ fn score_impl(
     if let Some(cc) = diag.cloth_checks {
         out["cloth_checks"] = arr(cc);
     }
+    let mut active_metrics: Vec<String> = out["metrics"]
+        .obj()
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .filter(|(_, v)| matches!(v["status"].s(), Ok("warn" | "fail")))
+        .map(|(k, _)| k.clone())
+        .collect();
+    active_metrics.extend(gate_issues.iter().map(|i| i.metric.clone()));
+    if out["framing_qa"] != J::Null {
+        let fq = &out["framing_qa"];
+        if fq["out_of_frame_spans"].list().is_ok_and(|a| !a.is_empty()) {
+            active_metrics.push("out_of_frame_pct".to_owned());
+        }
+        if fq["mesh_penetration_spans"]
+            .list()
+            .is_ok_and(|a| !a.is_empty())
+        {
+            active_metrics.push("camera_penetration_cm".to_owned());
+        }
+        if fq["line_of_action_violations"]
+            .list()
+            .is_ok_and(|a| !a.is_empty())
+        {
+            active_metrics.push("line_of_action_180".to_owned());
+        }
+    }
+    if let Some(aff) = pack_quality_affordances(&active_metrics) {
+        out["affordances"] = aff;
+    }
     Ok(out)
+}
+
+fn pack_quality_affordances(metrics: &[String]) -> Option<J> {
+    let mut cands = Vec::new();
+    for m in metrics {
+        match m.as_str() {
+            "popping" | "jitter_m_s2" => {
+                cands.push("clip-edit.smooth_spans");
+                cands.push("shot:@time_warp_hitstop");
+            }
+            "foot_slide_cm" | "floor_penetration_cm" | "floating" | "com_drift" => {
+                cands.push("contact-detect");
+                cands.push("clip-edit.deltas");
+            }
+            "apparel_penetration_cm" | "mesh_penetration_cm" => {
+                cands.push("shot.cloth_sway");
+                cands.push("assemble.weight_transfer");
+            }
+            "joint_limit_excess_deg" | "bone_length_change_pct" => {
+                cands.push("retarget.clamp_limits");
+                cands.push("clip-edit:@keyposes_ik");
+            }
+            "out_of_frame_pct"
+            | "camera_penetration_cm"
+            | "camera_clearance_cm"
+            | "line_of_action_180" => {
+                cands.push("shot:@camera_rig");
+            }
+            s if s.starts_with("grip_") => {
+                cands.push("clip-edit.reach_ik");
+            }
+            _ => {}
+        }
+    }
+    crate::spec::capability::pack_affordances(&cands)
 }
 pub fn diff(m: &Model, j: &J) -> R<J> {
     let cs = j["clips"].items()?;
@@ -1256,8 +1334,8 @@ fn rate_metrics(
             obj([("value", J::Null)])
         };
         let waived = match name {
-            "fall" | "com_drift" if s.allow_fall => Some("allow_fall"),
-            "mesh_penetration_cm" if s.allow_penetration => Some("allow_penetration"),
+            "fall" | "com_drift" if s.exemptions.allow_fall => Some("allow_fall"),
+            "mesh_penetration_cm" if s.exemptions.allow_penetration => Some("allow_penetration"),
             _ => None,
         };
         let status = if name == "tell_hold_frames" && cfg["tell_frames"].u().ok() == Some(0) {

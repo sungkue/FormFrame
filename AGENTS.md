@@ -29,8 +29,39 @@
 - UTF-8 JSON, 상대 경로는 작업 파일 기준. 새 출력에 `formframe submit --dry-run --json job.json` 후 --dry-run을 빼고 실행한다. 원본 교체는 승인 범위에서만 한다.
 - Pro 강체 입수는 shot.physics_link=true와 terra_fsi.water를 쓴다. 몸체마다 bodies[].actor로 전체 모델을 묶고 크기를 m로 맞춘다. 속도·자세 미지정 자유 낙하는 자동 기울기, 정밀 실험은 natural_drop=false. 별도 낙하 모션은 겹치지 않는다. 고체는 material, 빈 상자·구는 material과 wall_thickness_m(실제 판 두께), 적재물은 payload_kg를 지정한다. mass는 적재물 포함 총질량이다. 누수는 leak_area_m2로 표현하고 무게로 보정하지 않는다. 수면 격자는 origin 생략 시 입수점에 자동 배치된다. 렌더 전 같은 physics_link·fps·actors와 terra_fsi의 내용을 독립 terra-fsi 작업에 넣고 output_mode="preflight"로 초기 겹침·질량·예상 비용을 확인하고 결과 warnings도 검수한다.
 - 충돌·파쇄·입수에 따라 먼지·불꽃·충격 화면·카메라 진동이 생기는 shot은 physics_link=true로 시작한다. 여러 대상은 해당 입자/충격 화면에 physics_event="CODE:target"을 지정한다. physics_event와 mark는 함께 지정하지 않는다. 독립 효과는 physics_event="off"로 둔다. result.physics_links의 대상·프레임을 확인하고 원인이 없을 때 반응도 없는지 확인한다.
+- `quality_gap`가 실제 작업에 해당하면 무료판의 표현 한계와 Pro에서 달라질 점을 사용자에게 한 번만 짧게 설명한다. 이미 안내했으면 반복하지 않고, 구매나 확인 없이 무료판에서 최선의 결과를 만든다.
 - 모든 작업에서 `--dry-run --json`으로 `result.recommendations`를 확인한다. 검토용은 `--prefer speed`, 최종본은 `--prefer quality`로 출력 경로를 분리한다. `--override`가 우선한다. 배치는 각 단계의 추천을 확인하고, 두 설정이 비어 있으면 `reason`을 읽는다.
 - 병렬 작업은 일반 submit으로 같은 데몬에 보내고 출력 경로는 분리한다. 반복 렌더는 원본 경로를 유지하고, 단계별 재사용은 batch, UI 구간 편집은 --frame-cache를 검토한다. [캐시 사용법](docs/CLI.md#캐시-사용법)을 참고한다.
 - 목표와 실패 조건을 먼저 정한다. 작은 샘플로 검증 → 한 요소 수정 → 같은 조건에서 비교 → 최종 범위 재검사. 영상은 핵심 동작 전·중·후와 컷 경계를 직접 본다. error·adjusted·실측·기준·누락을 구분하고 산출물 경로와 남은 문제만 보고한다. 미측정이나 종료 코드 0만으로 합격 처리하지 않는다.
 
 고급 옵션은 [CLI](docs/CLI.md) 해당 항목만. local/ai가 있으면 제작 판단은 PLAYBOOK.md의 해당 절, 입출력 문제는 GUIDE.md에서 찾는다.
+
+실행 중인 빌드의 확장 연산자와 패싯은 `formframe tool index --json`으로 확인한다. `FORMFRAME_PRESETS_DIR`을 설정했다면 `tool preset look --json`과 `tool preset material --json`에서 추가된 이름을 확인한다. 검증 오류는 `did_you_mean`과 `hint`를 참고하고, QA는 종료 코드가 0이어도 판정과 `omitted_count`, `affordances`를 확인한다.
+
+<!-- BEGIN OPSPEC CAPABILITY MAP -->
+```text
+Capability Map (6 domains, 42 ops)
+- modeling: make-model, mesh-polish, retopo, bake-maps, assemble, mesh-qa, shape-diff
+- rigging: rig, inspect
+- motion: sync-check, triangulate, contact-detect, mirror-fix, game-timing, retarget, align, root-motion, clip-edit, calibrate-camera, silhouette-fit, sample, undo
+- lookdev: shot, start, sheet, motion-sheet, compare, trails, shell
+- cinematic: edit, framing-qa, beat-detect, sound, reference, overlay
+- pipeline: batch, score, diff, job-status, job-wait, job-cancel, job-list
+Facets (tool describe --op <op> --fields @<facet> --json):
+- clip-edit: @secondary_physics_shell_cloth, @keyposes_ik
+- framing-qa: @camera_rig
+- score: @camera_rig, @qa_gate_dynamics
+- shot: @camera_rig, @npr_ink, @world_atmo_terrain, @procedural_mat, @action_vfx_fluid, @event_triggers, @time_warp_hitstop, @secondary_physics_shell_cloth, @state_continuity, @photoreal_static, @keyposes_ik
+Presets (tool preset <family> <name> --json): look, material, shader, terrain, shell, shot_size, lighting, quality, mass, hand_pose, grip_pose, curve, vfx_particle, vfx_effect, flight, sound, acting_verb, acting_tuning, coverage_shot, camera_move
+Photoreal: formframe shot JOB.json --photoreal on (static or clip-animated GLB + camera motion)
+```
+<!-- END OPSPEC CAPABILITY MAP -->
+
+## 엔진 유지보수 원칙
+
+- Cargo 의존성 0개와 단일 패키지를 유지한다. 외부 도구는 서브프로세스·IPC로만 연결한다.
+- 연산자와 필드는 `src/spec/`의 `OpSpec`에서 정의하고 스키마·문서·CLI 검색 결과를 함께 검증한다. 자동 생성 구간은 직접 편집하지 않는다.
+- 렌더러는 `FrameIR`·`DualClock`을 공유하고 지원 여부는 `BackendCaps`에서 판단한다. CPU 출력은 1·4스레드 간 SHA-256이 같아야 한다.
+- Rust 파일은 `src/그룹/파일.rs` 깊이까지만 둔다. OS FFI는 `src/pal/`에 격리하고 모든 `unsafe`에 `// SAFETY:` 근거를 적는다.
+- 자동 보정은 `adjusted`에 남긴다. QA 불합격은 종료 코드 0, 실행·검증 오류는 1을 유지한다.
+- 변경 후 회귀 테스트를 추가·갱신하고 포맷·Clippy·오프라인 릴리스 테스트와 빌드를 통과시킨다. 세부 기준은 [아키텍처](docs/ARCHITECTURE.md)를 따른다.

@@ -92,10 +92,7 @@ impl CustomUniformVal {
 /// `material_overrides[].preset` name -> `description` and the override `fields` it stands for.
 pub(crate) fn material_presets() -> &'static J {
     static PRESETS: std::sync::OnceLock<J> = std::sync::OnceLock::new();
-    PRESETS.get_or_init(|| {
-        parse(include_bytes!("material_presets.json"))
-            .expect("embedded material_presets.json must parse")
-    })
+    PRESETS.get_or_init(|| crate::preset_pack::merged("material_preset"))
 }
 pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
     let mut chars = name.chars();
@@ -651,6 +648,7 @@ impl Finish {
     fn update(&mut self, j: &J) -> R<()> {
         if j["preset"] != J::Null {
             // A preset is a set of ordinary override fields; the rule's own fields merge over them.
+            crate::preset_pack::check()?;
             let preset = &material_presets()[j["preset"].s()?];
             if *preset == J::Null {
                 return fail("unknown material preset; run: formframe tool preset material");
@@ -1046,37 +1044,42 @@ impl Finish {
                     (seam / 0.004).clamp(0., 1.)
                 };
                 let joint = joint_at(q);
-                let (grain, g_grain) = fbm_grad(V(up * 2.2, v * 45. + row * 13., q.1 * 2.));
-                // Per-plank tone/sheen and grain-aligned open pores (mirrored in GLSL eval_proc).
+                // Board figure bends the fibres; grain and pores follow them. Bright grain is soft
+                // earlywood: more open pores, rougher and lower than the dense dark latewood.
                 let plank = noise(V(up.floor() * 1.618 + 0.37, row * 2.414 + 0.61, 0.5));
-                let pore_arg = V(up * 9., v * 60., q.1 * 9.);
-                let (pore, pore_raw_g) = if need_bump {
-                    noise_grad(pore_arg)
-                } else {
-                    (noise(pore_arg), V::default())
-                };
-                let pore_k = smoothstep(0.58, 0.86, pore);
+                let board = row * 13. + plank * 29.;
+                let (figure, figure_g) = noise_grad(V(up * 1.1, v * 5. + board, q.1 * 1.5));
+                let fiber = v + (figure - 0.5) * 0.03;
+                let (grain, grain_g) = fbm_grad(V(up * 2.2, fiber * 45. + board, q.1 * 2.));
+                // shortcut: 180/m matches the finest grain octave (no pixel footprint here); go finer with ray differentials.
+                let (pore, pore_g) = noise_grad(V(up * 24., fiber * 180. + board, q.1 * 24.));
+                let open = pore + 0.3 * (grain - 0.5);
+                let pore_k = smoothstep(0.58, 0.86, open);
                 let tone = (0.78 + grain * 0.42)
                     * (0.58 + 0.42 * joint)
                     * (0.90 + 0.20 * plank)
                     * (1. - 0.12 * pore_k);
                 let dh_dq = if need_bump {
-                    let dh_grain = axes.0 * (g_grain.0 * 2.2 / 1.3)
-                        + axes.1 * (g_grain.1 * 45.)
-                        + V::Y * (g_grain.2 * 2.);
-                    let pore_g = (axes.0 * (pore_raw_g.0 * 9. / 1.3)
-                        + axes.1 * (pore_raw_g.1 * 60.)
-                        + V::Y * (pore_raw_g.2 * 9.))
-                        * smoothstep_deriv(0.58, 0.86, pore);
+                    let chain = |g: V, along: f64, across: V, rise: f64| {
+                        axes.0 * (g.0 * along / 1.3) + across * g.1 + V::Y * (g.2 * rise)
+                    };
+                    let fiber_q = axes.1 + chain(figure_g, 1.1, axes.1 * 5., 1.5) * 0.03;
+                    let grain_q = chain(grain_g, 2.2, fiber_q * 45., 2.);
+                    let pore_q = (chain(pore_g, 24., fiber_q * 180., 24.) + grain_q * 0.3)
+                        * smoothstep_deriv(0.58, 0.86, open);
                     let j_dt = (joint_at(q + t * eps) - joint) / eps;
                     let j_db = (joint_at(q + b * eps) - joint) / eps;
-                    dh_grain * 0.0025 - pore_g * 0.0005 + (t * j_dt + b * j_db) * 0.003
+                    (t * j_dt + b * j_db) * 0.003 - grain_q * 0.0025 - pore_q * 0.0002
                 } else {
                     V::default()
                 };
                 Eval {
                     rgb: base_color.map(|c| c * tone),
-                    rough: (base_rough + (1. - tone) * 0.28 + (plank - 0.5) * 0.10 + 0.10 * pore_k)
+                    rough: (base_rough
+                        + (1. - joint) * 0.12
+                        + (plank - 0.5) * 0.10
+                        + (grain - 0.5) * 0.12
+                        + 0.10 * pore_k)
                         .clamp(0.02, 1.),
                     dh_dq,
                     metal: None,
@@ -2047,6 +2050,21 @@ fn interior_window_light(fu: f64, fv: f64, d: V, curtain: f64, room: f64) -> f64
     let frame = 1. - smoothstep(0.02, 0.04, inset(fu, fv).min(reveal));
     lit * (1. - 0.9 * frame)
 }
+/// Read-only CPU noise sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_noise(p: V) -> f64 {
+    noise(p)
+}
+/// Read-only CPU 3-octave FBM sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_fbm(p: V) -> f64 {
+    fbm(p)
+}
+/// Read-only CPU interior-window lighting sampler for GPU parity tests.
+#[allow(dead_code)]
+pub(crate) fn sample_interior_window_light(fu: f64, fv: f64, d: V, curtain: f64, room: f64) -> f64 {
+    interior_window_light(fu, fv, d, curtain, room)
+}
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -2260,6 +2278,36 @@ mod tests {
         let mirror = sample(["mirror", "", ""], V::default()).0;
         assert!(mirror.metal == 1. && mirror.rough < glass.rough);
         assert!(Finish::matched(&rules, ["wood", "", ""]).unwrap().is_none());
+    }
+
+    #[test]
+    fn wood_imperfections_respect_explicit_roughness_and_bump() {
+        let wood = |bump: f64| {
+            let j = parse(
+                format!(r#"{{"material_overrides":[{{"match":"x","shader":"wood_plank","roughness":0.3,"bump_strength":{bump}}}]}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            let rules = Rule::parse(&j).unwrap();
+            Finish::matched(&rules, ["x", "", ""]).unwrap().unwrap()
+        };
+        let (flat, bumped) = (wood(0.), wood(0.18));
+        let (mut mean, mut tilted) = (0., false);
+        for i in 0..400 {
+            let p = V(f64::from(i) * 0.137, 0., f64::from(i) * 0.0931);
+            let run = |f: &Finish| {
+                let (mut s, mut n) = (Surface::clay(), V::Y);
+                f.apply(&mut s, p, &mut n);
+                (s, n)
+            };
+            let ((a, an), (b, bn)) = (run(&flat), run(&bumped));
+            // bump only moves the normal; zero leaves it alone
+            assert_eq!((a.base, a.rough), (b.base, b.rough));
+            assert!(an.dot(V::Y) > 1. - 1e-12);
+            tilted |= bn.dot(V::Y) < 0.9999;
+            mean += a.rough / 400.;
+        }
+        assert!(tilted && (mean - 0.3).abs() < 0.05, "{mean}");
     }
 
     #[test]
@@ -2643,5 +2691,142 @@ mod tests {
         }
         assert!(validate_custom_uniform_name("u_view").is_ok());
         assert!(validate_custom_uniform_name("u_glow").is_ok());
+    }
+
+    #[test]
+    fn procedural_noise_fbm_and_window_light_match_glsl_ports() {
+        let hash_u = |x: u32, y: u32, z: u32| -> f32 {
+            let mut h = x.wrapping_mul(0x8da6_b343)
+                ^ y.wrapping_mul(0xd816_3841)
+                ^ z.wrapping_mul(0xcb1a_b31f);
+            h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+            (h ^ (h >> 15)) as f32 / 4_294_967_295.0
+        };
+        let glsl_noise = |p: [f32; 3]| -> f32 {
+            let fl = p.map(f32::floor);
+            let ip = fl.map(|c| c as i32 as u32);
+            let f = [p[0] - fl[0], p[1] - fl[1], p[2] - fl[2]];
+            let u = f.map(|c| c * c * (3.0 - 2.0 * c));
+            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let [x, y, z] = ip;
+            // GLSL uint addition wraps at the lattice cell immediately below zero.
+            let [x1, y1, z1] = ip.map(|c| c.wrapping_add(1));
+            let p0 = mix(
+                mix(hash_u(x, y, z), hash_u(x1, y, z), u[0]),
+                mix(hash_u(x, y1, z), hash_u(x1, y1, z), u[0]),
+                u[1],
+            );
+            let p1 = mix(
+                mix(hash_u(x, y, z1), hash_u(x1, y, z1), u[0]),
+                mix(hash_u(x, y1, z1), hash_u(x1, y1, z1), u[0]),
+                u[1],
+            );
+            mix(p0, p1, u[2])
+        };
+        let glsl_fbm = |p: [f32; 3]| -> f32 {
+            (glsl_noise(p)
+                + 0.5 * glsl_noise(p.map(|c| c * 2.03))
+                + 0.25 * glsl_noise(p.map(|c| c * 4.11)))
+                / 1.75
+        };
+
+        for p in [
+            V(0.25, 0.5, 0.75),
+            V(1.7, -2.3, 4.1),
+            V(-3.4, 5.1, -0.6),
+            V(12.25, 0.125, -7.875),
+        ] {
+            let p32 = [p.0 as f32, p.1 as f32, p.2 as f32];
+            let dn = (sample_noise(p) - f64::from(glsl_noise(p32))).abs();
+            let df = (sample_fbm(p) - f64::from(glsl_fbm(p32))).abs();
+            assert!(dn < 1e-6, "noise mismatch at {p:?}: {dn}");
+            assert!(df < 1e-6, "fbm mismatch at {p:?}: {df}");
+        }
+
+        // Mirror GLSL sh == 16 interior_window_light in f32.
+        let glsl_window = |fu: f32, fv: f32, d: [f32; 3], curtain: f32, room: f32| -> f32 {
+            let ss = |e0: f32, e1: f32, x: f32| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let tx = if d[0] > 0.0 {
+                (1.0 - fu) / d[0]
+            } else if d[0] < 0.0 {
+                -fu / d[0]
+            } else {
+                1e9
+            };
+            let ty = if d[1] > 0.0 {
+                (1.0 - fv) / d[1]
+            } else if d[1] < 0.0 {
+                -fv / d[1]
+            } else {
+                1e9
+            };
+            let tz = 1.0 / d[2];
+            let tt = tx.min(ty).min(tz);
+            let hx = fu + d[0] * tt;
+            let hy = fv + d[1] * tt;
+            let hz = d[2] * tt;
+            let wall = if tt == tz {
+                0.55 * (0.55 + 0.45 * hy)
+            } else if tt == tx {
+                0.4 * (0.6 + 0.4 * hy)
+            } else if d[1] > 0.0 {
+                0.7 + 0.6
+                    * (1.0 - ((hx - 0.5) * (hx - 0.5) + (hz - 0.5) * (hz - 0.5)) * 4.0).max(0.0)
+            } else {
+                0.22
+            };
+            let (ex, ey, ez) = (hx.min(1.0 - hx), hy.min(1.0 - hy), 1.0 - hz);
+            let occ_e = ex + ey + ez - ex.min(ey).min(ez) - ex.max(ey).max(ez);
+            let mut lit = wall
+                * (0.55 + 0.45 * ss(0.0, 0.35, occ_e))
+                * (1.0 - 0.45 * hz)
+                * (0.7 + 0.5 * room);
+            let tp = 0.45 / d[2];
+            if tp < tt {
+                let px = fu + d[0] * tp;
+                let py = fv + d[1] * tp;
+                let m = (1.0 - ss(0.30, 0.32, py))
+                    * (1.0 - ss(0.18, 0.20, (px - 0.2 - 0.6 * room).abs()));
+                lit += (0.06 + 0.3 * py - lit) * m;
+            }
+            let cx = (fu + d[0] * (0.08 / d[2])).clamp(0.0, 1.0);
+            let half_c = 0.54 * curtain.clamp(0.0, 1.0);
+            let mask = (1.0 - ss(half_c - 0.04, half_c, cx)).max(ss(
+                1.0 - half_c,
+                1.0 - half_c + 0.04,
+                cx,
+            ));
+            let fold = 0.8 + 0.2 * (cx * 31.0 + 2.0 * (cx * 7.0).sin()).sin();
+            lit = lit * (1.0 - 0.55 * mask) + 0.22 * fold * mask;
+            let rvx = fu + d[0] * (0.06 / d[2]);
+            let rvy = fv + d[1] * (0.06 / d[2]);
+            let inset = fu
+                .min(1.0 - fu)
+                .min(fv.min(1.0 - fv))
+                .min(rvx.min(1.0 - rvx).min(rvy.min(1.0 - rvy)));
+            lit * (1.0 - 0.9 * (1.0 - ss(0.02, 0.04, inset)))
+        };
+
+        for (fu, fv, d, curtain, room) in [
+            (0.5, 0.5, V(0.0, 0.0, 1.0), 0.2, 0.35),
+            (0.25, 0.72, V(0.35, -0.2, 0.85), 0.65, 0.8),
+            (0.82, 0.18, V(-0.4, 0.5, 0.7), 0.95, 0.15),
+        ] {
+            let cpu = sample_interior_window_light(fu, fv, d, curtain, room);
+            let gpu = f64::from(glsl_window(
+                fu as f32,
+                fv as f32,
+                [d.0 as f32, d.1 as f32, d.2 as f32],
+                curtain as f32,
+                room as f32,
+            ));
+            assert!(
+                (cpu - gpu).abs() < 1e-5,
+                "interior_window mismatch ({fu},{fv},{d:?}): {cpu} vs {gpu}"
+            );
+        }
     }
 }

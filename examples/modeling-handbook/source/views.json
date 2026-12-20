@@ -1,0 +1,317 @@
+[
+  {
+    "name": "sangun",
+    "view": "hero",
+    "w": 1728,
+    "h": 1152,
+    "camera": {
+      "pos": [
+        -3.65,
+        1.64,
+        2.78
+      ],
+      "target": [
+        0,
+        0.922,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.19
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "sangun",
+    "view": "detail",
+    "w": 1280,
+    "h": 960,
+    "camera": {
+      "pos": [
+        -0.39,
+        0.88,
+        3
+      ],
+      "target": [
+        0,
+        0.75,
+        1
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.79
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "yi",
+    "view": "hero",
+    "w": 1120,
+    "h": 1720,
+    "camera": {
+      "pos": [
+        1.34,
+        1.35,
+        5
+      ],
+      "target": [
+        0,
+        1.05,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.29
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "yi",
+    "view": "detail",
+    "w": 1180,
+    "h": 1320,
+    "camera": {
+      "pos": [
+        -0.56,
+        1.73,
+        2.35
+      ],
+      "target": [
+        0,
+        1.71,
+        0.04
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.634
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "sangun",
+    "view": "front",
+    "w": 800,
+    "h": 980,
+    "camera": {
+      "pos": [
+        0,
+        0.921,
+        5
+      ],
+      "target": [
+        0,
+        0.921,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.05
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "sangun",
+    "view": "side",
+    "w": 1260,
+    "h": 920,
+    "camera": {
+      "pos": [
+        -5,
+        0.921,
+        0
+      ],
+      "target": [
+        0,
+        0.921,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.15
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "sangun",
+    "view": "back",
+    "w": 800,
+    "h": 980,
+    "camera": {
+      "pos": [
+        0,
+        0.921,
+        -5
+      ],
+      "target": [
+        0,
+        0.921,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.05
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "yi",
+    "view": "front",
+    "w": 720,
+    "h": 1080,
+    "camera": {
+      "pos": [
+        0,
+        1.05,
+        5
+      ],
+      "target": [
+        0,
+        1.05,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.22
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "yi",
+    "view": "side",
+    "w": 720,
+    "h": 1080,
+    "camera": {
+      "pos": [
+        5,
+        1.05,
+        0
+      ],
+      "target": [
+        0,
+        1.05,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.22
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "yi",
+    "view": "back",
+    "w": 720,
+    "h": 1080,
+    "camera": {
+      "pos": [
+        0,
+        1.05,
+        -5
+      ],
+      "target": [
+        0,
+        1.05,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 2.22
+    },
+    "ssaa": 1
+  },
+  {
+    "name": "teapot",
+    "view": "hero",
+    "w": 1120,
+    "h": 1120,
+    "camera": {
+      "pos": [
+        0.65,
+        0.43,
+        0.85
+      ],
+      "target": [
+        0.006,
+        0.15,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.4
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "teapot",
+    "view": "front",
+    "w": 1120,
+    "h": 1120,
+    "camera": {
+      "pos": [
+        0,
+        0.15,
+        1
+      ],
+      "target": [
+        0,
+        0.15,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.4
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "teapot",
+    "view": "side",
+    "w": 1120,
+    "h": 1120,
+    "camera": {
+      "pos": [
+        1,
+        0.15,
+        0
+      ],
+      "target": [
+        0,
+        0.15,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.4
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "teapot",
+    "view": "back",
+    "w": 1120,
+    "h": 1120,
+    "camera": {
+      "pos": [
+        0,
+        0.15,
+        -1
+      ],
+      "target": [
+        0,
+        0.15,
+        0
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.4
+    },
+    "ssaa": 2
+  },
+  {
+    "name": "teapot",
+    "view": "detail",
+    "w": 1120,
+    "h": 1120,
+    "camera": {
+      "pos": [
+        0,
+        0.147,
+        0.7
+      ],
+      "target": [
+        0,
+        0.133,
+        0.08
+      ],
+      "projection": "ortho",
+      "ortho_scale": 0.101
+    },
+    "ssaa": 2
+  }
+]

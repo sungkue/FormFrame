@@ -219,6 +219,9 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
             })
             .collect::<R<_>>()?
     };
+    if bones.is_empty() && summary.as_ref().is_some_and(|c| c.ground.is_none()) {
+        return fail("sample.bones: summary needs at least one bone to infer contact.ground_y");
+    }
     let motion = match &actor {
         Some(a) => {
             let mut tl = Timeline::new(a, m).map_err(|e| format!("sample.actor: {e}"))?;
@@ -262,7 +265,7 @@ pub(crate) fn run(m: &Model, j: &J) -> R<J> {
         let pos: Vec<V> = bones.iter().map(|&(_, id)| place.pt(w[id].1)).collect();
         // central difference over one frame, one-sided at the clip ends
         let vel: Vec<V> = if need_vel {
-            let (t0, t1) = ((t - half).max(0.), (t + half).min(duration.max(t)));
+            let (t0, t1) = ((t - half).clamp(0., duration), (t + half).min(duration));
             let ((w0, p0), (w1, p1)) = (motion.at(m, t0), motion.at(m, t1));
             bones
                 .iter()
@@ -355,8 +358,14 @@ fn legacy(m: &Model, clip: &Clip, bones: &[(String, usize)], frames: &[usize], f
 fn ypr(body: &Body, [f, r, u]: [V; 3]) -> [f64; 3] {
     let (front, up) = (body.frame.front, body.frame.up);
     let left = -body.frame.right;
+    let (x, z) = (f.dot(left), f.dot(front));
+    if x.abs().max(z.abs()) < 1e-12 {
+        // At either pole only the combined yaw and roll is observable.
+        let yaw = r.dot(front).atan2(r.dot(body.frame.right));
+        return [yaw.to_degrees(), 90. * f.dot(up).signum(), 0.];
+    }
     [
-        f.dot(left).atan2(f.dot(front)),
+        x.atan2(z),
         f.dot(up).clamp(-1., 1.).asin(),
         (-r.dot(up)).atan2(u.dot(up)),
     ]
@@ -488,6 +497,18 @@ mod tests {
         assert!(close(turned(V::Y, 30., &body), [30., 0., 0.]));
         assert!(close(turned(V(-1., 0., 0.), 20., &body), [0., 20., 0.]));
         assert!(close(turned(V(0., 0., 1.), 10., &body), [0., 0., 10.]));
+    }
+
+    #[test]
+    fn ypr_preserves_the_combined_turn_at_both_poles() {
+        let body = frame_body();
+        let fr = &body.frame;
+        for pitch in [-90_f64, 90.] {
+            let q =
+                Q::from_euler_zyx_deg(V(-pitch, 30., 0.)) * Q::from_euler_zyx_deg(V(0., 0., 10.));
+            let angles = ypr(&body, [q.rot(fr.front), q.rot(fr.right), q.rot(fr.up)]);
+            assert!(close(angles, [30. + pitch.signum() * 10., pitch, 0.]));
+        }
     }
 
     #[test]

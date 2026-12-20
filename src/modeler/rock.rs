@@ -1,6 +1,7 @@
 //! Procedural boulder: a soft-max of seeded fracture planes (convex SDF) plus ridge/erosion/strata
 //! detail, sampled radially on a lat-long sphere so the mesh is always closed and star-shaped.
 //! Grid vertices slide onto nearby fracture edges and bedding planes so a coarse mesh keeps them.
+//! Edges carry irregular chips sized to the grid, which break up the silhouette at no extra cost.
 use super::RawMesh;
 use crate::V;
 use std::f64::consts::{PI, TAU};
@@ -70,6 +71,28 @@ struct Scour {
     depth: f64,
 }
 
+/// Irregular bites along fracture edges. Waves run over the ray direction and lengths are in grid
+/// cells, so the wear scales with the rock and the mesh can always resolve it.
+struct Chips {
+    waves: [(V, f64); 2],
+}
+
+impl Chips {
+    /// Coarsest angular grid spacing.
+    const CELL: f64 = TAU / SEGS as f64;
+    const DEPTH: f64 = 0.25;
+    const WIDTH: f64 = 0.4;
+
+    /// Removed depth at `p`, where `gap` is how far the second-highest face lies below the highest.
+    fn erosion(&self, p: V, gap: f64) -> f64 {
+        let cell = Self::CELL * p.len();
+        let dir = p.unit();
+        let [a, b] = self.waves.map(|(k, phase)| (k.dot(dir) + phase).sin());
+        let bite = (0.5 + 0.25 * (a + b)).powi(2);
+        Self::DEPTH * cell * bite * (-(gap / (Self::WIDTH * cell)).powi(2)).exp()
+    }
+}
+
 struct Field {
     planes: Vec<(V, f64)>,
     /// Broken-out corner: the region beyond both planes is removed. Neither half-space contains
@@ -82,6 +105,7 @@ struct Field {
     waves: Vec<Wave>,
     strata: Option<Strata>,
     base: f64,
+    chips: Option<Chips>,
 }
 
 impl Field {
@@ -101,10 +125,24 @@ impl Field {
             .sum();
         // Hard max with the ground plane keeps the whole contact face exactly flat.
         let mut poly = (m + k * sum.ln()).max(-p.1 - self.base);
-        if let Some([(n, a), (o, b)]) = self.notch {
-            poly = poly.max((n.dot(p) - a).min(o.dot(p) - b));
+        let notch = self
+            .notch
+            .map(|[(n, a), (o, b)]| (n.dot(p) - a).min(o.dot(p) - b));
+        if let Some(h) = notch {
+            poly = poly.max(h);
         }
         let mut detail = 0.;
+        if let Some(chips) = &self.chips {
+            let (top, next) = self
+                .planes
+                .iter()
+                .map(|(n, d)| n.dot(p) - d)
+                .chain(notch)
+                .fold((f64::MIN, f64::MIN), |(top, next), h| {
+                    (top.max(h), next.max(h.min(top)))
+                });
+            detail += chips.erosion(p, top - next);
+        }
         for w in &self.waves {
             let x = (w.k.dot(p) + w.phase).sin();
             // Ridged term subtracts (adds material) along sharp crests.
@@ -331,6 +369,13 @@ pub(super) fn build(seed: u32, style: &str) -> RawMesh {
         waves,
         strata,
         base,
+        // Drawn last so each seed keeps its body shape. Water-worn rock has no crisp edges to chip.
+        chips: (!river).then(|| Chips {
+            waves: std::array::from_fn(|_| {
+                let wavelength = rng.r(2.2, 3.5) * Chips::CELL;
+                (rng.dir() * (TAU / wavelength), rng.r(0., TAU))
+            }),
+        }),
     };
 
     // (direction, shorter grid spacing there); the poles never slide.
@@ -385,6 +430,8 @@ pub(super) fn build(seed: u32, style: &str) -> RawMesh {
     }
 }
 
+pub(super) const STYLES: &[&str] = &["fractured", "river", "layered"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +471,41 @@ mod tests {
             waves: Vec::new(),
             strata: None,
             base: 1.,
+            chips: None,
+        }
+    }
+
+    #[test]
+    fn chips_roughen_edges_only_and_scale_with_the_rock() {
+        let cube = |size: f64, chipped: bool| {
+            let body = unit_cube();
+            Field {
+                planes: body.planes.iter().map(|&(n, d)| (n, d * size)).collect(),
+                bevel: body.bevel * size,
+                base: size,
+                chips: chipped.then_some(Chips {
+                    waves: [(V(0., 9., 0.), 0.); 2],
+                }),
+                ..body
+            }
+        };
+        let inset = |size: f64, dir: V| {
+            cube(size, false).surface(dir).len() - cube(size, true).surface(dir).len()
+        };
+        let edge: Vec<V> = (0..=18)
+            .map(|i| V(1., 0.05 * i as f64, 1.).unit())
+            .collect();
+        let bites: Vec<f64> = edge.iter().map(|&d| inset(1., d)).collect();
+        let deepest = bites.iter().copied().fold(f64::MIN, f64::max);
+        let shallowest = bites.iter().copied().fold(f64::MAX, f64::min);
+        assert!(deepest > 0.05 && deepest < 0.2, "{deepest}");
+        assert!(shallowest > -1e-6 && shallowest < 0.005, "{shallowest}");
+        // Facets stay clean, and so does the contact face.
+        assert!(inset(1., V(1., 0.2, 0.).unit()).abs() < 1e-6);
+        assert!(inset(1., V(0.3, -1., 0.3).unit()).abs() < 1e-6);
+        // The same rock at half the size gets half the wear.
+        for (&dir, bite) in edge.iter().zip(&bites) {
+            assert!((inset(0.5, dir) * 2. - bite).abs() < 1e-6);
         }
     }
 
@@ -565,5 +647,3 @@ mod tests {
         }
     }
 }
-
-pub(super) const STYLES: &[&str] = &["fractured", "river", "layered"];

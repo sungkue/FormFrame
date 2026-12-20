@@ -14,9 +14,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 /// Fog, DOF and bloom go through the post passes this package changed.
 const STILL: &str = r#"{"op":"shot","model":"hero.gltf","clip":"Action","frame":3,"width":96,"height":64,"renderer":"gpu","camera":{"pos":[0,1.2,3.5],"target":[0,1,0],"fov_deg":40},"fog":{"color":[180,190,200],"start":2,"end":6,"density":1.5},"dof":{"aperture":4},"bloom":{"threshold":0.6,"intensity":0.8},"output":"still.png"}"#;
 
@@ -43,11 +40,13 @@ fn render(exe: &str, dir: &Path) -> Val {
 
 #[test]
 fn an_old_gpu_post_request_keeps_its_pixels() {
-    let base = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    if !Path::new(&base).is_file() {
+    let Some(base) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let dir = TempDir::new("r3_08_post");
     let reply = render(common::bin(), dir.path());
     if reply.get("error") != &Val::Null {

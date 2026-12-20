@@ -521,7 +521,7 @@ pub(crate) fn look_at(m: &Model, body: &Body, poses: &mut [Vec<Tr>], fps: f64, s
             .list()?
             .iter()
             .position(|c| c["name"].s().ok() == Some(cname))
-            .or_else(|| cname.strip_prefix('#').and_then(|s| s.parse().ok()))
+            .or_else(|| Model::parse_bone_index(cname))
             .unwrap_or(0);
         let abone = ta["bone"].s().ok().map(|b| amodel.id(b)).transpose()?;
         let offset = vec3(&ta["offset"])?;

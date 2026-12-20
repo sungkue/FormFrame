@@ -36,12 +36,13 @@ fn submit(exe: &str, dir: &Path, job: &str) {
 /// trajectory files) as the pre-wave-3 build.
 #[test]
 fn actor_without_a_performance_keeps_its_pose_bytes() {
-    let base = std::env::var("FORMFRAME_BASELINE_EXE")
-        .unwrap_or_else(|_| r"D:\utill\fixwork\target_thin_base\release\formframe.exe".to_owned());
-    if !Path::new(&base).exists() {
+    let Some(base) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let dir = TempDir::new("thin_w3_r3_03_old");
     common::fixtures::build_action_gltf(dir.path(), "hero", [0.75, 0.45, 0.35, 1.0], 1.0);
     let job = |tag: &str| {

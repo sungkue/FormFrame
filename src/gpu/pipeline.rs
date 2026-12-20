@@ -11,6 +11,7 @@ use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::null;
 use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(crate) struct GpuOutlineConfig {
@@ -440,6 +441,7 @@ fn compact_rgb(raw: &mut [u8]) {
 }
 
 #[test]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn compact_rgb_matches_scalar_for_tail_pixels() {
     for n in 0..32 {
         let mut data: Vec<u8> = (0..4 * n).map(|v| v as u8).collect();
@@ -804,6 +806,7 @@ impl Targets {
     ) -> GLuint {
         let t = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, t);
+        // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
         unsafe { gl.tex_image_2d(GL_TEXTURE_2D, 0, internal, w, h, format, ty, null()) };
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
@@ -1014,6 +1017,7 @@ impl Targets {
         let fbo = gl.gen_framebuffer();
         let tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, tex);
+        // SAFETY: Null requests texture storage only. No pixel unpack buffer is bound.
         unsafe {
             gl.tex_image_3d(
                 GL_TEXTURE_2D_ARRAY,
@@ -1064,7 +1068,8 @@ struct UploadedMesh {
     resident: bool,
     vao: GLuint,
     ebo: GLuint,
-    leaf_lod: Option<(GLuint, usize, std::sync::Arc<[[u32; 3]]>)>,
+    /// Coarse index buffer and the clusters that choose between it and `ebo`.
+    leaf_lod: Option<(GLuint, std::sync::Arc<crate::modeler::leaf_lod::LeafLod>)>,
     blend_ebo: GLuint,
     pos_vbo: GLuint,
     uv_vbo: GLuint,
@@ -1118,6 +1123,8 @@ struct ActiveShot {
     gi_frame: std::cell::Cell<Option<usize>>,
     mirror: Option<geometry::MirrorTarget>,
     rain: Option<rain::RainMap>,
+    bounce: bounce::Cache,
+    shadow_bounds: std::cell::RefCell<lighting::CasterBounds>,
     setup: Arc<GpuShotSetup>,
     meshes: Vec<UploadedMesh>,
     inst_groups: Vec<UploadedInstanceGroup>,
@@ -1254,13 +1261,23 @@ struct CustomProg {
     spec: usize,
 }
 
+#[path = "pipeline_bounce.rs"]
+mod bounce;
+#[path = "pipeline_combustion.rs"]
 mod combustion;
+#[path = "pipeline_geometry.rs"]
 mod geometry;
+#[path = "pipeline_lighting.rs"]
 mod lighting;
+#[path = "pipeline_overlay.rs"]
 mod overlay;
+#[path = "pipeline_post.rs"]
 mod post;
+#[path = "pipeline_rain.rs"]
 mod rain;
+#[path = "pipeline_readback.rs"]
 mod readback;
+#[path = "pipeline_timers.rs"]
 mod timers;
 
 /// Directional shadow projection: axes (right, up, key), origin, xy scale, map size, depth span, texel.
@@ -1384,6 +1401,11 @@ impl FrameCtx<'_> {
         gl.u3fv(prog, "u_lights_color", &input.lights.color);
         gl.u1fv(prog, "u_lights_intensity", &input.lights.intensity);
         gl.u3f(prog, "u_lights_ambient", input.lights.ambient);
+        let bounce = &self.shot.bounce;
+        gl.u1i(prog, "u_ff_bounce_count", bounce.count);
+        if bounce.count > 0 {
+            gl.u4fv(prog, "u_ff_bounce", &bounce.discs);
+        }
 
         if let Some((r, u, k, lo, sc, sz, span, texel)) = self.dir_shadow {
             gl.u1i(prog, "u_has_dir_shadow", 1);
@@ -1481,6 +1503,7 @@ impl WorkerState {
     fn upload_rgba_tex(gl: &Gl, w: usize, h: usize, rgba: &[u8], wrap: [usize; 2]) -> GLuint {
         let tex = gl.gen_texture();
         gl.bind_texture(GL_TEXTURE_2D, tex);
+        // SAFETY: The decoded RGBA8 slice contains four bytes per pixel and lives through the upload.
         unsafe {
             gl.tex_image_2d(
                 GL_TEXTURE_2D,
@@ -1633,25 +1656,25 @@ impl WorkerState {
             for vt in s.vol_ext.iter().chain(&s.vol_post) {
                 vt.destroy(&self.gl);
             }
+            #[allow(clippy::collapsible_if)]
             if let (Some(volume), Some(config)) = (s.plume, s.setup.combustion) {
                 if let Some(old) = self.combustion.replace(combustion::Checkpoint {
                     config,
                     volume,
-                    stored: std::time::Instant::now(),
+                    stored: Instant::now(),
                 }) {
                     old.volume.destroy(&self.gl);
                 }
             }
             s.screen.destroy(&self.gl);
         }
-        // No shot draws now, so resident assets idle past FORMFRAME_CACHE_TTL_S, changed on disk,
-        // or least recently used past the byte budget can be freed.
-        // shortcut: an idle daemon keeps them until the next shot ends or begins.
-        let mut dropped = self
-            .resident
-            .evict(std::time::Instant::now(), resident_cache::cache_ttl());
+        self.trim_resident(resident_cache::cache_ttl());
+    }
+
+    fn trim_resident(&mut self, ttl: std::time::Duration) {
+        debug_assert!(self.shot.is_none());
+        let mut dropped = self.resident.evict(Instant::now(), ttl);
         let vram = self.gl.video_memory();
-        let ttl = resident_cache::cache_ttl();
         if let Some(field) = self.combustion.take() {
             let budget = crate::system::cache_budget();
             let bytes = field.bytes();
@@ -1686,6 +1709,7 @@ impl WorkerState {
         let data = generate_cloud_noise_3d();
         let tex = self.gl.gen_texture();
         self.gl.bind_texture(GL_TEXTURE_3D, tex);
+        // SAFETY: The noise generator fills every voxel with four bytes in the requested cubic volume.
         unsafe {
             self.gl.tex_image_3d(
                 GL_TEXTURE_3D,
@@ -1802,6 +1826,7 @@ impl WorkerState {
             }
         }
 
+        let mut extra_bytes = 0;
         let leaf_lod = if inst_vbo == 0
             && sm
                 .paint
@@ -1809,20 +1834,16 @@ impl WorkerState {
                 .and_then(|p| p.finish)
                 .is_some_and(|f| f.shader_id == 14)
         {
-            crate::modeler::leaf_lod::build(&sm.uv0, &sm.indices).map(|(indices, probes)| {
+            crate::modeler::leaf_lod::build(&sm.uv0, &sm.indices).map(|(indices, lod)| {
                 let buffer = gl.gen_buffer();
                 gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
                 gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &indices, GL_STATIC_DRAW);
-                (
-                    buffer,
-                    indices.len(),
-                    std::sync::Arc::<[[u32; 3]]>::from(probes),
-                )
+                extra_bytes = indices.len() * 4 + lod.probes.len() * 12;
+                (buffer, std::sync::Arc::new(lod))
             })
         } else {
             None
         };
-        let extra_bytes = leaf_lod.as_ref().map_or(0, |x| x.1 * 4 + x.2.len() * 12);
         gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
         gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
 
@@ -1880,7 +1901,7 @@ impl WorkerState {
         }
         let mut screen = ScreenRes::load(&self.gl, &setup)?;
 
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut gltf_tex = BTreeMap::new();
         for (actor_idx, tex_id, w, h, rgba, key) in &setup.gltf_textures {
             let upload = |gl: &Gl| {
@@ -1921,6 +1942,7 @@ impl WorkerState {
         let backdrop_tex = if let Some((bw, bh, ref data)) = setup.film.backdrop_rgba {
             let t = self.gl.gen_texture();
             self.gl.bind_texture(GL_TEXTURE_2D, t);
+            // SAFETY: The backdrop holds bw * bh contiguous RGB float triples and remains live through upload.
             unsafe {
                 self.gl.tex_image_2d(
                     GL_TEXTURE_2D,
@@ -2191,6 +2213,8 @@ impl WorkerState {
             gi_frame: std::cell::Cell::new(gi_frame),
             mirror: None,
             rain: None,
+            bounce: bounce::Cache::default(),
+            shadow_bounds: Default::default(),
             setup,
             meshes,
             inst_groups,
@@ -2306,6 +2330,7 @@ impl WorkerState {
             pos: vec![usize::MAX; shot.meshes.len()],
             blend: vec![usize::MAX; shot.meshes.len()],
         };
+        shot.bounce.update(&shot.setup, &input, &slots.keys);
         lighting::upload_env_mips(gl, shot, &input);
         let env_max_lod = shot.env_max_lod;
         let dir_shadow = lighting::dir_shadow_pass(gl, progs, targets, shot, &input, &mut slots)?;
@@ -2442,6 +2467,46 @@ struct GpuWorkerHandle {
     tx: mpsc::SyncSender<WorkerCmd>,
 }
 
+fn recv_command(
+    rx: &mpsc::Receiver<WorkerCmd>,
+    deadline: Option<Instant>,
+    active: bool,
+) -> Result<WorkerCmd, mpsc::RecvTimeoutError> {
+    let Some(deadline) = deadline.filter(|_| !active) else {
+        return Ok(rx.recv()?);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    rx.recv_timeout(remaining)
+}
+
+#[test]
+fn idle_expiry_wakes_gpu_worker_without_a_new_shot() {
+    let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + std::time::Duration::from_millis(2);
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), false),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    // A queued probe cannot postpone expiry. An active shot must never be interrupted.
+    tx.send(WorkerCmd::Probe(mpsc::channel().0)).unwrap();
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), false),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(matches!(
+        recv_command(&rx, Some(deadline), true),
+        Ok(WorkerCmd::Probe(_))
+    ));
+    drop(tx);
+    assert!(matches!(
+        recv_command(&rx, None, false),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
 fn spawn_worker() -> Result<GpuWorkerHandle, String> {
     let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(8);
     let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
@@ -2496,7 +2561,20 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             };
             let _ = init_tx.send(Ok(()));
 
-            while let Ok(cmd) = rx.recv() {
+            // Arm one wakeup after a shot. Probes and compute commands do not extend its deadline.
+            let ttl = resident_cache::cache_ttl();
+            let mut deadline = None;
+            loop {
+                let cmd = match recv_command(&rx, deadline, state.shot.is_some()) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        state.trim_resident(ttl);
+                        deadline = None;
+                        continue;
+                    }
+                };
+                let ended = matches!(cmd, WorkerCmd::PauseShot(_) | WorkerCmd::EndShot(_));
                 match cmd {
                     WorkerCmd::Probe(reply) => {
                         let _ = reply.send(Ok(caps.clone()));
@@ -2519,6 +2597,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                         state.end_shot();
                         let _ = reply.send(());
                     }
+                }
+                if ended && !ttl.is_zero() {
+                    deadline = Instant::now().checked_add(ttl);
                 }
             }
             state.end_shot();

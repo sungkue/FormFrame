@@ -1,0 +1,7 @@
+camera = dict(pos=[0, 0, 6], target=[0, 0, 0], projection="ortho", ortho_scale=4)
+sky = dict(top=[4, 7, 20], horizon=[17, 24, 45], bottom=[4, 6, 16], horizon_y=.42)
+shot(output="moon", format="png_seq", width=1280, height=720, fps=60, start_frame=0, end_frame=119,
+     camera=camera, floor=False, renderer="gpu", background=sky,
+     screen_shaders=[dict(glsl="moon.glsl", t0=0, t1=2, hold=False,
+          uniforms=dict(origin=[.50,.50], scale=1., silver=[.74,.86,1.], iris=[.51,.32,1.]))],
+     frames_report=dict(rows=1, frames=[0,10,20,30,40,50,60,70,80,90,100,119], sheet=dict(cols=4, width=1280)))

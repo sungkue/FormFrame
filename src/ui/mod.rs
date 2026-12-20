@@ -534,7 +534,7 @@ fn time(v: &J, d: f64, field: &str) -> R<f64> {
         other => fail(&format!("{field}: expected seconds, got {}", other.got())),
     }
 }
-/// [t0, t1]; absent t1 = to the end of the output (no fade out).
+/// [t0, t1); absent t1 = to the end of the output (no fade out).
 fn span(j: &J, field: &str) -> R<[f64; 2]> {
     let t0 = time(&j["t0"], 0., &format!("{field}.t0"))?;
     let t1 = time(&j["t1"], f64::INFINITY, &format!("{field}.t1"))?;
@@ -1142,11 +1142,30 @@ fn thin_subjects_and_overlapping_boxes_are_measured_once() {
 
 /// Element alpha at `t`: smoothstep of the nearer edge over its fade (chapters' curve, in and out apart).
 fn fade(t: f64, span: [f64; 2], fade: [f64; 2]) -> f64 {
-    if t < span[0] || t > span[1] {
+    if t < span[0] || t >= span[1] {
         return 0.;
     }
     let ramp = |d: f64, f: f64| if f > 0. { d / f } else { 1. };
     crate::timeline::smoothstep(ramp(t - span[0], fade[0]).min(ramp(span[1] - t, fade[1])))
+}
+
+#[test]
+fn adjacent_text_and_subtitle_cues_switch_on_the_boundary_frame() -> R<()> {
+    let j = parse(
+        br#"{
+        "style":{"fade_in_s":0,"fade_out_s":0},
+        "texts":[{"text":"A","t1":0.25},{"text":"B","t0":0.25}],
+        "subtitles":{"lines":[{"text":"C","t0":0,"t1":0.25},{"text":"D","t0":0.25,"t1":0.5}]}
+    }"#,
+    )?;
+    let mut ui = Ui::parse(&j, 320, 180, 12., &[], true)?.unwrap();
+    ui.place(2..=4, &[vec![], vec![[0., 0., 1., 1.]], vec![]]);
+    assert!(matches!(&ui.items[2].look, Look::Layer(_, row) if row.subject.is_none()));
+    for (frame, expected) in [(2, [0, 2]), (3, [1, 3]), (4, [1, 3])] {
+        let rows = ui.paint(&mut Image::new(320, 180), frame, Target::Rgb).0;
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), expected);
+    }
+    Ok(())
 }
 
 impl Ui {
@@ -1240,20 +1259,23 @@ impl Ui {
             let Look::Layer(layer, row) = &mut it.look else {
                 continue;
             };
-            let f0 = ((it.t[0] * fps).ceil() as usize).max(start);
-            let f1 = (it.t[1] * fps).floor().min(end_frame as f64) as usize;
-            if f0 > f1 {
+            // Compare frame / fps just as paint does, even when t * fps rounds up.
+            let [f0, f1] = it.t.map(|t| {
+                let f = ((t * fps) as usize).clamp(start, end_frame);
+                f + usize::from(f as f64 / fps < t)
+            });
+            if f0 >= f1 {
                 continue;
             }
             if let Some(a) = &it.auto {
-                let busy = (f0..=f1)
+                let busy = (f0..f1)
                     .filter(|&f| covered(layer.bbox(), at(f), w, h) as f64 > a.avoid)
                     .count();
-                if busy * 2 > f1 - f0 + 1 {
+                if busy * 2 > f1 - f0 {
                     layer.y += a.dy;
                 }
             }
-            let best = (f0..=f1)
+            let best = (f0..f1)
                 .map(|f| covered(layer.bbox(), at(f), w, h))
                 .fold(0., f32::max);
             row.subject = (best > 0.).then_some(best as f64);

@@ -17,6 +17,19 @@ macro_rules! images {
         ]
     };
 }
+// Patch UVs run from the base to the tip. Keep them independent of world size.
+fn leaf_map(m: &ResolvedMaterial) -> Option<&'static str> {
+    if role(m) != "foliage" {
+        return None;
+    }
+    if m.name.starts_with("grass_leaf_") || m.name.starts_with("leaf_pine_") {
+        Some("blade")
+    } else if m.name.starts_with("leaf_broadleaf_") || m.name.starts_with("leaf_shrub_") {
+        Some("lamina")
+    } else {
+        None
+    }
+}
 fn library(role: &str, small: bool) -> Option<Set> {
     macro_rules! asset {
         ($id:literal,$w:expr,$h:expr,$rough:expr) => {
@@ -31,7 +44,22 @@ fn library(role: &str, small: bool) -> Option<Set> {
             }
         };
     }
+    macro_rules! leaf {
+        ($id:literal) => {
+            Set {
+                meters: [1.; 2],
+                rough: 0.68,
+                images: [
+                    include_bytes!(concat!("surfaces/", $id, "_albedo.jpg")),
+                    include_bytes!(concat!("surfaces/", $id, "_normal.jpg")),
+                    include_bytes!(concat!("surfaces/", $id, "_mr.jpg")),
+                ],
+            }
+        };
+    }
     Some(match role {
+        "blade" => leaf!("blade"),
+        "lamina" => leaf!("lamina"),
         "timber" => asset!("timber", 2., 2., 0.73),
         "rock" => asset!("rock", 1.39, 1.39, 0.80),
         "bark" => asset!("bark", 1., 2., 0.85),
@@ -43,7 +71,8 @@ fn library(role: &str, small: bool) -> Option<Set> {
     })
 }
 pub(super) fn valid(role: &str) -> bool {
-    library(role, false).is_some() || matches!(role, "glass" | "interior_window" | "foliage")
+    !matches!(role, "blade" | "lamina") && library(role, false).is_some()
+        || matches!(role, "glass" | "interior_window" | "foliage")
 }
 fn role(m: &ResolvedMaterial) -> &str {
     m.look.strip_prefix("formframe:").unwrap_or("")
@@ -128,11 +157,65 @@ pub(super) fn place(mesh: &mut RawMesh, m: &ResolvedMaterial, scale: f64, seed: 
     };
     let hash = seed.wrapping_mul(2654435761);
     let phase = [(hash & 65535) as f32 / 65536., (hash >> 16) as f32 / 65536.];
-    for uv in &mut mesh.uv {
+    // Timber and bark UVs are authored along the grain and carry their own seeds.
+    let pieces = if matches!(role(m), "timber" | "bark") {
+        vec![[0.; 2]; mesh.pos.len()]
+    } else {
+        piece_phases(mesh)
+    };
+    for (uv, piece) in mesh.uv.iter_mut().zip(pieces) {
         for i in 0..2 {
-            uv[i] = uv[i] * scale as f32 / set.meters[i] + phase[i];
+            uv[i] = uv[i] * scale as f32 / set.meters[i] + phase[i] + piece[i];
         }
     }
+}
+/// One texture offset per connected piece, so copies of a part show different areas of the scan.
+/// A pure UV offset keeps the scale and moves albedo, normal and MR together.
+// shortcut: one surface larger than the scan still repeats, needs stochastic sampling in the shader.
+fn piece_phases(mesh: &RawMesh) -> Vec<[f32; 2]> {
+    fn find(root: &mut [u32], mut i: u32) -> u32 {
+        while root[i as usize] != i {
+            root[i as usize] = root[root[i as usize] as usize];
+            i = root[i as usize];
+        }
+        i
+    }
+    fn join(root: &mut [u32], a: u32, b: u32) {
+        let (a, b) = (find(root, a), find(root, b));
+        root[a.max(b) as usize] = a.min(b);
+    }
+    let mut root: Vec<u32> = (0..mesh.pos.len() as u32).collect();
+    // Chart and hard-edge splits duplicate positions: weld them so a piece never gains a new seam.
+    let mut welded = std::collections::HashMap::new();
+    for (i, p) in mesh.pos.iter().enumerate() {
+        let key = p.a().map(|v| (v * 1e5).round() as i64);
+        let first = *welded.entry(key).or_insert(i as u32);
+        join(&mut root, first, i as u32);
+    }
+    for &[a, b, c] in &mesh.tris {
+        join(&mut root, a, b);
+        join(&mut root, a, c);
+    }
+    let mut low = vec![[f64::INFINITY; 3]; root.len()];
+    for (i, p) in mesh.pos.iter().enumerate() {
+        let r = find(&mut root, i as u32) as usize;
+        for (l, v) in low[r].iter_mut().zip(p.a()) {
+            *l = l.min(v);
+        }
+    }
+    (0..root.len() as u32)
+        .map(|i| {
+            // Seeded by the piece's minimum corner in millimeters: stable across rebuilds.
+            let h = low[find(&mut root, i) as usize]
+                .iter()
+                .fold(0x811c9dc5u32, |h, v| {
+                    (h ^ (v * 1e3).round() as i64 as u32).wrapping_mul(16777619)
+                });
+            let h = (h ^ h >> 15).wrapping_mul(2654435761);
+            let h = h ^ h >> 16;
+            [(h & 65535) as f32 / 65536., (h >> 16) as f32 / 65536.]
+        })
+        .collect()
 }
 pub(super) fn attach(
     doc: &mut J,
@@ -153,23 +236,34 @@ pub(super) fn attach(
     let mut tiled = vec![false; indices.len()];
     let roles: std::collections::BTreeSet<_> = indices
         .keys()
-        .map(|k| role(&scene.materials[*k]))
+        .map(|k| {
+            let m = &scene.materials[*k];
+            leaf_map(m).unwrap_or_else(|| role(m))
+        })
         .filter(|r| library(r, false).is_some())
         .collect();
     // Three RGBA8 images per set, including 1/3 mip overhead. Cedar is 1:2.
+    let leaves = roles
+        .iter()
+        .filter(|&&r| matches!(r, "blade" | "lamina"))
+        .count();
     let full: usize = roles
         .iter()
-        .map(|r| if *r == "bark" { 32 } else { 16 })
+        .map(|r| match *r {
+            "bark" => 32,
+            "blade" | "lamina" => 0,
+            _ => 16,
+        })
         .sum();
     let budget = job["photo_budget_mb"].opt_u(crate::system::mem_budget_bytes() / (16 << 20))?;
-    let small = mode == "compact" || mode == "auto" && full > budget;
-    let cost = if small { full / 4 } else { full };
+    let small = mode == "compact" || mode == "auto" && full + leaves > budget;
+    let cost = leaves + if small { full / 4 } else { full };
     let enabled = mode != "off" && cost <= budget;
     let mut cache: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
     for (&name, &idx) in indices {
         let m = &scene.materials[name];
-        let r = role(m);
-        if r == "foliage" {
+        let r = leaf_map(m).unwrap_or_else(|| role(m));
+        if role(m) == "foliage" {
             tiled[idx] = true;
         }
         let Some(set) = library(r, small) else {
@@ -365,6 +459,34 @@ mod tests {
                 assert!((x[0] - y[0]).abs() < 1e-4 && (x[1] - y[1]).abs() < 1e-4);
             }
         }
+    }
+    #[test]
+    fn copies_show_different_scan_areas_at_the_same_scale() {
+        let uvs = |role: &str, meters: f32| {
+            let mat = format!(r##"mat("m",color="#808080",role="{role}")"##);
+            let src = format!("a = box(1,1,1) | {mat}\nb = box(1,1,1) | move(3,0,0) | {mat}\n");
+            let mut scene = super::super::script::eval_script(&src).unwrap();
+            assert_eq!(scene.parts.len(), 2);
+            let mut out = vec![];
+            for p in &mut scene.parts {
+                let before = p.mesh.uv.clone();
+                place(&mut p.mesh, &scene.materials[&p.mat], 1., 0);
+                // Every vertex of a piece moves by one offset, so scale and continuity hold.
+                let shift = |i: usize| [0, 1].map(|k| p.mesh.uv[i][k] - before[i][k] / meters);
+                let first = shift(0);
+                for i in 0..before.len() {
+                    let s = shift(i);
+                    assert!((0..2).all(|k| (s[k] - first[k]).abs() < 1e-5), "{role}");
+                }
+                out.push(first);
+            }
+            out
+        };
+        let concrete = uvs("concrete", 2.16);
+        assert!((0..2).any(|k| (concrete[0][k] - concrete[1][k]).abs() > 1e-3));
+        assert_eq!(concrete, uvs("concrete", 2.16));
+        // Authored grain UVs are only scaled.
+        assert!(uvs("timber", 2.).iter().flatten().all(|s| s.abs() < 1e-5));
     }
     #[test]
     fn cube_corners_split_per_face() {

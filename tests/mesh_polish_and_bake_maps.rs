@@ -1,3 +1,4 @@
+#![allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 mod common;
 use common::json::{Val, parse_json};
 

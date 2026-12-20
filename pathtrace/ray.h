@@ -35,7 +35,7 @@ D float rayOffsetAxis(float p, float n) {
   return __int_as_float(__float_as_int(p) + (p < 0.f ? -ulps : ulps));
 }
 
-// ng: unit geometric normal, facing the side the new ray leaves from.
-D float3 offsetRay(float3 p, float3 ng) {
-  return make_float3(rayOffsetAxis(p.x, ng.x), rayOffsetAxis(p.y, ng.y), rayOffsetAxis(p.z, ng.z));
+// ng: unit geometric normal, facing the side the new ray leaves from. eps: Surface::eps at p.
+D float3 offsetRay(float3 p, float3 ng, float eps) {
+  return add(make_float3(rayOffsetAxis(p.x, ng.x), rayOffsetAxis(p.y, ng.y), rayOffsetAxis(p.z, ng.z)), mul(ng, eps));
 }

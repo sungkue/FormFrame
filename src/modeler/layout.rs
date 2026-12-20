@@ -15,6 +15,7 @@ pub fn build_humanoid_skeleton(
         Box::new(crate::HintError {
             error: "humanoid skeleton requires units.H".into(),
             hint: "Set \"units\": {\"H\": \"1.78m\"}.".into(),
+            did_you_mean: None,
         }) as Box<dyn std::error::Error + Send + Sync>
     })?;
     let hd = units.head_m.unwrap_or(h / units.heads.max(1.0));

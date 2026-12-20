@@ -7,6 +7,7 @@ use crate::{
     math::*,
     model::{Model, World},
     shot_beats::Timeline,
+    spec::{AddlProps, SchemaSpec, TypeSpec},
     vfx::Clock,
 };
 use std::{
@@ -581,18 +582,66 @@ fn graphics_slots(v: &J, path: &mut Vec<Seg>, timed: bool, found: &mut Found) {
     }
 }
 
-/// An `s:edit` time: number = edit seconds, literals, `<mark>[#n][+-<n>s|f]` over `marks` (edit
-/// seconds of the clip rows, in edit order).
-pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, field: &str) -> R<f64> {
+/// Resolve request marks after trims and transitions have placed the clip marks.
+/// Keep repeated clip names in edit order, even across overlapping clips.
+pub(crate) fn edit_marks(
+    declarations: &J,
+    rows: &mut Vec<(String, f64)>,
+    fps: f64,
+    total: f64,
+) -> R<()> {
+    let mut cx = Ctx::new(&J::Null, Mode::Full, "edit", Found::default(), &|_| {
+        fail("edit marks cannot load a model")
+    })?;
+    cx.fps = fps;
+    for (name, t) in rows.iter() {
+        let (times, _) = cx.marks.map.entry(name.clone()).or_default();
+        times.push((*t, TimeClock::Output));
+    }
+    for (name, t) in [("start", 0.), ("end", total)] {
+        cx.marks
+            .map
+            .entry(name.into())
+            .or_insert((vec![(t, TimeClock::Output)], None));
+    }
+    for (name, value) in declarations.obj()? {
+        check_name(name, &format!("marks.{name}"))?;
+        cx.request_mark(name, value)?;
+    }
+    cx.run(false)?;
+    if !cx.slots.is_empty() {
+        cx.diagnose(Node::Slot(0))?;
+    }
+    for (name, (times, from)) in cx.marks.map {
+        if from.is_some() {
+            rows.push((name, times[0].0));
+        }
+    }
+    Ok(())
+}
+
+/// An `s:edit` time: number = edit seconds, literals, `<mark>[#n][+-<n>s|f]` over `marks`.
+pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, total: f64, field: &str) -> R<f64> {
     let Ok(e) = v.s() else {
         return v.f().map_err(|err| format!("{field}: {err}").into());
     };
     let x = parse(e).map_err(|why| format!("{field}: {}", not_time(e, &why)))?;
     let base = match x.base {
         Base::Lit(n, u) => u.secs(n, fps),
-        Base::Name(n, k) => match marks.iter().filter(|m| m.0 == n).nth(k as usize - 1) {
-            Some(m) => m.1,
-            None => {
+        Base::Name(n, k) | Base::AfterName(n, k) => {
+            let lookup = |name: &str| marks.iter().filter(|m| m.0 == name).nth(k as usize - 1);
+            let span = if matches!(x.base, Base::AfterName(..)) {
+                lookup(&format!("{n}:end"))
+            } else {
+                None
+            };
+            // As in edit_marks, explicit clip rows take precedence over the edit boundaries.
+            let boundary = match (n, k) {
+                ("start", 1) => Some(0.),
+                ("end", 1) => Some(total),
+                _ => None,
+            };
+            let Some(t) = span.or_else(|| lookup(n)).map(|m| m.1).or(boundary) else {
                 let names: Vec<&str> = marks.iter().map(|m| m.0.as_str()).collect();
                 return fail(&format!(
                     "{field}: '{n}' is in no clip window; marks: {}",
@@ -602,9 +651,10 @@ pub fn edit_time(v: &J, marks: &[(String, f64)], fps: f64, field: &str) -> R<f64
                         names.join(", ")
                     }
                 ));
-            }
-        },
-        Base::After | Base::AfterName(..) => {
+            };
+            t
+        }
+        Base::After => {
             return fail(&format!(
                 "{field}: '{e}' uses after; edit times take a number, \"<n>s\", \"<n>f\" or \"<mark>[+-<n>s|f]\""
             ));
@@ -633,7 +683,7 @@ pub fn parse_pos(v: &J, field: &str) -> R<Pos> {
         b => Some(
             b.s()
                 .ok()
-                .and_then(|s| s.strip_prefix('#')?.parse().ok())
+                .and_then(crate::model::Model::parse_bone_index)
                 .ok_or_else(|| format!("{field}.bone: expected \"#<node>\", got {}", b.got()))?,
         ),
     };
@@ -836,46 +886,65 @@ fn at_mut<'j>(j: &'j mut J, p: &[Seg]) -> &'j mut J {
     }
 }
 
-/// Annotation `k` of a schema node: on the node itself or on the `$defs` entry it refers to.
-fn note<'a>(s: &'a J, defs: &'a J, k: &str) -> &'a J {
-    match &s[k] {
-        J::Null => &deref(s, defs)[k],
-        x => x,
-    }
-}
-
-fn deref<'a>(mut s: &'a J, defs: &'a J) -> &'a J {
-    while let J::Str(r) = &s["$ref"] {
-        s = &defs[r.rsplit('/').next().unwrap_or("")];
+fn deref(mut s: &'static SchemaSpec) -> &'static SchemaSpec {
+    while let Some(r) = s.ref_name {
+        let key = r.rsplit('/').next().unwrap_or(r);
+        let next = if let Some(op) = key.strip_prefix("op_") {
+            crate::spec::find_op(op).map(|o| &o.schema)
+        } else {
+            crate::spec::find_facet(key)
+        };
+        match next {
+            Some(target) => s = target,
+            None => return &SchemaSpec::EMPTY,
+        }
     }
     s
 }
 
-fn branches(s: &J) -> impl Iterator<Item = &J> {
-    ["allOf", "oneOf", "anyOf"]
-        .into_iter()
-        .flat_map(move |k| s[k].list().unwrap_or(&[]))
+/// `x-time` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_time(s: &'static SchemaSpec) -> Option<&'static str> {
+    s.x_time.or_else(|| deref(s).x_time)
+}
+
+/// `x-pos` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_pos(s: &'static SchemaSpec) -> bool {
+    s.x_pos || deref(s).x_pos
+}
+
+/// `x-span` annotation of a schema node: on the node itself or on the `$defs` entry it refers to.
+fn note_x_span(s: &'static SchemaSpec) -> &'static [&'static str] {
+    if !s.x_span.is_empty() {
+        s.x_span
+    } else {
+        deref(s).x_span
+    }
+}
+
+fn branches(s: &'static SchemaSpec) -> impl Iterator<Item = &'static SchemaSpec> {
+    s.all_of.iter().chain(s.one_of).chain(s.any_of)
 }
 
 /// Schema of property `k`, through `$ref` and `allOf`/`oneOf`/`anyOf` branches.
-fn prop<'a>(s: &'a J, defs: &'a J, k: &str) -> Option<&'a J> {
-    let s = deref(s, defs);
-    let p = &s["properties"][k];
-    if let J::Obj(_) = p {
+fn prop(s: &'static SchemaSpec, k: &str) -> Option<&'static SchemaSpec> {
+    let s = deref(s);
+    if let Some(p) = s.property(k) {
         return Some(p);
     }
-    if let Some(p) = branches(s).find_map(|b| prop(b, defs, k)) {
+    if let Some(p) = branches(s).find_map(|b| prop(b, k)) {
         return Some(p);
     }
-    let extra = &s["additionalProperties"];
-    matches!(extra, J::Obj(_)).then_some(extra)
+    match s.additional_properties {
+        AddlProps::Schema(extra) => Some(extra),
+        _ => None,
+    }
 }
 
-fn items<'a>(s: &'a J, defs: &'a J) -> Option<&'a J> {
-    let s = deref(s, defs);
-    match &s["items"] {
-        i @ J::Obj(_) => Some(i),
-        _ => branches(s).find_map(|b| items(b, defs)),
+fn items(s: &'static SchemaSpec) -> Option<&'static SchemaSpec> {
+    let s = deref(s);
+    match s.items {
+        Some(i) => Some(i),
+        None => branches(s).find_map(items),
     }
 }
 
@@ -998,11 +1067,13 @@ struct Found {
     pos: Vec<Vec<Seg>>,
 }
 
-fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
-    let sp = note(it, defs, "x-span").list().ok()?;
-    let key = |i: usize| sp.get(i).and_then(|k| k.s().ok());
-    let start = key(0)?;
-    let kind_of = |k: &str| parse_kind(note(prop(it, defs, k)?, defs, "x-time").s().ok()?);
+fn span(path: &[Seg], it: &'static SchemaSpec) -> Option<List> {
+    let sp = note_x_span(it);
+    if sp.is_empty() {
+        return None;
+    }
+    let start = *sp.first()?;
+    let kind_of = |k: &str| parse_kind(note_x_time(prop(it, k)?)?);
     let Some(Kind::At(clock, unit)) = kind_of(start) else {
         return None;
     };
@@ -1010,7 +1081,7 @@ fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
         Some(Kind::At(_, u) | Kind::Len(u)) => Some(u),
         _ => None,
     };
-    let end = match key(1) {
+    let end = match sp.get(1).copied() {
         None => End::Start,
         Some(k) => match k.strip_prefix('+') {
             Some(k) => End::Plus(k.to_owned(), unit_of(k)?),
@@ -1028,32 +1099,32 @@ fn span(path: &[Seg], it: &J, defs: &J) -> Option<List> {
 
 /// Collects, guided by the request's own keys: strings at `x-time` fields, objects at `x-pos`
 /// fields, `x-span` lists, span fills.
-fn walk(v: &J, s: &J, defs: &J, path: &mut Vec<Seg>, f: &mut Found) {
-    if let J::Str(k) = note(s, defs, "x-time") {
+fn walk(v: &J, s: &'static SchemaSpec, path: &mut Vec<Seg>, f: &mut Found) {
+    if let Some(k) = note_x_time(s) {
         if let (J::Str(e), Some(kind)) = (v, parse_kind(k))
             && kind != Kind::Edit
         {
-            let int = deref(s, defs)["type"].s().ok() == Some("integer");
+            let int = deref(s).ty == TypeSpec::One("integer");
             f.slots.push(Slot::field(path.clone(), int, e, kind));
         }
         return;
     }
-    if *note(s, defs, "x-pos") != J::Null {
+    if note_x_pos(s) {
         if let J::Obj(_) = v {
             f.pos.push(path.clone());
         }
         return;
     }
-    let s = deref(s, defs);
+    let s = deref(s);
     match v {
         J::Arr(a) => {
-            let Some(it) = items(s, defs) else { return };
-            if let Some(l) = span(path, it, defs) {
+            let Some(it) = items(s) else { return };
+            if let Some(l) = span(path, it) {
                 if let End::Field(k, _) = &l.end
-                    && let Some(p) = prop(it, defs, k)
-                    && let Some(kind) = note(p, defs, "x-time").s().ok().and_then(parse_kind)
+                    && let Some(p) = prop(it, k)
+                    && let Some(kind) = note_x_time(p).and_then(parse_kind)
                 {
-                    let int = deref(p, defs)["type"].s().ok() == Some("integer");
+                    let int = deref(p).ty == TypeSpec::One("integer");
                     for (i, x) in a.iter().enumerate() {
                         let Ok(e) = x[l.start.as_str()].s() else {
                             continue;
@@ -1077,15 +1148,15 @@ fn walk(v: &J, s: &J, defs: &J, path: &mut Vec<Seg>, f: &mut Found) {
             }
             for (i, x) in a.iter().enumerate() {
                 path.push(Seg::I(i));
-                walk(x, it, defs, path, f);
+                walk(x, it, path, f);
                 path.pop();
             }
         }
         J::Obj(o) => {
             for (k, x) in o {
-                if let Some(p) = prop(s, defs, k) {
+                if let Some(p) = prop(s, k) {
                     path.push(Seg::K(k.clone()));
-                    walk(x, p, defs, path, f);
+                    walk(x, p, path, f);
                     path.pop();
                 }
             }
@@ -1206,9 +1277,13 @@ pub fn resolve(j: &J, mode: Mode, load: &dyn Fn(&Path) -> R<Arc<Model>>) -> R<Op
         None
     };
     let j = prepared.as_ref().unwrap_or(j);
-    let (spec, defs) = crate::validate::op_schema(op)?;
+    let Some(op_spec) = crate::spec::find_op(op) else {
+        return fail(&format!(
+            "unknown operation '{op}'; run: formframe tool index"
+        ));
+    };
     let mut found = Found::default();
-    walk(j, spec, defs, &mut vec![], &mut found);
+    walk(j, &op_spec.schema, &mut vec![], &mut found);
     if prepared.is_some() {
         for key in ["layers", "camera", "report_at"] {
             graphics_slots(
@@ -3009,12 +3084,15 @@ mod tests {
             ("hit".to_owned(), 2.0),
             ("hit".to_owned(), 5.0),
         ];
-        let t = |e: &str| edit_time(&st(e), &marks, 30., "f").unwrap();
+        let t = |e: &str| edit_time(&st(e), &marks, 30., 6., "f").unwrap();
         assert_eq!(t("line-2-0.5s"), 2.5);
         assert!((t("hit#2+3f") - 5.1).abs() < 1e-12);
         assert_eq!(t("45f"), 1.5);
-        assert_eq!(edit_time(&J::Num(3.), &marks, 30., "f").unwrap(), 3.);
-        let e = edit_time(&st("roar"), &marks, 30., "f")
+        assert_eq!(t("start+3f"), 0.1);
+        assert_eq!(t("end-15f"), 5.5);
+        assert!(edit_time(&st("end#2"), &marks, 30., 6., "f").is_err());
+        assert_eq!(edit_time(&J::Num(3.), &marks, 30., 6., "f").unwrap(), 3.);
+        let e = edit_time(&st("roar"), &marks, 30., 6., "f")
             .unwrap_err()
             .to_string();
         assert!(

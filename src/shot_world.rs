@@ -1143,9 +1143,8 @@ pub fn validate_ik(g: &J, shot: bool) -> R<()> {
     Ok(())
 }
 
-/// Model-free validation of the shot world-continuity fields (run by `validate::request`).
-pub fn validate(j: &J) -> R<()> {
-    // Same actor list as `shot::scene` (the shot's own model or mesh_sequence first).
+/// Actor keys for preflight and the final scene, including actors added by scene hooks.
+pub(crate) fn actor_specs(j: &J) -> R<(Vec<&J>, Vec<String>)> {
     let specs: Vec<&J> = std::iter::once(j)
         .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
         .chain(j["actors"].list()?)
@@ -1155,6 +1154,21 @@ pub fn validate(j: &J) -> R<()> {
         .enumerate()
         .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
         .collect();
+    let mut seen = std::collections::BTreeMap::new();
+    for (i, label) in labels.iter().enumerate() {
+        if let Some(first) = seen.insert(label, i) {
+            return fail(&format!(
+                "duplicate actor label '{label}' for actors {first} and {i}; give each actor a unique label (defaults to its index)"
+            ));
+        }
+    }
+    crate::shot::check_report_keys(j, &labels)?;
+    Ok((specs, labels))
+}
+
+/// Model-free validation of the shot world-continuity fields (run by `validate::request`).
+pub fn validate(j: &J) -> R<()> {
+    let (specs, labels) = actor_specs(j)?;
     let fx = WorldFx::parse(j, labels.clone(), &[])?;
     for (i, a) in specs.iter().enumerate() {
         for g in a["ik_targets"].list()? {
@@ -1198,6 +1212,48 @@ pub fn validate(j: &J) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actor_keys_reject_duplicates_before_model_loading() {
+        for second in [r#""label":"same","#, ""] {
+            let first = if second.is_empty() { "1" } else { "same" };
+            let mut job = parse(format!(
+                r#"{{"op":"shot","model":"a.glb","label":"{first}","actors":[{{{second}"model":"b.glb"}}],"passes":[],"trajectory_out":"path.json"}}"#
+            ).as_bytes()).unwrap();
+            for dry in [true, false] {
+                job["dry_run"] = J::Bool(dry);
+                let error = crate::validate::request(&job).unwrap_err().to_string();
+                assert!(
+                    error.contains("duplicate actor label") && error.contains(first),
+                    "{error}"
+                );
+                let runtime = crate::shot::execute(&job, |_| panic!("loaded an ambiguous cast"));
+                assert_eq!(runtime.unwrap_err().to_string(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn actor_keys_reserve_only_the_reported_table_metadata() {
+        let mut job = parse(br#"{"op":"shot","dry_run":true,"model":"a.glb","actors":[{"model":"b.glb"}],"frame":0,"output":"still.png"}"#).unwrap();
+        for key in ["cols", "screen", "luma", "hf"] {
+            job["label"] = st(key);
+            let error = crate::validate::request(&job).unwrap_err().to_string();
+            assert!(
+                error.contains("frames_report") && error.contains(key),
+                "{error}"
+            );
+        }
+        job["frames_report"] = J::Bool(false);
+        crate::validate::request(&job).unwrap();
+        job["frames_report"] = parse(br#"{"subject":1,"actors":[1]}"#).unwrap();
+        crate::validate::request(&job).unwrap();
+        job["frames_report"]["points"] = parse(br#"[{"id":"cols","pos":[0,0,0]}]"#).unwrap();
+        let error = crate::validate::request(&job).unwrap_err().to_string();
+        assert!(error.contains("frames_report.points[0].id"), "{error}");
+        job["passes"] = arr([st("depth")]);
+        crate::validate::request(&job).unwrap();
+    }
 
     fn actor_q(rot_deg: [f64; 3]) -> Q {
         crate::assemble::transform(&obj([("rot_deg", nums(rot_deg))]))

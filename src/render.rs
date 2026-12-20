@@ -88,15 +88,11 @@ fn surface_tile(
                       proj: &[(f64, f64, f64)],
                       normals: &Option<Vec<V>>,
                       [ia, ib, ic]: [usize; 3],
-                      winding: f64,
                       blend: bool| {
         let verts = &p[id];
         let (a, b, c) = (proj[ia], proj[ib], proj[ic]);
         let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-        if !area.is_finite()
-            || area.abs() < 1e-9
-            || (!m.meshes[id].double_sided && area * winding >= 0.)
-        {
+        if !area.is_finite() || area.abs() < 1e-9 || (!m.meshes[id].double_sided && area >= 0.) {
             return;
         }
         let normal = (verts[ib] - verts[ia]).cross(verts[ic] - verts[ia]).unit();
@@ -167,7 +163,7 @@ fn surface_tile(
                         } else {
                             [1.0; 4]
                         };
-                        let front_facing = area * winding < 0.;
+                        let front_facing = area < 0.;
                         let Some((color, alpha)) = mat.pixel_rgba_eval(
                             id,
                             [ia, ib, ic],
@@ -209,20 +205,21 @@ fn surface_tile(
         let proj: Vec<_> = verts.iter().map(|v| cam.project(*v)).collect();
         if materials.is_some_and(|mat| mat.is_blend(id)) {
             for &tri in &mesh.triangles {
+                let tri = M::orient_tri(winding, tri);
                 let z = tri.iter().map(|&i| proj[i].2).sum::<f64>();
                 translucent.push((z, deferred.len(), tri));
             }
-            deferred.push((id, proj, normals, winding));
+            deferred.push((id, proj, normals));
         } else {
             for &tri in &mesh.triangles {
-                raster(id, &proj, &normals, tri, winding, false);
+                raster(id, &proj, &normals, M::orient_tri(winding, tri), false);
             }
         }
     }
     translucent.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, index, tri) in translucent {
-        let (id, proj, normals, winding) = &deferred[index];
-        raster(*id, proj, normals, tri, *winding, true);
+        let (id, proj, normals) = &deferred[index];
+        raster(*id, proj, normals, tri, true);
     }
     img
 }
@@ -1220,7 +1217,8 @@ fn compare(
         .arg(&temp.tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(crate::media::launch_error)?;
     if let Err(e) = crate::system::encoder(&enc) {
         let _ = enc.kill();
         let _ = enc.wait();
@@ -1422,7 +1420,7 @@ fn compare(
     );
     let frames = encode?;
     if !status.success() {
-        return fail(&format!("ffmpeg exit {status}"));
+        return crate::fail_hint(format!("ffmpeg exit {status}"), crate::media::FF_HINT);
     }
     temp.finish()?;
     Ok(obj([

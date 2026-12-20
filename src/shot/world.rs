@@ -133,6 +133,10 @@ pub(super) struct WorldOutputs {
 }
 
 impl World {
+    pub(super) fn dual_clock(&self, fps: f64) -> super::clock::DualClock<'_> {
+        super::clock::DualClock::new(&self.clock, fps)
+    }
+
     pub(super) fn animate(j: &J, scene: &mut Scene, state_in: Option<&J>) -> R<Self> {
         let (direct_duration, impacts) = super::direct::animate(j, scene)?;
         let fps = scene.fps;
@@ -160,7 +164,8 @@ impl World {
         let fx_models: Vec<&Model> = actors.iter().map(|a| a.model.as_ref()).collect();
         let mut world_fx = crate::shot_world::WorldFx::parse(j, labels.clone(), &fx_models)?;
         drop(fx_models);
-        let sim_times: Vec<f64> = (0..=end + 1).map(|f| clock.at(f as f64 / fps)).collect();
+        let dual_clock = super::clock::DualClock::new(&clock, fps);
+        let sim_times = dual_clock.sim_times(end + 1);
         if specs.iter().any(|a| a["ik_targets"] != J::Null) {
             let goals = crate::shot_world::ik_goals(&views_of(actors, specs, labels), &sim_times)?;
             for (a, g) in actors.iter_mut().zip(goals) {
@@ -351,6 +356,9 @@ impl World {
         for impact in &self.impacts {
             if (start..=end).contains(&impact["frame"].u()?) {
                 let mut e = impact.clone();
+                if let Ok(id) = e["other"].u() {
+                    e["other"] = st(&labels[id]);
+                }
                 e["video_s"] = J::Num(e["time_s"].f()? - start as f64 / fps);
                 events.push(e)?;
             }
@@ -446,8 +454,9 @@ impl World {
         )?;
         for (i, view) in views.iter().enumerate() {
             let f = self.start + i;
-            let time = f as f64 / fps;
-            let sim_t = self.clock.at(time);
+            let tick = self.dual_clock(fps).tick(f);
+            let time = tick.out_s;
+            let sim_t = tick.sim_t;
             let mut actors = obj([]);
             for (a, label) in scene.actors.iter().zip(&scene.labels) {
                 let place = a.timeline.at(&a.model, sim_t).1;

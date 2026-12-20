@@ -14,9 +14,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Release build of the untouched baseline tree; `FORMFRAME_BASELINE_EXE` overrides.
-const BASELINE: &str = r"D:\utill\fixwork\target_thin_base\release\formframe.exe";
-
 /// `job` through `exe` in `dir`; panics unless it succeeds.
 fn submit(exe: &str, dir: &Path, job: &str) -> Val {
     let mut child = Command::new(exe)
@@ -88,11 +85,13 @@ fn textured_box(dir: &Path) {
 /// write the same PNG bytes as the baseline, which decodes it once per actor.
 #[test]
 fn three_actors_on_one_glb_render_the_baseline_bytes() {
-    let exe = std::env::var("FORMFRAME_BASELINE_EXE").unwrap_or_else(|_| BASELINE.to_owned());
-    if !Path::new(&exe).is_file() {
+    let Some(exe) = std::env::var_os("FORMFRAME_BASELINE_EXE")
+        .filter(|p| Path::new(p).is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+    else {
         eprintln!("skipped: no baseline executable (set FORMFRAME_BASELINE_EXE)");
         return;
-    }
+    };
     let job = r#"{"op":"shot","frame":0,"width":160,"height":96,"floor":true,
         "camera":{"pos":[0,1.4,4],"target":[0,0.4,0],"fov_deg":45},
         "actors":[{"model":"box.glb","offset":[-1.2,0,0]},{"model":"box.glb"},{"model":"box.glb","offset":[1.2,0,0]}],

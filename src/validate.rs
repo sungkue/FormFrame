@@ -1,9 +1,14 @@
+use crate::spec::{AddlProps, ConstVal, SchemaSpec, TypeSpec};
 use crate::{R, fail, json::*};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 pub(crate) fn accepts_switch(node: &J, defs: &J) -> bool {
     [false, true].into_iter().all(|b| {
         let mut errs = Vec::new();
-        fields(&J::Bool(b), node, defs, "", false, &mut false, &mut errs).is_ok() && errs.is_empty()
+        fields_dyn(&J::Bool(b), node, defs, "", false, &mut false, &mut errs).is_ok()
+            && errs.is_empty()
     })
 }
 fn is_type(v: &J, t: &str) -> bool {
@@ -47,12 +52,26 @@ fn matches_required_choice(v: &J, options: &[J]) -> bool {
 /// request is refused once with all of them. `bound` is set when `v` holds a time expression (a
 /// string at an `x-time` node) or a position bind (an object at an `x-pos` node): values that are
 /// plain only after `bind::resolve`. `Err` only for a malformed schema.
-fn fields(
+fn fields_dyn(
     v: &J,
     s: &J,
     defs: &J,
     name: &str,
     allow_refs: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+) -> R<()> {
+    fields_dyn_inner(v, s, defs, name, allow_refs, false, bound, errs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_dyn_inner(
+    v: &J,
+    s: &J,
+    defs: &J,
+    name: &str,
+    allow_refs: bool,
+    allow_root_dry_run: bool,
     bound: &mut bool,
     errs: &mut Vec<String>,
 ) -> R<()> {
@@ -70,7 +89,7 @@ fn fields(
         *bound = true;
     }
     if let J::Str(key) = &s["$ref"] {
-        return fields(
+        return fields_dyn(
             v,
             &defs[key.rsplit('/').next().unwrap_or("")],
             defs,
@@ -81,7 +100,7 @@ fn fields(
         );
     }
     for part in s["allOf"].list()? {
-        fields(v, part, defs, name, allow_refs, bound, errs)?;
+        fields_dyn(v, part, defs, name, allow_refs, bound, errs)?;
     }
     if let J::Arr(options) = &s["oneOf"]
         && !matches_required_choice(v, options)
@@ -90,7 +109,7 @@ fn fields(
         // walked onto `errs` and split off, so `SHOWN` counts the errors before this value too
         let mark = errs.len();
         for a in options {
-            fields(v, a, defs, name, allow_refs, bound, errs)?;
+            fields_dyn(v, a, defs, name, allow_refs, bound, errs)?;
             tried.push((a, errs.split_off(mark)));
         }
         if tried.iter().all(|(_, e)| !e.is_empty()) {
@@ -198,7 +217,7 @@ fn fields(
         }
         if s["items"] != J::Null {
             for (i, v) in a.iter().enumerate() {
-                fields(
+                fields_dyn(
                     v,
                     &s["items"],
                     defs,
@@ -217,6 +236,15 @@ fn fields(
             }
         }
         for (k, v) in obj {
+            if allow_root_dry_run && k == "dry_run" {
+                if !matches!(v, J::Bool(_)) {
+                    errs.push(format!(
+                        "{name}.dry_run: expected boolean, got {}; check tool describe",
+                        v.got()
+                    ));
+                }
+                continue;
+            }
             let field = &s["properties"][k.as_str()];
             if *field == J::Null && s["additionalProperties"] == J::Bool(false) {
                 // past the shown lines only the count is read: skip the schema-wide hint search
@@ -229,7 +257,11 @@ fn fields(
                     .map(|m| m.keys().map(String::as_str).collect())
                     .unwrap_or_default();
                 let mut msg = format!("{name}: unknown field '{k}'");
-                msg.push_str(&crate::discovery::field_hint_text(k, s, defs, ""));
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(name), k) {
+                    msg.push_str(&format!("; did you mean '{}'?", alias.target));
+                } else {
+                    msg.push_str(&crate::discovery::field_hint_text(k, s, defs, ""));
+                }
                 if !valid_keys.is_empty() {
                     let preview: Vec<&str> = valid_keys.iter().copied().take(8).collect();
                     msg.push_str(&format!(
@@ -250,7 +282,7 @@ fn fields(
             }
             if *v != J::Null {
                 if *field != J::Null {
-                    fields(
+                    fields_dyn(
                         v,
                         field,
                         defs,
@@ -260,7 +292,7 @@ fn fields(
                         errs,
                     )?;
                 } else if matches!(s["additionalProperties"], J::Obj(_)) {
-                    fields(
+                    fields_dyn(
                         v,
                         &s["additionalProperties"],
                         defs,
@@ -275,13 +307,16 @@ fn fields(
     }
     Ok(())
 }
-/// Error lines a refusal shows; the rest are counted.
-const SHOWN: usize = 20;
-/// The request's errors as one refusal: one line each, the first `SHOWN` and a count of the rest.
-pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
-    match errs.len() {
-        0 => Ok(()),
-        1 => fail(&errs[0]),
+#[derive(Debug, Clone)]
+struct HealInfo {
+    did_you_mean: Option<String>,
+    hint: String,
+}
+
+fn refuse_heal(errs: Vec<String>, heal: Option<HealInfo>) -> R<()> {
+    let msg = match errs.len() {
+        0 => return Ok(()),
+        1 => errs[0].clone(),
         n => {
             let mut msg = format!("{n} errors:");
             for e in errs.iter().take(SHOWN) {
@@ -291,9 +326,21 @@ pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
             if n > SHOWN {
                 msg.push_str(&format!("\n- ... and {} more", n - SHOWN));
             }
-            fail(&msg)
+            msg
         }
+    };
+    if let Some(h) = heal {
+        crate::fail_heal(msg, h.did_you_mean, h.hint)
+    } else {
+        fail(&msg)
     }
+}
+
+/// Error lines a refusal shows; the rest are counted.
+const SHOWN: usize = 20;
+/// The request's errors as one refusal: one line each, the first `SHOWN` and a count of the rest.
+pub(crate) fn refuse(errs: Vec<String>) -> R<()> {
+    refuse_heal(errs, None)
 }
 fn resolved<'a>(s: &'a J, defs: &'a J) -> &'a J {
     s["$ref"]
@@ -373,6 +420,820 @@ fn one_of_error(
                 "{name}: matches none of its documented shapes: {}",
                 each.join("; or ")
             ));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Root(&'a str),
+    Key(&'a str),
+    MapKey(&'a str),
+    Index(usize),
+}
+
+fn format_path(path: &[PathSeg<'_>]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for seg in path {
+        match *seg {
+            PathSeg::Root(s) => out.push_str(s),
+            PathSeg::Key(k) | PathSeg::MapKey(k) => {
+                out.push('.');
+                out.push_str(k);
+            }
+            PathSeg::Index(i) => {
+                let _ = write!(out, "[{i}]");
+            }
+        }
+    }
+    out
+}
+
+fn path_has_dot(path: &[PathSeg<'_>]) -> bool {
+    path.iter().any(|seg| match *seg {
+        PathSeg::Root(s) => s.contains('.'),
+        PathSeg::Key(_) | PathSeg::MapKey(_) => true,
+        PathSeg::Index(_) => false,
+    })
+}
+
+fn resolve_ref(key: &str) -> Option<&'static SchemaSpec> {
+    if let Some(op) = key.strip_prefix("op_") {
+        crate::spec::find_op(op).map(|o| &o.schema)
+    } else {
+        crate::spec::find_facet(key)
+    }
+}
+
+fn resolved_spec(s: &SchemaSpec) -> &SchemaSpec {
+    match s.ref_name.and_then(resolve_ref) {
+        Some(target) => target,
+        None if s.ref_name.is_some() => &SchemaSpec::EMPTY,
+        None => s,
+    }
+}
+
+fn const_same_discriminant(c: &ConstVal, v: &J) -> bool {
+    matches!(
+        (c, v),
+        (ConstVal::Null, J::Null)
+            | (ConstVal::Bool(_), J::Bool(_))
+            | (ConstVal::Num(_), J::Num(_))
+            | (ConstVal::Str(_), J::Str(_))
+            | (ConstVal::Arr(_), J::Arr(_))
+            | (ConstVal::Obj(_), J::Obj(_))
+    )
+}
+
+fn matches_required_choice_spec(v: &J, options: &[SchemaSpec]) -> bool {
+    let J::Obj(_) = v else { return false };
+    let mut matched = false;
+    for option in options {
+        if !option.is_only_required() {
+            return false;
+        }
+        let complete = option.required.iter().all(|&key| v[key] != J::Null);
+        matched |= complete;
+    }
+    matched
+}
+
+fn takes_type_spec(v: &J, s: &SchemaSpec) -> bool {
+    let s = resolved_spec(s);
+    if let TypeSpec::One(t) = s.ty {
+        is_type(v, t)
+    } else if !s.one_of.is_empty() {
+        s.one_of.iter().any(|a| takes_type_spec(v, a))
+    } else if let Some(values) = s.enum_vals {
+        values.iter().any(|e| const_same_discriminant(e, v))
+    } else {
+        match &s.const_val {
+            None | Some(ConstVal::Null) => true,
+            Some(c) => const_same_discriminant(c, v),
+        }
+    }
+}
+
+fn shape_spec(s: &SchemaSpec) -> String {
+    let s = resolved_spec(s);
+    if let TypeSpec::One(t) = s.ty {
+        t.to_owned()
+    } else if !s.one_of.is_empty() {
+        s.one_of
+            .iter()
+            .map(shape_spec)
+            .collect::<Vec<_>>()
+            .join(" or ")
+    } else if let Some(values) = s.enum_vals {
+        values
+            .iter()
+            .map(|c| c.to_j().dump())
+            .collect::<Vec<_>>()
+            .join(" or ")
+    } else {
+        s.const_val
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |c| c.to_j().dump())
+    }
+}
+
+fn one_of_error_spec(
+    v: &J,
+    tried: Vec<(&SchemaSpec, Vec<String>, Option<HealInfo>)>,
+    path: &[PathSeg<'_>],
+    errs: &mut Vec<String>,
+    heal: &mut Option<HealInfo>,
+) {
+    let typed: Vec<_> = tried
+        .iter()
+        .filter(|(a, _, _)| takes_type_spec(v, a))
+        .collect();
+    if typed.is_empty() {
+        let shapes: Vec<String> = tried.iter().map(|(a, _, _)| shape_spec(a)).collect();
+        errs.push(format!(
+            "{}: expected {}, got {}",
+            format_path(path),
+            shapes.join(" or "),
+            v.got()
+        ));
+        return;
+    }
+    let declared = |a: &SchemaSpec| {
+        let a = resolved_spec(a);
+        v.obj().map_or(0, |o| {
+            o.keys()
+                .filter(|k| a.property(k.as_str()).is_some())
+                .count()
+        })
+    };
+    let best = typed.iter().map(|(a, _, _)| declared(a)).max().unwrap_or(0);
+    let mut why: Vec<(&Vec<String>, &Option<HealInfo>)> = typed
+        .iter()
+        .filter(|(a, _, _)| declared(a) == best)
+        .map(|(_, e, h)| (e, h))
+        .collect();
+    why.dedup_by(|a, b| a.0 == b.0);
+    match why.as_slice() {
+        [(one, h)] => {
+            if heal.is_none()
+                && let Some(h) = h
+            {
+                *heal = Some(h.clone());
+            }
+            errs.extend(one.iter().cloned());
+        }
+        many => {
+            if heal.is_none()
+                && let Some((_, Some(h))) = many.iter().find(|(_, h)| h.is_some())
+            {
+                *heal = Some(h.clone());
+            }
+            let each: Vec<String> = many.iter().map(|(e, _)| e.join("; ")).collect();
+            errs.push(format!(
+                "{}: matches none of its documented shapes: {}",
+                format_path(path),
+                each.join("; or ")
+            ));
+        }
+    }
+}
+
+const SYNONYMS: &[&[&str]] = &[
+    &["audio", "sfx", "sound"],
+    &["color", "colour"],
+    &["pos", "position"],
+    &["dir", "direction"],
+    &["rot", "rotation"],
+    &["len", "length"],
+    &["vel", "velocity"],
+];
+
+const LIGHT_GUESSES: [&str; 8] = [
+    "sun",
+    "sunlight",
+    "key_light",
+    "light",
+    "lights",
+    "sky_light",
+    "ambient",
+    "time_of_day",
+];
+
+const LIGHT_FIELDS: [&str; 9] = [
+    "look_preset",
+    "lighting",
+    "light_keys",
+    "default_lights",
+    "rim_light",
+    "point_lights",
+    "spot_lights",
+    "background",
+    "aerial_fog",
+];
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let mut before = vec![0usize; bb.len() + 1];
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut cur = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            if i > 0 && j > 0 && ca == bb[j - 1] && ab[i - 1] == cb {
+                cur[j + 1] = cur[j + 1].min(before[j - 1] + 1);
+            }
+        }
+        std::mem::swap(&mut before, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bb.len()]
+}
+
+fn name_parts(s: &str) -> Vec<String> {
+    let mut parts: Vec<String> = s
+        .split(['_', '-', '.'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p = p.to_ascii_lowercase();
+            SYNONYMS
+                .iter()
+                .find(|row| row.contains(&p.as_str()))
+                .map_or(p, |row| row[0].to_owned())
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+fn closeness(query: &str, cand: &str) -> Option<(usize, usize)> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '.' | '_' | '-'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let (q, c) = (norm(query), norm(cand));
+    let q_len = q.chars().count();
+    let shorter = q_len.min(c.chars().count());
+    if c == q {
+        return Some((0, 0));
+    }
+    let (parts, candidate) = (name_parts(query), name_parts(cand));
+    if parts == candidate {
+        Some((1, 0))
+    } else if (shorter >= 3 && (c.contains(&q) || q.contains(&c)))
+        || (parts.len() >= 2 && parts.iter().all(|p| candidate.contains(p)))
+    {
+        Some((2, 0))
+    } else {
+        let d = edit_distance(&q, &c);
+        (d <= (q_len / 3).max(1)).then_some((3, d))
+    }
+}
+
+fn props_of_spec(node: &SchemaSpec, depth: usize) -> BTreeMap<&str, &SchemaSpec> {
+    let mut out = BTreeMap::new();
+    if depth > 4 {
+        return out;
+    }
+    let mut n = resolved_spec(node);
+    if matches!(n.ty, TypeSpec::One("array"))
+        && let Some(it) = n.items
+    {
+        n = resolved_spec(it);
+    }
+    for f in n.properties {
+        out.insert(f.name, &f.schema);
+    }
+    for branch in n.one_of.iter().chain(n.any_of).chain(n.all_of) {
+        for (k, p) in props_of_spec(branch, depth + 1) {
+            out.entry(k).or_insert(p);
+        }
+    }
+    out
+}
+
+/// Pure-Rust BFS hint finder over `&SchemaSpec` (zero `WIRE` parse even on cold error paths).
+fn field_hints_spec(query: &str, node: &SchemaSpec) -> Vec<String> {
+    let mut found: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut level: Vec<(String, &SchemaSpec)> = vec![(String::new(), node)];
+    for depth in 0..5 {
+        let mut next = Vec::new();
+        for (path, v) in &level {
+            for (k, child) in props_of_spec(v, 0) {
+                let p = if path.is_empty() {
+                    k.to_owned()
+                } else {
+                    format!("{path}.{k}")
+                };
+                let whole = closeness(query, &p).filter(|r| r.0 <= 1);
+                if let Some((class, d)) = closeness(query, k)
+                    .into_iter()
+                    .chain(whole)
+                    .min()
+                    .filter(|r| depth == 0 || r.0 != 2)
+                {
+                    found.push((class, depth, d, p.clone()));
+                }
+                next.push((p, child));
+            }
+        }
+        level = next;
+    }
+    found.sort_by(|a, b| (a.0, a.1, a.2, a.3.len(), &a.3).cmp(&(b.0, b.1, b.2, b.3.len(), &b.3)));
+    let Some(&(class, depth, ..)) = found.first() else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .filter(|f| f.1 == depth && (depth == 0 || f.0 == class))
+        .take(3)
+        .map(|f| f.3)
+        .collect()
+}
+
+fn format_alias_heal(a: &crate::spec::capability::SelfHealAlias, root_op: &str) -> HealInfo {
+    let mut hint = format!("{} Example: {}", a.note, a.snippet);
+    if !a.target.starts_with("--") {
+        let command = match a.op {
+            Some(_) => format!("tool describe --op {root_op} --fields {} --json", a.target),
+            None => format!("{} spec", a.target),
+        };
+        hint.push_str(&format!("; run: formframe {command}"));
+    }
+    HealInfo {
+        did_you_mean: Some(a.target.to_owned()),
+        hint,
+    }
+}
+
+fn cold_field_hint(
+    k: &str,
+    s: &SchemaSpec,
+    root_op: &str,
+    path: &[PathSeg<'_>],
+) -> (String, Option<HealInfo>) {
+    if let Some(alias) = crate::spec::capability::lookup_alias(Some(root_op), k) {
+        return (
+            format!("; did you mean '{}'?", alias.target),
+            Some(format_alias_heal(alias, root_op)),
+        );
+    }
+    if LIGHT_GUESSES.contains(&k.to_ascii_lowercase().as_str()) {
+        let props = props_of_spec(s, 0);
+        let lights: Vec<&str> = LIGHT_FIELDS
+            .into_iter()
+            .filter(|f| props.contains_key(f))
+            .collect();
+        if !lights.is_empty() {
+            return (format!("; lighting fields: {}", lights.join(", ")), None);
+        }
+    }
+    let hints = field_hints_spec(k, s);
+    if hints.is_empty() {
+        return (String::new(), None);
+    }
+    let quoted: Vec<String> = hints.iter().map(|h| format!("'{h}'")).collect();
+    let text = format!("; did you mean {}?", quoted.join(", "));
+    let heal = {
+        let first = &hints[0];
+        // --fields descends through arrays by property and through named maps by '*'.
+        let mut field = String::new();
+        for seg in path {
+            match seg {
+                PathSeg::Key(key) => field.push_str(key),
+                PathSeg::MapKey(_) => field.push('*'),
+                PathSeg::Root(_) | PathSeg::Index(_) => continue,
+            }
+            field.push('.');
+        }
+        field.push_str(first);
+        Some(HealInfo {
+            did_you_mean: Some(first.clone()),
+            hint: format!(
+                "use '{first}' (run: formframe tool describe --op {root_op} --fields {field} --json)"
+            ),
+        })
+    };
+    (text, heal)
+}
+
+/// Zero-allocation pass over `s` mirroring `fields_spec`'s exact control flow and `bound` mutations.
+fn check_spec(v: &J, s: &SchemaSpec, allow_refs: bool, bound: &mut bool) -> bool {
+    if allow_refs && matches!(v, J::Str(s) if s.starts_with('@') && s != "@rest") {
+        return true;
+    }
+    if let (Some(kind), J::Str(expr)) = (s.x_time, v) {
+        *bound = true;
+        return crate::bind::check_syntax(expr, kind).is_ok();
+    }
+    if s.x_pos && matches!(v, J::Obj(_)) {
+        *bound = true;
+    }
+    if let Some(key) = s.ref_name {
+        return resolve_ref(key).is_none_or(|target| check_spec(v, target, allow_refs, bound));
+    }
+    let mut ok = true;
+    for part in s.all_of {
+        ok &= check_spec(v, part, allow_refs, bound);
+    }
+    if !s.one_of.is_empty() && !matches_required_choice_spec(v, s.one_of) {
+        let mut any_ok = false;
+        for a in s.one_of {
+            if check_spec(v, a, allow_refs, bound) {
+                any_ok = true;
+            }
+        }
+        if !any_ok {
+            return false;
+        }
+    }
+    if let Some(c) = &s.const_val
+        && !matches!(c, ConstVal::Null)
+        && !c.eq_j(v)
+    {
+        return false;
+    }
+    if let TypeSpec::One(kind) = s.ty
+        && !is_type(v, kind)
+    {
+        return false;
+    }
+    if let J::Num(n) = *v
+        && (s.minimum.is_some_and(|m| n < m)
+            || s.exclusive_minimum.is_some_and(|m| n <= m)
+            || s.maximum.is_some_and(|m| n > m)
+            || s.exclusive_maximum.is_some_and(|m| n >= m))
+    {
+        return false;
+    }
+    if let J::Str(value) = v
+        && let Some(min) = s.min_length
+        && value.chars().count() < min
+    {
+        return false;
+    }
+    if let Some(opts) = s.enum_vals
+        && !opts.iter().any(|o| o.eq_j(v))
+    {
+        return false;
+    }
+    if let J::Arr(a) = v {
+        let min = s.min_items.unwrap_or(0);
+        let max = s.max_items.unwrap_or(u32::MAX as usize);
+        if a.len() < min || a.len() > max {
+            return false;
+        }
+        if s.unique_items && a.iter().enumerate().any(|(i, x)| a[..i].contains(x)) {
+            return false;
+        }
+        if let Some(it) = s.items {
+            for x in a {
+                ok &= check_spec(x, it, allow_refs, bound);
+                if !ok && *bound {
+                    return false;
+                }
+            }
+        }
+    }
+    if let J::Obj(obj) = v {
+        for &k in s.required {
+            if v[k] == J::Null {
+                ok = false;
+            }
+        }
+        if !ok && *bound {
+            return false;
+        }
+        for (k, val) in obj {
+            let field = s.property(k.as_str());
+            if field.is_none() && matches!(s.additional_properties, AddlProps::Closed) {
+                ok = false;
+                if *bound {
+                    return false;
+                }
+                continue;
+            }
+            if *val != J::Null {
+                if let Some(f) = field {
+                    ok &= check_spec(val, f, allow_refs, bound);
+                } else if let AddlProps::Schema(extra) = s.additional_properties {
+                    ok &= check_spec(val, extra, allow_refs, bound);
+                }
+                if !ok && *bound {
+                    return false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// Precompiled zero-parse validator over `&'static SchemaSpec`. Validates the exact same keywords
+/// as [`fields_dyn`] while avoiding path `String` allocations on valid values.
+fn fields_spec<'a>(
+    v: &'a J,
+    s: &'a SchemaSpec,
+    path: &mut Vec<PathSeg<'a>>,
+    allow_refs: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+) {
+    let mut heal = None;
+    let root_op = match path.first().copied() {
+        Some(PathSeg::Root(r)) => r,
+        _ => "",
+    };
+    fields_spec_inner(
+        v, s, path, root_op, allow_refs, false, bound, errs, &mut heal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fields_spec_inner<'a>(
+    v: &'a J,
+    s: &'a SchemaSpec,
+    path: &mut Vec<PathSeg<'a>>,
+    root_op: &str,
+    allow_refs: bool,
+    allow_root_dry_run: bool,
+    bound: &mut bool,
+    errs: &mut Vec<String>,
+    heal: &mut Option<HealInfo>,
+) {
+    if allow_refs && matches!(v, J::Str(s) if s.starts_with('@') && s != "@rest") {
+        return;
+    }
+    if let (Some(kind), J::Str(expr)) = (s.x_time, v) {
+        *bound = true;
+        if let Err(e) = crate::bind::check_syntax(expr, kind) {
+            errs.push(format!("{}: {e}", format_path(path)));
+        }
+        return;
+    }
+    if s.x_pos && matches!(v, J::Obj(_)) {
+        *bound = true;
+    }
+    if let Some(key) = s.ref_name {
+        if let Some(target) = resolve_ref(key) {
+            fields_spec_inner(
+                v,
+                target,
+                path,
+                root_op,
+                allow_refs,
+                allow_root_dry_run,
+                bound,
+                errs,
+                heal,
+            );
+        }
+        return;
+    }
+    for part in s.all_of {
+        fields_spec_inner(
+            v,
+            part,
+            path,
+            root_op,
+            allow_refs,
+            allow_root_dry_run,
+            bound,
+            errs,
+            heal,
+        );
+    }
+    if !s.one_of.is_empty() && !matches_required_choice_spec(v, s.one_of) {
+        let mut any_ok = false;
+        for a in s.one_of {
+            if check_spec(v, a, allow_refs, bound) {
+                any_ok = true;
+            }
+        }
+        if !any_ok {
+            let mut tried = Vec::with_capacity(s.one_of.len());
+            // walked onto `errs` and split off, so `SHOWN` counts the errors before this value too
+            let mark = errs.len();
+            let mut sink_bound = *bound;
+            for a in s.one_of {
+                let mut branch_heal = None;
+                fields_spec_inner(
+                    v,
+                    a,
+                    path,
+                    root_op,
+                    allow_refs,
+                    false,
+                    &mut sink_bound,
+                    errs,
+                    &mut branch_heal,
+                );
+                tried.push((a, errs.split_off(mark), branch_heal));
+            }
+            one_of_error_spec(v, tried, path, errs, heal);
+            return;
+        }
+    }
+    if let Some(c) = &s.const_val
+        && !matches!(c, ConstVal::Null)
+        && !c.eq_j(v)
+    {
+        errs.push(format!(
+            "{}: expected {}, got {}",
+            format_path(path),
+            c.to_j().dump(),
+            v.got()
+        ));
+        return;
+    }
+    if let TypeSpec::One(kind) = s.ty
+        && !is_type(v, kind)
+    {
+        errs.push(format!(
+            "{}: expected {kind}, got {}; check tool describe",
+            format_path(path),
+            v.got()
+        ));
+        return;
+    }
+    if let J::Num(n) = *v
+        && (s.minimum.is_some_and(|m| n < m)
+            || s.exclusive_minimum.is_some_and(|m| n <= m)
+            || s.maximum.is_some_and(|m| n > m)
+            || s.exclusive_maximum.is_some_and(|m| n >= m))
+    {
+        let low = match (s.exclusive_minimum, s.minimum) {
+            (Some(m), _) => format!("> {m}"),
+            (_, Some(m)) => format!(">= {m}"),
+            _ => String::new(),
+        };
+        let high = match (s.exclusive_maximum, s.maximum) {
+            (Some(m), _) => format!("< {m}"),
+            (_, Some(m)) => format!("<= {m}"),
+            _ => String::new(),
+        };
+        let sep = if low.is_empty() || high.is_empty() {
+            ""
+        } else {
+            " and "
+        };
+        errs.push(format!(
+            "{}: value outside documented range: got {n}, expected {low}{sep}{high}",
+            format_path(path)
+        ));
+        return;
+    }
+    if let J::Str(value) = v
+        && let Some(min) = s.min_length
+        && value.chars().count() < min
+    {
+        errs.push(format!(
+            "{}: string too short: got {} characters, need at least {min}",
+            format_path(path),
+            value.chars().count()
+        ));
+        return;
+    }
+    if let Some(opts) = s.enum_vals
+        && !opts.iter().any(|o| o.eq_j(v))
+    {
+        let names = opts.iter().filter_map(|o| match o {
+            ConstVal::Str(st) => Some(*st),
+            _ => None,
+        });
+        let best = v
+            .s()
+            .ok()
+            .and_then(|got| crate::discovery::suggest_closest(got, names));
+        let close = best.map_or(String::new(), |c| format!("did you mean '{c}'? "));
+        if let Some(c) = best
+            && heal.is_none()
+        {
+            *heal = Some(HealInfo {
+                did_you_mean: Some(c.to_owned()),
+                hint: format!("set {} to '{c}'", format_path(path)),
+            });
+        }
+        let why = s.description.map(|d| format!(" ({d})")).unwrap_or_default();
+        let dumped = arr(opts.iter().map(ConstVal::to_j)).dump();
+        errs.push(format!(
+            "{}: {close}choose one of {dumped}{why}",
+            format_path(path)
+        ));
+        return;
+    }
+    if let J::Arr(a) = v {
+        let min = s.min_items.unwrap_or(0);
+        let max = s.max_items.unwrap_or(u32::MAX as usize);
+        if a.len() < min || a.len() > max {
+            let expected = if min == max {
+                format!("exactly {min}")
+            } else if max == u32::MAX as usize {
+                format!("at least {min}")
+            } else {
+                format!("{min}..={max}")
+            };
+            errs.push(format!(
+                "{}: unexpected array length: got {} items, expected {expected}",
+                format_path(path),
+                a.len()
+            ));
+            return;
+        }
+        if s.unique_items && a.iter().enumerate().any(|(i, x)| a[..i].contains(x)) {
+            errs.push(format!("{}: duplicate items", format_path(path)));
+            return;
+        }
+        if let Some(it) = s.items {
+            for (i, x) in a.iter().enumerate() {
+                path.push(PathSeg::Index(i));
+                fields_spec_inner(x, it, path, root_op, allow_refs, false, bound, errs, heal);
+                path.pop();
+            }
+        }
+    }
+    if let J::Obj(obj) = v {
+        for &k in s.required {
+            if v[k] == J::Null {
+                errs.push(format!("{}: supply required field {k}", format_path(path)));
+            }
+        }
+        for (k, val) in obj {
+            if allow_root_dry_run && k == "dry_run" {
+                if !matches!(val, J::Bool(_)) {
+                    errs.push(format!(
+                        "{}.dry_run: expected boolean, got {}; check tool describe",
+                        format_path(path),
+                        val.got()
+                    ));
+                }
+                continue;
+            }
+            let field = s.property(k.as_str());
+            if field.is_none() && matches!(s.additional_properties, AddlProps::Closed) {
+                // past the shown lines only the count is read: skip the schema-wide hint search
+                if errs.len() >= SHOWN {
+                    errs.push(format!("{}: unknown field '{k}'", format_path(path)));
+                    continue;
+                }
+                let name = format_path(path);
+                let mut msg = format!("{name}: unknown field '{k}'");
+                let (hint_txt, field_heal) = cold_field_hint(k, s, root_op, path);
+                msg.push_str(&hint_txt);
+                if heal.is_none() && field_heal.is_some() {
+                    *heal = field_heal;
+                }
+                if !s.properties.is_empty() {
+                    let preview: Vec<&str> = s.properties.iter().map(|f| f.name).take(8).collect();
+                    msg.push_str(&format!(
+                        "; valid: [{}]{}",
+                        preview.join(", "),
+                        if s.properties.len() > 8 { ", ..." } else { "" }
+                    ));
+                }
+                errs.push(format!(
+                    "{msg}; {}",
+                    if path_has_dot(path) {
+                        "check tool describe".to_owned()
+                    } else {
+                        format!("run: formframe tool describe --op {name}")
+                    }
+                ));
+                continue;
+            }
+            if *val != J::Null {
+                if let Some(f) = field {
+                    path.push(PathSeg::Key(k.as_str()));
+                    fields_spec_inner(val, f, path, root_op, allow_refs, false, bound, errs, heal);
+                    path.pop();
+                } else if let AddlProps::Schema(extra) = s.additional_properties {
+                    path.push(PathSeg::MapKey(k.as_str()));
+                    fields_spec_inner(
+                        val, extra, path, root_op, allow_refs, false, bound, errs, heal,
+                    );
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
+fn op_has_ext_hooks(op_spec: &crate::spec::OpSpec, reg: &crate::ext::ExtensionRegistry) -> bool {
+    if reg.find_op(op_spec.name).is_some() {
+        return true;
+    }
+    use crate::ops::HookFields;
+    let has_physics = || reg.physics_hooks().iter().any(|h| h.shot_field().is_some());
+    match op_spec.hook_fields {
+        HookFields::None => false,
+        HookFields::Physics => has_physics(),
+        HookFields::PhysicsScene => has_physics() || !reg.scene_hooks().is_empty(),
+        HookFields::All => {
+            has_physics() || !reg.scene_hooks().is_empty() || !reg.render_hooks().is_empty()
         }
     }
 }
@@ -753,62 +1614,75 @@ pub fn request_template(j: &J) -> R<()> {
 /// The content of a file named by `op`'s `field` meets the shape documented for the inline form,
 /// with errors named as inline (`retarget.timing.tell_s`). A path-only field has no shape to check.
 pub(crate) fn file_content(op: &str, field: &str, v: &J) -> R<()> {
-    let defs = &crate::discovery::schema()["$defs"];
-    let spec = &defs[format!("op_{op}").as_str()]["properties"][field];
-    match spec["oneOf"]
-        .list()?
-        .iter()
-        .find(|s| s["type"] != st("string"))
-    {
+    let Some(op_spec) = crate::spec::find_op(op) else {
+        return Ok(());
+    };
+    let Some(spec) = op_spec.schema.property(field) else {
+        return Ok(());
+    };
+    match spec.one_of.iter().find(|s| s.ty != TypeSpec::One("string")) {
         Some(inline) => {
             let mut errs = Vec::new();
-            fields(
-                v,
-                if field == "views2d" && matches!(v, J::Obj(_)) {
-                    spec
-                } else {
-                    inline
-                },
-                defs,
-                &format!("{op}.{field}"),
-                false,
-                &mut false,
-                &mut errs,
-            )?;
+            let target = if field == "views2d" && matches!(v, J::Obj(_)) {
+                spec
+            } else {
+                inline
+            };
+            let mut path = vec![PathSeg::Root(op), PathSeg::Key(field)];
+            fields_spec(v, target, &mut path, false, &mut false, &mut errs);
             refuse(errs)
         }
         None => Ok(()),
     }
 }
 
-/// `op`'s request schema and the `$defs` it refers to, from the core schema (extension ops and
-/// extension fields carry no `x-time` or `x-pos` nodes).
-pub(crate) fn op_schema(op: &str) -> R<(&'static J, &'static J)> {
-    let defs = &crate::discovery::schema()["$defs"];
-    match &defs[format!("op_{op}").as_str()] {
-        J::Null => fail(&format!(
-            "unknown operation '{op}'; run: formframe tool index"
-        )),
-        spec => Ok((spec, defs)),
-    }
-}
-
 /// The op's own value checks (`OpDef::check`).
 pub(crate) fn op_check(j: &J) -> R<()> {
-    match crate::ops::lookup(j["op"].s()?)
-        .and_then(|o| o.def())
-        .and_then(|d| d.check)
+    let Some(op) = crate::ops::lookup(j["op"].s()?).and_then(|o| o.def()) else {
+        return Ok(());
+    };
+    // Model::clip always resolves @rest to the bind pose, even after a named export.
+    if let crate::ops::Exec::Model(model) = &op.exec
+        && model.motion != crate::ops::MotionEdit::None
+        && !model.is_analysis(&j["mode"])
+        && j["clip"].s().ok() == Some("@rest")
     {
+        return fail(&format!(
+            "{}.clip: @rest is the rest pose; choose a different output clip name",
+            op.name
+        ));
+    }
+    match op.check {
         Some(check) => check(j),
         None => Ok(()),
     }
 }
 
+/// Validate a bundle before publishing it. The fast path avoids walking unrelated
+/// preset references for typo suggestions while the pack is still being loaded.
+pub(crate) fn preset_field(family: &str, key: &str, value: &J) -> R<()> {
+    let owner = match family {
+        "look_preset" => "op_shot",
+        "material_preset" => "material_override",
+        _ => return fail("unknown preset family"),
+    };
+    let field = resolve_ref(owner)
+        .and_then(|schema| schema.property(key))
+        .ok_or_else(|| format!("{family}: unknown field '{key}'"))?;
+    if !check_spec(value, field, false, &mut false) {
+        return fail(&format!(
+            "{family}.{key}: invalid value, got {}",
+            value.got()
+        ));
+    }
+    Ok(())
+}
+
 fn request_inner(j: &J, allow_refs: bool) -> R<()> {
+    crate::preset_pack::check()?;
     crate::ext::check_community_pro_request(j)?;
     let op = j["op"].s()?;
-    let merged = crate::ext::job_schema();
-    let defs = &merged["$defs"];
+    let reg = crate::ext::current();
     let mut errs = Vec::new();
     if let Some(v) = j.obj()?.get("async")
         && !matches!(v, J::Bool(_))
@@ -817,58 +1691,141 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     let found = crate::ops::lookup(op);
     let def = found.as_ref().and_then(|o| o.def());
-    // built-in and extension ops alike, with the extension fields the op takes
-    let spec = match &found {
-        Some(_) => &defs[format!("op_{op}").as_str()],
-        None => &J::Null,
-    };
-    if *spec == J::Null {
-        let all_ops = defs.obj()?.keys().filter_map(|k| k.strip_prefix("op_"));
-        let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
-        if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
-            msg.push_str(&format!("; did you mean '{sugg}'?"));
-        }
-        return fail(&msg);
-    }
     let coordinator = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::Batch));
-    let mut bound = false;
-    fields(
-        j,
-        spec,
-        defs,
-        op,
-        allow_refs || coordinator,
-        &mut bound,
-        &mut errs,
-    )?;
-    // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields`
-    let open = spec["additionalProperties"] != J::Bool(false);
-    for (k, v) in j.obj()? {
-        if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
-            let valid_keys: Vec<&str> = spec["properties"]
-                .obj()
-                .map(|m| {
-                    m.keys()
-                        .map(String::as_str)
-                        .filter(|p| *p != "op")
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut msg = format!("{op}: unknown field '{k}'");
-            msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
-            let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
-            if !preview.is_empty() {
-                msg.push_str(&format!(
-                    "; valid fields: [{}]{}",
-                    preview.join(", "),
-                    if valid_keys.len() > 10 { ", ..." } else { "" }
-                ));
+    let job_control = def.is_some_and(|d| matches!(d.exec, crate::ops::Exec::JobControl));
+    let use_dyn = match &found {
+        Some(crate::ops::Op::Ext(_)) => true,
+        Some(crate::ops::Op::Builtin(d)) => reg.as_deref().is_some_and(|r| op_has_ext_hooks(d, r)),
+        None => {
+            if let Some(a) = crate::spec::capability::lookup_alias(None, op) {
+                let msg = format!(
+                    "unknown operation '{op}'; run: formframe tool index; did you mean '{}'?",
+                    a.target
+                );
+                let h = format_alias_heal(a, op);
+                return crate::fail_heal(msg, h.did_you_mean, h.hint);
             }
-            msg.push_str(&format!("; run: formframe tool describe --op {op}"));
-            errs.push(msg);
+            let mut all_ops: Vec<&str> = crate::spec::OPS.iter().map(|o| o.name).collect();
+            if let Some(r) = reg.as_deref() {
+                all_ops.extend(r.op_specs().map(|o| o.op));
+            }
+            let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
+            if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
+                msg.push_str(&format!("; did you mean '{sugg}'?"));
+                return crate::fail_heal(
+                    msg,
+                    Some(sugg.to_owned()),
+                    format!("use op '{sugg}' (run: formframe tool describe --op {sugg} --json)"),
+                );
+            }
+            return fail(&msg);
+        }
+    };
+    let mut bound = false;
+    let mut heal = None;
+    if use_dyn {
+        let merged = crate::ext::job_schema();
+        let defs = &merged["$defs"];
+        let spec = &defs[format!("op_{op}").as_str()];
+        fields_dyn_inner(
+            j,
+            spec,
+            defs,
+            op,
+            allow_refs || coordinator,
+            job_control,
+            &mut bound,
+            &mut errs,
+        )?;
+        // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields_dyn`
+        let open = spec["additionalProperties"] != J::Bool(false);
+        for (k, v) in j.obj()? {
+            if job_control && k == "dry_run" {
+                continue;
+            }
+            if !open && spec["properties"][k.as_str()] == J::Null {
+                // Closed extension schemas already emitted the error in fields_dyn_inner.
+                // Carry the same structured correction as the compiled validator.
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(op), k) {
+                    heal.get_or_insert_with(|| format_alias_heal(alias, op));
+                }
+            } else if open && *v != J::Null && spec["properties"][k.as_str()] == J::Null {
+                let valid_keys: Vec<&str> = spec["properties"]
+                    .obj()
+                    .map(|m| {
+                        m.keys()
+                            .map(String::as_str)
+                            .filter(|p| *p != "op")
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut msg = format!("{op}: unknown field '{k}'");
+                if let Some(alias) = crate::spec::capability::lookup_alias(Some(op), k) {
+                    msg.push_str(&format!("; did you mean '{}'?", alias.target));
+                    heal.get_or_insert_with(|| format_alias_heal(alias, op));
+                } else {
+                    msg.push_str(&crate::discovery::field_hint_text(k, spec, defs, ""));
+                }
+                let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
+                if !preview.is_empty() {
+                    msg.push_str(&format!(
+                        "; valid fields: [{}]{}",
+                        preview.join(", "),
+                        if valid_keys.len() > 10 { ", ..." } else { "" }
+                    ));
+                }
+                msg.push_str(&format!("; run: formframe tool describe --op {op}"));
+                errs.push(msg);
+            }
+        }
+    } else {
+        let op_spec = def.expect("builtin op has def");
+        let spec = &op_spec.schema;
+        let mut path = vec![PathSeg::Root(op)];
+        fields_spec_inner(
+            j,
+            spec,
+            &mut path,
+            op,
+            allow_refs || coordinator,
+            job_control,
+            &mut bound,
+            &mut errs,
+            &mut heal,
+        );
+        // an op schema closed by `additionalProperties: false` had its unknown fields named by `fields_spec`
+        let open = !matches!(spec.additional_properties, AddlProps::Closed);
+        for (k, v) in j.obj()? {
+            if job_control && k == "dry_run" {
+                continue;
+            }
+            if open && *v != J::Null && spec.property(k.as_str()).is_none() {
+                let valid_keys: Vec<&str> = spec
+                    .properties
+                    .iter()
+                    .map(|f| f.name)
+                    .filter(|&p| p != "op")
+                    .collect();
+                let mut msg = format!("{op}: unknown field '{k}'");
+                let (hint_txt, field_heal) = cold_field_hint(k, spec, op, &path);
+                msg.push_str(&hint_txt);
+                if heal.is_none() && field_heal.is_some() {
+                    heal = field_heal;
+                }
+                let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
+                if !preview.is_empty() {
+                    msg.push_str(&format!(
+                        "; valid fields: [{}]{}",
+                        preview.join(", "),
+                        if valid_keys.len() > 10 { ", ..." } else { "" }
+                    ));
+                }
+                msg.push_str(&format!("; run: formframe tool describe --op {op}"));
+                errs.push(msg);
+            }
         }
     }
-    refuse(errs)?;
+    refuse_heal(errs, heal)?;
     output_extension(
         op,
         found
@@ -1195,7 +2152,30 @@ pub(crate) fn pyramid_rules(j: &J) -> R<()> {
     }
     Ok(())
 }
-pub(crate) fn ik_rules(j: &J) -> R<()> {
+pub(crate) fn job_wait_rules(j: &J) -> R<()> {
+    if j["job_id"] != J::Null && j["job_ids"] != J::Null {
+        return fail("supply job_id or job_ids");
+    }
+    Ok(())
+}
+pub(crate) fn undo_rules(j: &J) -> R<()> {
+    if j["output"] == J::Null && matches!(j["in_place"], J::Null | J::Bool(false)) {
+        return fail("undo: specify 'output' or 'in_place': true");
+    }
+    // In-place rollback replaces the destination and consumes the model's checkpoint.
+    if j["in_place"] == J::Bool(true)
+        && let Ok(out) = j["output"].s()
+        && crate::pal::paths::canonical_key(Path::new(out))?
+            != crate::pal::paths::canonical_key(Path::new(j["model"].s()?))?
+    {
+        return fail("undo: remove in_place when writing to a different output");
+    }
+    Ok(())
+}
+pub(crate) fn clip_edit_rules(j: &J) -> R<()> {
+    if !matches_required_choice_spec(j, crate::spec::motion::OP_CLIP_EDIT_SCHEMA.any_of) {
+        return fail("clip-edit requires source_clip, keyposes, solve_6dof, or locomotion");
+    }
     if crate::batch::dependencies(&j["ik_targets"]).is_empty() {
         for g in j["ik_targets"].list()? {
             crate::shot_world::validate_ik(g, false)?;
@@ -1219,10 +2199,7 @@ pub(crate) fn shot_async_rules(j: &J) -> R<()> {
         .chain(crate::shot::sidecars(j))
         .filter(|p| !p.starts_with('@'))
     {
-        #[cfg(windows)]
-        let key = path.to_lowercase();
-        #[cfg(not(windows))]
-        let key = path;
+        let key = crate::pal::paths::text_key(path);
         if !paths.insert(key) {
             return fail(&format!("shot: duplicate output path: {path}"));
         }
@@ -1352,6 +2329,15 @@ pub fn render_size(j: &J) -> R<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_fields_use_the_render_contract() {
+        assert!(preset_field("look_preset", "exposure", &J::Num(1.25)).is_ok());
+        assert!(preset_field("look_preset", "tonemap_mode", &st("typo")).is_err());
+        assert!(preset_field("material_preset", "roughness", &J::Num(0.4)).is_ok());
+        assert!(preset_field("material_preset", "roughness", &J::Num(-1.0)).is_err());
+        assert!(preset_field("material_preset", "unknown", &J::Bool(true)).is_err());
+    }
 
     #[test]
     fn resolved_inputs_keep_camera_roles_and_nested_file_order() -> R<()> {
@@ -1743,6 +2729,90 @@ mod tests {
     }
 
     #[test]
+    fn nested_hints_point_to_resolvable_schema_paths() {
+        for (extra, field) in [
+            (r#""lens":{"motion_blru":true}"#, "lens.motion_blur"),
+            (
+                r#""actors":[{"model":"a.glb","cloth_sway":{"material":"m","SkirtWindDrga":1}}]"#,
+                "actors.cloth_sway.SkirtWindDrag",
+            ),
+            (
+                r#""actors":[{"model":"a.glb","cloth_sway":{"material":"m","SkirtHz":1}}]"#,
+                "actors.cloth_sway",
+            ),
+            (
+                r#""ui":{"subtitles":{"speakers":{"a.b":{"lable":"T"}}}}"#,
+                "ui.subtitles.speakers.*.label",
+            ),
+        ] {
+            let err =
+                request(&shot(&format!(r#","output":"a.png","frame":0,{extra}"#))).unwrap_err();
+            let hint = &err.downcast_ref::<crate::HintError>().unwrap().hint;
+            assert!(hint.contains(&format!("--fields {field} --json")), "{hint}");
+            crate::discovery::describe_op_brief("shot", Some(&[field.into()]), false).unwrap();
+        }
+    }
+
+    #[test]
+    fn dry_run_checks_job_ids_undo_destination_and_clip_source() {
+        for (job, expected) in [
+            (
+                r#"{"op":"job-wait","job_id":"a","job_ids":["b"]}"#,
+                "job_id or job_ids",
+            ),
+            (r#"{"op":"undo","model":"a.glb"}"#, "in_place"),
+            (
+                r#"{"op":"undo","model":"a.glb","in_place":false}"#,
+                "in_place",
+            ),
+            (
+                r#"{"op":"undo","model":"a.glb","in_place":true,"output":"b.glb"}"#,
+                "different output",
+            ),
+            (
+                r#"{"op":"clip-edit","model":"a.glb","clip":"Walk","output":"b.glb"}"#,
+                "source_clip",
+            ),
+        ] {
+            let mut job = parse(job.as_bytes()).unwrap();
+            for dry in [true, false] {
+                job["dry_run"] = J::Bool(dry);
+                let err = request(&job).unwrap_err().to_string();
+                assert!(err.contains(expected), "{err}");
+            }
+        }
+        for job in [
+            r#"{"op":"job-wait","job_ids":["a","b"]}"#,
+            r#"{"op":"undo","model":"a.glb","in_place":true}"#,
+            r#"{"op":"undo","model":"a.glb","in_place":true,"output":"./a.glb"}"#,
+            r#"{"op":"clip-edit","model":"a.glb","clip":"Walk","source_clip":"@rest","output":"b.glb"}"#,
+        ] {
+            request(&parse(job.as_bytes()).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn rest_pose_is_an_input_not_an_exported_clip_name() {
+        for op in ["clip-edit", "retarget", "align", "silhouette-fit"] {
+            let mut job = crate::discovery::template(Some(op), true).unwrap();
+            job["clip"] = st("@rest");
+            let err = request(&job).unwrap_err().to_string();
+            assert!(
+                err.contains("@rest") && err.contains("output clip"),
+                "{op}: {err}"
+            );
+        }
+        let mut root = crate::discovery::template(Some("root-motion"), true).unwrap();
+        root["clip"] = st("@rest");
+        root["mode"] = st("extract");
+        request(&root).unwrap();
+        root["mode"] = st("keep");
+        root["output"] = st("out.glb");
+        assert!(request(&root).unwrap_err().to_string().contains("@rest"));
+        request(&shot(r#","clip":"@rest","frame":0,"output":"a.png""#)).unwrap();
+    }
+
+    #[test]
     fn particle_fields_of_other_kinds_are_rejected() {
         let particle = |p: &str| {
             request(&shot(&format!(
@@ -1778,5 +2848,255 @@ mod tests {
         let err2 = request(&bad_op).unwrap_err().to_string();
         assert!(err2.contains("mesh-polish"), "got: {err2}");
         assert!(err2.contains("tool index"), "got: {err2}");
+    }
+
+    fn assert_spec_matches_dyn(v: &J, op: &str, allow_refs: bool, ctx: &str) {
+        let raw_schema = crate::discovery::schema();
+        let defs = &raw_schema["$defs"];
+        let dyn_spec = &defs[format!("op_{op}").as_str()];
+        let spec = &crate::spec::find_op(op).unwrap().schema;
+
+        let mut dyn_errs = Vec::new();
+        let mut dyn_bound = false;
+        fields_dyn(
+            v,
+            dyn_spec,
+            defs,
+            op,
+            allow_refs,
+            &mut dyn_bound,
+            &mut dyn_errs,
+        )
+        .unwrap();
+
+        let mut spec_errs = Vec::new();
+        let mut spec_bound = false;
+        let mut path = vec![PathSeg::Root(op)];
+        fields_spec(
+            v,
+            spec,
+            &mut path,
+            allow_refs,
+            &mut spec_bound,
+            &mut spec_errs,
+        );
+
+        assert_eq!(
+            spec_bound, dyn_bound,
+            "{ctx}: bound mismatch (spec={spec_bound}, dyn={dyn_bound})"
+        );
+        assert_eq!(spec_errs, dyn_errs, "{ctx}: errs mismatch");
+    }
+
+    #[test]
+    fn fields_spec_matches_fields_dyn_on_templates_and_adversarial_cases() {
+        for op_spec in crate::spec::OPS {
+            for minimal in [true, false] {
+                if let Ok(tmpl) = crate::discovery::template(Some(op_spec.name), minimal) {
+                    let coordinator = matches!(op_spec.exec, crate::ops::Exec::Batch);
+                    assert_spec_matches_dyn(
+                        &tmpl,
+                        op_spec.name,
+                        true,
+                        &format!("template {} minimal={minimal}", op_spec.name),
+                    );
+                    assert_spec_matches_dyn(
+                        &tmpl,
+                        op_spec.name,
+                        coordinator,
+                        &format!("template {} minimal={minimal} strict", op_spec.name),
+                    );
+                }
+            }
+        }
+
+        let cases: &[(&str, bool, &str)] = &[
+            // @step_id vs @rest
+            (
+                "shot",
+                true,
+                r#"{"op":"shot","model":"@prev.model","output":"@out","frame":"@f"}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":"@bad"}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","clip":"@rest","output":"f.png","frame":0}"#,
+            ),
+            (
+                "shot",
+                true,
+                r#"{"op":"shot","model":"a.glb","clip":"@rest","output":"f.png","frame":0}"#,
+            ),
+            // oneOf type mismatch, best-matching object shape, tie
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"vignette":"bad"}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"vignette":{"strength":9}}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"background":{"top":[1,2,3],"bottom":[1,2,3],"bogus":1}}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"volumetric_scale":"fast"}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"follow_actor":{"actor":0,"fov_deg":179}}"#,
+            ),
+            // unknown fields with typo & nested-field hints
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"radial_blur":{"strength":0.2}}"#,
+            ),
+            (
+                "mesh-polish",
+                false,
+                r#"{"op":"mesh-polish","model":"a.glb","output":"b.glb","bevel_raduis":0.01}"#,
+            ),
+            (
+                "clip-edit",
+                false,
+                r#"{"op":"clip-edit","model":"a.glb","output":"b.glb","bake_physics":{"cloth_sway":{"material":"m","SkirtWindDrg":3}}}"#,
+            ),
+            // enum typo + description
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"tonemap_mode":"agxx"}"#,
+            ),
+            // const mismatch
+            (
+                "shot",
+                false,
+                r#"{"op":"not-shot","model":"a.glb","output":"f.png","frame":0}"#,
+            ),
+            // numeric bounds (min, exclusiveMin, max, exclusiveMax)
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":-1}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"grain":{"size":0}}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"material_overrides":[{"match":"wall","roughness":1.1}]}"#,
+            ),
+            // minLength including multi-byte UTF-8
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"material_overrides":[{"match":"","shader":"wood_plank"}]}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"material_overrides":[{"match":"한","shader":"wood_plank"}]}"#,
+            ),
+            // minItems / maxItems / uniqueItems
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"color_balance":{"gamma":[1,0]}}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"color_balance":{"gamma":[1,0,1,1]}}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"passes":["rgb","rgb"]}"#,
+            ),
+            // required
+            ("score", false, r#"{"op":"score"}"#),
+            // x-time valid/invalid
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.mp4","hitstops":[{"t":"0.5s","duration_s":0.1}]}"#,
+            ),
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.mp4","hitstops":[{"t":"@@bad!!","duration_s":0.1}]}"#,
+            ),
+            // x-pos object bind
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"point_lights":[{"pos":{"actor":0,"bone":"head"}}]}"#,
+            ),
+            // oneOf with x-time in a failing sibling or nested object
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.mp4","ui":{"layers":[{"t0":"0.5s","shape":{"rect":{"w":0.2,"h":0.1}}}]}}"#,
+            ),
+            // SHOWN overflow (> 20 unknown fields on a closed nested object)
+            (
+                "shot",
+                false,
+                r#"{"op":"shot","model":"a.glb","output":"f.png","frame":0,"vignette":{"a0":1,"a1":1,"a2":1,"a3":1,"a4":1,"a5":1,"a6":1,"a7":1,"a8":1,"a9":1,"b0":1,"b1":1,"b2":1,"b3":1,"b4":1,"b5":1,"b6":1,"b7":1,"b8":1,"b9":1,"c0":1,"c1":1,"c2":1}}"#,
+            ),
+            // additionalProperties schema validation
+            (
+                "score",
+                false,
+                r#"{"op":"score","model":"a.glb","video":"v.mp4","bone_weights":{"hips":"nan"}}"#,
+            ),
+        ];
+
+        for &(op, allow_refs, raw) in cases {
+            let v = parse(raw.as_bytes()).unwrap();
+            assert_spec_matches_dyn(&v, op, allow_refs, raw);
+        }
+
+        // Direct differential parity on every examples/*.json file.
+        let ex_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut ex_entries: Vec<_> = std::fs::read_dir(&ex_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        ex_entries.sort();
+        for path in ex_entries {
+            let bytes = std::fs::read(&path).unwrap();
+            let v = parse(&bytes).unwrap();
+            let op = v["op"].s().unwrap();
+            let allow_refs = matches!(
+                crate::spec::find_op(op).unwrap().exec,
+                crate::ops::Exec::Batch
+            );
+            assert_spec_matches_dyn(&v, op, allow_refs, &path.display().to_string());
+        }
+
+        // Direct file_content parity against raw schema for views2d and inline objects.
+        let bad_cfg = parse(br#"{"allow_fal":true}"#).unwrap();
+        let e = file_content("score", "config", &bad_cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("score.config") && e.contains("allow_fal"), "{e}");
     }
 }

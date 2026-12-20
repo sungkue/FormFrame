@@ -8,7 +8,7 @@
 
 - **모델링 · 정량 QA (`make-model`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: 내장 절차적 모델링, 모서리 베벨·음각 홈, QEM 단순화, 곡률/캐비티/마모 PBR 베이킹, 폐쇄 루프 조형 진단.
 - **자동 리깅 · 모션 파이프라인 (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: 복셀 측지선 스키닝, 멀티뷰·실루엣 모캡, 120Hz 2차 물리, 무비디오 키포즈 합성, 트랜잭션 롤백.
-- **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스를 지원한다.
+- **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스(`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`)와 2종 진단 패스(`zebra`, `curvature`)를 지원한다.
 - **컷신 편집 · DAG 배치 (`edit`, `framing-qa`, `beat-detect`, `batch`)**: 멀티샷 `xfade`·다중 오디오 믹싱, 무렌더 구도 QA, 비트 검출, 상주 데몬(Named Pipe / Unix 도메인 소켓) 기반 병렬 배치를 제공한다.
 - Rust 2024 에디션을 지원하는 도구 체인으로 오프라인 빌드할 수 있다. MP4 컷신 예제를 포함한 영상·오디오 처리에는 `PATH`의 `ffmpeg`와 `ffprobe` 5.1 이상이 필요하다. 실행 파일을 직접 지정하려면 `FORMFRAME_FFMPEG`에 `ffmpeg` 경로를 설정하고 `ffprobe`를 같은 폴더에 둔다.
 
@@ -169,7 +169,7 @@ AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으�
 .\target\release\formframe.exe tool describe --json
 ~~~
 
-배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`와 `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 NTFS를 사용한다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 2~32), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 256~65536)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 Windows가 코어를 선택한다. `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
+배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`와 `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 NTFS를 사용한다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 1~256), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 256~65536)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 Windows가 코어를 선택한다. `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
 
 `--cpu-pct`(10~100, Windows 기본 80)는 데몬과 자식 인코더에 함께 적용한다. 100은 CPU 제한을 해제한다. 스레드 수와 메모리 예산은 데몬 시작 시 결정한다. 캐시 기본 예산은 물리 RAM의 25%다. `FORMFRAME_CACHE_TTL_S`의 기본값은 0이며 양수로 설정하면 지정한 초가 지난 미사용 모델과 GPU 자산을 회수한다.
 
@@ -189,7 +189,7 @@ AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으�
 '{"op":"inspect","model":"./assets/character.glb"}' | .\target\release\formframe.exe submit --standalone --json -
 ~~~
 
-상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. 데몬을 `formframe serve --pipe NAME`으로 띄우고 Windows에서는 로컬 파이프 `\\.\pipe\formframe-v1-NAME`, macOS·Linux에서는 Unix 도메인 소켓 `<tmp>/ff-NAME.sock`에 요청당 한 번 연결한다. 이름 없이 띄운 데몬의 주소는 빌드마다 다르므로 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
+상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. `formframe serve`로 데몬을 띄우면 Windows에서는 공용 로컬 파이프 `\\.\pipe\formframe-v1.shared-<id>`, macOS·Linux에서는 Unix 도메인 소켓 `/tmp/ff-<UID>/shared-<id>.sock`에 요청당 한 번 연결한다(`--pipe`는 호환용 별칭이며 공용 데몬을 그대로 사용한다). 정확한 `<id>`(패키지·스키마·에디션 해시)는 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. 요청은 8바이트 호환성 태그 뒤에 4바이트 little-endian uint32 길이 접두사와 UTF-8 JSON을 붙인다. 응답은 4바이트 little-endian uint32 길이 접두사 뒤에 UTF-8 JSON이 오며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
 
 ## 명시적 프로파일을 쓰는 경우
 
@@ -218,7 +218,7 @@ AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으�
 
 ~~~powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets --offline
+cargo clippy --all-targets --offline -- -D warnings
 cargo test --offline --release
 cargo build --release --offline
 ~~~
@@ -360,7 +360,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 }
 ```
 
-비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`는 사용 가능한 인코더를 `libx264`, `h264_mf`, `h264_videotoolbox`, `mpeg4` 순으로 고르며 응답의 `encoder`에 실제 이름을 기록한다.
+비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`는 `auto`/`gpu` 모드에서 `h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4` 순으로(`--renderer cpu` 또는 `160×64` 미만 프레임은 소프트웨어 체인 `libx264` → `h264_mf` → `mpeg4` 순으로) 사용 가능한 첫 인코더를 고르며 응답의 `encoder`에 실제 이름을 기록한다.
 
 ## 액션 이펙트(VFX)와 멀티샷 컷신(edit)
 

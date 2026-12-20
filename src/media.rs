@@ -1,5 +1,5 @@
 //! FFmpeg tool discovery, persistent probe cache and encoder selection.
-use crate::{R, fail, json::*};
+use crate::{R, json::*};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -232,7 +232,40 @@ pub(crate) fn ffmpeg() -> &'static Path {
     &ff_tools().0
 }
 pub(crate) fn ffprobe() -> &'static Path {
-    &ff_tools().1
+    // Apply the explicit override after discovery, including on a persistent cache hit.
+    static PROBE: OnceLock<PathBuf> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        std::env::var_os("FORMFRAME_FFPROBE")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ff_tools().1.clone())
+    })
+}
+
+mod diagnostic;
+pub(crate) use diagnostic::{FF_HINT, launch_error};
+
+pub(crate) fn child_output(cmd: &mut Command) -> R<std::process::Output> {
+    crate::system::child_output(cmd).map_err(|e| {
+        if e.is::<std::io::Error>() {
+            Box::new(launch_error(format!(
+                "{}: {e}",
+                cmd.get_program().to_string_lossy()
+            ))) as _
+        } else {
+            e
+        }
+    })
+}
+
+#[test]
+fn missing_media_executable_has_structured_hint() {
+    let path = std::env::temp_dir().join(format!("absent-formframe-media-{}", std::process::id()));
+    let err = child_output(&mut Command::new(&path)).unwrap_err();
+    let hint = err.downcast_ref::<crate::HintError>().unwrap();
+    assert!(hint.hint.contains("FORMFRAME_FFPROBE"));
+    assert!(hint.hint.contains("FORMFRAME_FFMPEG"));
+    assert!(hint.error.contains(&*path.to_string_lossy()));
 }
 /// Parses `ffmpeg -version` output to choose between `-/filter_complex` (FFmpeg 7.0+ /
 /// `libavfilter` major >= 10) and `-filter_complex_script` (FFmpeg < 7.0, removed in 8+/9+).
@@ -300,6 +333,11 @@ pub(crate) enum EncodingProfile {
 impl EncodingProfile {
     pub(crate) fn from_job(j: &J) -> Self {
         if j["encoding_profile"].s().ok() == Some("legacy") {
+            if j["dry_run"] != J::Bool(true) {
+                crate::system::input_warning(
+                    "encoding_profile 'legacy' uses non-deterministic encoder flags (-shortest / zerolatency); prefer 'quality' for reproducible video output".into(),
+                );
+            }
             Self::Legacy
         } else {
             Self::Quality
@@ -511,11 +549,14 @@ pub(crate) fn codec_for(
         "libx264" => LIBX264,
         _ => return Ok(profile.video(MPEG4)),
     };
-    let encoders = ff_encoders().ok_or("ffmpeg encoder query failed")?;
+    let Some(encoders) = ff_encoders() else {
+        return crate::fail_hint("ffmpeg encoder query failed", FF_HINT);
+    };
     if !lists_encoder(&encoders, name) {
-        return fail(&format!(
-            "requested encoder '{name}' is unavailable in ffmpeg"
-        ));
+        return crate::fail_hint(
+            format!("requested encoder '{name}' is unavailable in ffmpeg"),
+            FF_HINT,
+        );
     }
     // Forced NVENC historically used CQ 20, distinct from automatic NVENC.
     if profile == EncodingProfile::Legacy && name == "h264_nvenc" {

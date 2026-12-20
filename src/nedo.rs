@@ -4,7 +4,7 @@ use crate::{R, V, fail, system};
 use std::{
     io::{Read, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -182,6 +182,7 @@ impl Cloth {
             |key, b| key.capacity() + b.capacity(),
         )?;
         let floats = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap()) as f64;
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         for (v, b) in self
             .positions
             .iter_mut()
@@ -198,11 +199,16 @@ impl Cloth {
     }
 }
 
+const NEDO_HINT: &str = "Set FORMFRAME_NEDO_HOME to a compatible nedo/ and nedo-env/ installation with checkpoints/2026-12-05.pt. See docs/CLI.md.";
+
 fn home() -> R<PathBuf> {
     if let Some(path) = std::env::var_os("FORMFRAME_NEDO_HOME") {
+        if path.is_empty() {
+            return fail("FORMFRAME_NEDO_HOME is empty");
+        }
         return Ok(path.into());
     }
-    let path = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    let path = std::env::var_os(crate::pal::sidecar::HOME_ENV)
         .map(PathBuf::from)
         .and_then(|p| std::fs::read_to_string(p.join(".formframe/nedo-home.txt")).ok());
     match path {
@@ -231,21 +237,12 @@ impl Drop for Worker {
 impl Worker {
     fn start() -> R<Self> {
         let home = home()?.canonicalize()?;
-        let python = home.join(if cfg!(windows) {
-            "nedo-env/Scripts/python.exe"
-        } else {
-            "nedo-env/bin/python"
-        });
+        let python = home.join(crate::pal::sidecar::NEDO_PYTHON);
         let root = home.join("nedo");
         if !python.is_file() || !root.join("checkpoints/2026-12-05.pt").is_file() {
             return fail("NeDO runtime or checkpoint missing; check FORMFRAME_NEDO_HOME");
         }
-        let mut cmd = Command::new(python);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+        let mut cmd = crate::pal::sidecar::background(&python);
         let code = concat!(
             include_str!("../tools/nedo_solver.py"),
             "\n",
@@ -297,6 +294,7 @@ impl Worker {
                         }
                         let mut out = vec![0; job.expected];
                         rx.read_exact(&mut out)?;
+                        #[allow(clippy::chunks_exact_to_as_chunks)]
                         if out
                             .chunks_exact(4)
                             .any(|b| !f32::from_le_bytes(b.try_into().unwrap()).is_finite())
@@ -332,7 +330,10 @@ fn solve(mesh: Arc<Vec<u8>>, data: Vec<u8>, expected: usize) -> R<Vec<u8>> {
     };
     system::check_canceled()?;
     if slot.is_none() {
-        *slot = Some(Worker::start()?);
+        *slot = Some(match Worker::start() {
+            Ok(worker) => worker,
+            Err(e) => return crate::fail_hint(format!("NeDO startup failed: {e}"), NEDO_HINT),
+        });
     }
     let (reply, result) = mpsc::channel();
     let run = (|| {
@@ -359,10 +360,14 @@ fn solve(mesh: Arc<Vec<u8>>, data: Vec<u8>, expected: usize) -> R<Vec<u8>> {
             }
         }
     })();
-    if run.is_err() {
-        *slot = None;
+    match run {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            *slot = None;
+            system::check_canceled()?;
+            crate::fail_hint(e.to_string(), NEDO_HINT)
+        }
     }
-    run
 }
 
 #[test]

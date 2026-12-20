@@ -9,6 +9,7 @@ mod generators;
 pub mod grain;
 mod grain_uv;
 pub mod kits;
+pub mod korean;
 pub mod layout;
 pub(crate) mod leaf_lod;
 pub mod materials;
@@ -432,34 +433,7 @@ fn preview_path_from_job(job: &J) -> Option<&str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Compare existing inputs and not-yet-created outputs through the nearest existing ancestor.
-fn path_key(p: &std::path::Path) -> R<std::path::PathBuf> {
-    let absolute = std::path::absolute(p)?;
-    // Canonicalizing a Windows named pipe connects to the sole script reader's endpoint.
-    #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = absolute.components().next()
-        && let std::path::Prefix::DeviceNS(name) | std::path::Prefix::Verbatim(name) = prefix.kind()
-        && name.eq_ignore_ascii_case("pipe")
-    {
-        return Ok(absolute);
-    }
-    for base in absolute.ancestors() {
-        if let Ok(mut key) = base.canonicalize() {
-            for part in absolute.strip_prefix(base)?.components() {
-                if part == std::path::Component::ParentDir {
-                    key.pop();
-                } else {
-                    key.push(part);
-                }
-            }
-            #[cfg(windows)]
-            let key = std::path::PathBuf::from(key.to_string_lossy().to_lowercase());
-            return Ok(key);
-        }
-    }
-    Ok(absolute)
-}
-
+use crate::pal::paths::canonical_key as path_key;
 pub(crate) fn check_outputs(job: &J) -> R<()> {
     check_outputs_with_report(job, None)
 }
@@ -692,6 +666,7 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
     if !dry_run && let Some(out_path) = out_opt {
         apply_optional_wear_and_shot(job, out_path, overwrite, &mut rep)?;
     }
+    attach_script_affordances(&scene, &mut rep);
     Ok(rep)
 }
 
@@ -954,7 +929,120 @@ pub fn execute(job: &J) -> R<J> {
         rep["preview"] = crate::st(pp);
     }
     apply_optional_wear_and_shot(job, &sp.output, overwrite, &mut rep)?;
+    attach_spec_affordances(job, &sp, &mut rep);
     Ok(rep)
+}
+
+fn has_non_empty_alert(alerts: &J) -> bool {
+    let Ok(map) = alerts.obj() else { return false };
+    ["open_edge_parts", "non_manifold_parts", "completely_buried"]
+        .iter()
+        .any(|&k| match map.get(k) {
+            Some(J::Obj(o)) => !o.is_empty(),
+            Some(J::Arr(a)) => !a.is_empty(),
+            _ => false,
+        })
+}
+
+fn has_diagnostic_alert(diag: &J) -> bool {
+    if diag["completely_buried"]
+        .list()
+        .is_ok_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    diag["mesh_facts"].obj().is_ok_and(|facts| {
+        facts.values().any(|f| {
+            matches!(f["open_edges"], J::Num(n) if n > 0.0)
+                || matches!(f["non_manifold_edges"], J::Num(n) if n > 0.0)
+        })
+    })
+}
+
+fn is_transparent_hint(name: &str, look: &str, alpha: f64) -> bool {
+    if alpha < 0.999 {
+        return true;
+    }
+    let has_word = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        ["glass", "crystal", "transparent", "translucent", "water"]
+            .iter()
+            .any(|kw| l.contains(kw))
+    };
+    has_word(name) || has_word(look)
+}
+
+fn push_modeler_affordances(
+    has_alerts: bool,
+    has_weapon: bool,
+    has_cloth: bool,
+    is_static_photoreal: bool,
+    rep: &mut J,
+) {
+    let mut cands = Vec::with_capacity(7);
+    if has_alerts {
+        cands.push("mesh-qa");
+        cands.push("mesh-polish");
+    }
+    if has_weapon {
+        cands.push("shot.vfx_trails");
+        cands.push("trigger:on_hitstop");
+    }
+    if has_cloth {
+        cands.push("shot.cloth_sway");
+        cands.push("clip-edit.bake_physics");
+    }
+    if is_static_photoreal {
+        cands.push("shot --photoreal on");
+    }
+    if let Some(aff) = crate::spec::capability::pack_affordances(&cands) {
+        rep["affordances"] = aff;
+    }
+}
+
+fn is_unrigged(rep: &J) -> bool {
+    rep["rig"] == J::Null || rep["rig"].obj().is_ok_and(|o| o.is_empty())
+}
+
+fn attach_spec_affordances(job: &J, sp: &types::Spec, rep: &mut J) {
+    let has_alerts =
+        has_non_empty_alert(&rep["alerts"]) || has_diagnostic_alert(&rep["diagnostics"]);
+    let has_weapon = sp.parts.keys().any(|k| crate::inspect::is_weapon_name(k));
+    let mut has_cloth = false;
+    let mut has_transparent = false;
+    for (name, part) in &sp.parts {
+        has_cloth |=
+            crate::inspect::is_cloth_name(name) || part.deform == Some(types::DeformTag::Cloth);
+        if let Some(mn) = part.mat.as_deref() {
+            has_cloth |= crate::inspect::is_cloth_name(mn);
+            if let Some(m) = sp.materials.get(mn) {
+                let explicit_look = job["materials"][mn]["look"] != J::Null;
+                has_cloth |= explicit_look && crate::inspect::is_cloth_name(&m.look);
+                has_transparent |= is_transparent_hint(mn, &m.look, m.linear_rgba[3]);
+            }
+        }
+    }
+    let is_static_photoreal = is_unrigged(rep) && !has_transparent;
+    push_modeler_affordances(has_alerts, has_weapon, has_cloth, is_static_photoreal, rep);
+}
+
+fn attach_script_affordances(scene: &script::ScriptScene, rep: &mut J) {
+    let has_alerts = has_non_empty_alert(&rep["alerts"]);
+    let mut has_weapon = false;
+    let mut has_cloth = false;
+    let mut has_transparent = false;
+    for part in &scene.parts {
+        has_weapon |= crate::inspect::is_weapon_name(&part.name);
+        has_cloth |=
+            crate::inspect::is_cloth_name(&part.name) || crate::inspect::is_cloth_name(&part.mat);
+        if let Some(m) = scene.materials.get(&part.mat) {
+            has_cloth |=
+                crate::inspect::is_cloth_name(&m.name) || crate::inspect::is_cloth_name(&m.look);
+            has_transparent |= is_transparent_hint(&m.name, &m.look, m.linear_rgba[3]);
+        }
+    }
+    let is_static_photoreal = is_unrigged(rep) && !has_transparent;
+    push_modeler_affordances(has_alerts, has_weapon, has_cloth, is_static_photoreal, rep);
 }
 
 /// The open-edge alert already lists every affected part and count. Keep that

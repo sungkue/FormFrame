@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 mod common;
 use common::json::{Val, parse_json};
 use common::run_cli_parsed;

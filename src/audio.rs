@@ -341,7 +341,8 @@ pub fn execute(j: &J) -> R<J> {
     let mut child = command
         .args(["-vn", "-ac", "1", "-ar", "22050", "-f", "f32le", "pipe:1"])
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(crate::media::launch_error)?;
     let mut capped = BufReader::new(child.stdout.take().unwrap()).take(bytes);
     let result = crate::system::encoder(&child).and_then(|_| {
         let r = analyze(&mut capped, j)?;
@@ -356,7 +357,7 @@ pub fn execute(j: &J) -> R<J> {
     let status = child.wait()?;
     let (analysis, cut) = result?;
     if !status.success() {
-        return fail("ffmpeg audio decode failed");
+        return crate::fail_hint("ffmpeg audio decode failed", crate::media::FF_HINT);
     }
     if cut {
         crate::system::adjusted(

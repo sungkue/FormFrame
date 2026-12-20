@@ -1,3 +1,9 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::bool_assert_comparison,
+    clippy::collapsible_if
+)]
 mod common;
 use common::json::{Val, parse_json};
 

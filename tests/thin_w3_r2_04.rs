@@ -1,3 +1,4 @@
+#![allow(clippy::manual_is_multiple_of)]
 //! R2-04 look data: old look presets keep today's values and each `_v2` names the look it corrects, tagged
 //! colours read the same as the bare form, set-dressing material presets render, `erosion_noise` bakes
 //! a dissolve image from UV0, and `material_overrides[].actor` scopes a rule to one shot actor.

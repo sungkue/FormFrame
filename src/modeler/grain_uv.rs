@@ -5,23 +5,34 @@ fn axis(v: V, i: usize) -> f64 {
     [v.0, v.1, v.2][i]
 }
 
+/// Sizes closer than this ratio count as equal, so float noise never turns the grain.
+const TIE: f64 = 1.0 + 1e-6;
+
 fn argmax(f: impl Fn(usize) -> f64) -> usize {
-    (1..3).fold(0, |m, i| if f(i) > f(m) { i } else { m })
+    (1..3).fold(0, |m, i| if f(i) > f(m) * TIE { i } else { m })
+}
+
+/// Grain axis (longest side) and end-cut U axis (thinnest side, whichever axis it was built along).
+fn board_axes(size: V) -> (usize, usize) {
+    let grain = argmax(|i| axis(size, i));
+    let (a, b) = ((grain + 1) % 3, (grain + 2) % 3);
+    let b_thinner = axis(size, b) * TIE < axis(size, a);
+    (grain, if b_thinner { b } else { a })
 }
 
 /// Longest local extent is the board grain (U); each vertex is mapped by its own (hard) normal.
 pub(super) fn apply(mesh: &mut super::RawMesh) {
     let Some(bb) = mesh.aabb() else { return };
     debug_assert_eq!(mesh.pos.len(), mesh.nrm.len());
-    let grain = argmax(|i| axis(bb.max, i) - axis(bb.min, i));
+    let (grain, thin) = board_axes(bb.max - bb.min);
     mesh.uv = mesh
         .pos
         .iter()
         .zip(&mesh.nrm)
         .map(|(&p, &n)| {
             let a = argmax(|i| axis(n, i).abs());
-            // End grain (normal along the grain) falls back to the next transverse axis as U.
-            let u = if a == grain { (a + 1) % 3 } else { grain };
+            // End grain (normal along the grain) runs U through the board's thickness.
+            let u = if a == grain { thin } else { grain };
             let v = 3 - a - u;
             // V = N x U keeps the texture unmirrored on negative-facing sides.
             let sign = if axis(n, a) < 0.0 { -1.0 } else { 1.0 };
@@ -39,7 +50,7 @@ const KNOT_SPACING: f64 = 0.8;
 /// Peak cross-grain stretch at a knot; below 1 the mapping can never fold.
 const KNOT_PULL: f64 = 0.6;
 
-fn hash01(island: usize, k: u32, seed: u32) -> f64 {
+pub(super) fn hash01(island: usize, k: u32, seed: u32) -> f64 {
     let mut h = (island as u32).wrapping_mul(0x8da6b343) ^ k.wrapping_mul(0xd8163841) ^ seed;
     h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
     h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
@@ -79,7 +90,7 @@ fn islands(mesh: &super::RawMesh) -> Vec<Vec<[u32; 3]>> {
 pub(super) fn warp(mesh: &mut super::RawMesh, seed: u32) {
     let Some(bb) = mesh.aabb() else { return };
     debug_assert_eq!(mesh.pos.len(), mesh.uv.len());
-    let grain = argmax(|i| axis(bb.max, i) - axis(bb.min, i));
+    let (grain, thin) = board_axes(bb.max - bb.min);
     for (id, tris) in islands(mesh).iter().enumerate() {
         let mut sum = V(0.0, 0.0, 0.0);
         for t in tris {
@@ -100,7 +111,7 @@ pub(super) fn warp(mesh: &mut super::RawMesh, seed: u32) {
         }
         let end = axis(n, grain).abs() > 0.8;
         let mut along = [0.0; 3];
-        along[if end { (grain + 1) % 3 } else { grain }] = 1.0;
+        along[if end { thin } else { grain }] = 1.0;
         let along = V::from(along);
         // Measuring in the face plane keeps chamfers at true scale instead of smearing them.
         let u = (along - n * n.dot(along)).unit();
@@ -148,16 +159,19 @@ fn knots(
             })
     };
     let ((u0, u1), (v0, v1)) = (bounds(0), bounds(1));
-    let count = ((u1 - u0) / KNOT_SPACING + rand(2)) as u32;
-    (0..count)
+    // One knot per fixed-length slot: a longer board gains knots without moving the existing ones.
+    let slots = ((u1 - u0) / KNOT_SPACING).ceil() as u32;
+    (0..slots)
         .map(|j| {
             let r = |k| rand(3 + 3 * j + k);
             [
-                u0 + (u1 - u0) * (j as f64 + 0.25 + 0.5 * r(0)) / count as f64,
+                u0 + KNOT_SPACING * (j as f64 + 0.25 + 0.5 * r(0)),
                 v0 + (v1 - v0) * (0.25 + 0.5 * r(1)),
-                ((v1 - v0) * (0.08 + 0.06 * r(2))).min(0.03),
+                // Only boards narrower than 0.2 m shrink their knots.
+                (v1 - v0).min(0.2) * (0.08 + 0.06 * r(2)),
             ]
         })
+        .filter(|knot| knot[0] < u1)
         .filter(|&[cx, cy, r]| {
             tris.iter().all(|t| {
                 let p = t.map(|i| flat[&i]);
@@ -232,6 +246,46 @@ mod tests {
                     "fold at {i}, seed {seed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lengthening_a_board_keeps_the_existing_grain_and_knots() {
+        let up = |_: f64, _: f64| V(0.0, 1.0, 0.0);
+        for seed in 0..8 {
+            let short = warped(face(&steps(200, 2.0), &steps(40, 0.2), up), seed);
+            let long = warped(face(&steps(280, 2.8), &steps(40, 0.2), up), seed);
+            for row in 0..=40 {
+                // Stay clear of 1.8 m, where the next knot may exist only on the longer board.
+                for i in 0..=150 {
+                    let (a, b) = (short.uv[row * 201 + i], long.uv[row * 281 + i]);
+                    assert!(
+                        (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5,
+                        "{a:?} vs {b:?}, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn board_axes_ignore_authoring_axis_and_float_noise() {
+        let uv = |size: V, n: V, p: V| {
+            let mut m = super::super::RawMesh {
+                pos: vec![V(0.0, 0.0, 0.0), size, p],
+                nrm: vec![n; 3],
+                ..Default::default()
+            };
+            apply(&mut m);
+            m.uv[2]
+        };
+        // Same board as `uv_of` with Y and Z swapped: end-cut U still measures the thickness.
+        let end = uv(V(2.0, 0.5, 0.1), V(1.0, 0.0, 0.0), V(2.0, 0.4, 0.05));
+        assert_eq!(end, [0.05, -0.4]);
+        for noise in [-1e-12, 0.0, 1e-12] {
+            let size = V(0.3, 0.3 + noise, 0.02);
+            let top = uv(size, V(0.0, 0.0, 1.0), V(0.1, 0.2, 0.02));
+            assert_eq!(top, [0.1, 0.2], "grain turned by {noise}");
         }
     }
 

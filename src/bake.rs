@@ -38,13 +38,162 @@ pub fn exported_maps(j: &J) -> R<Vec<&'static str>> {
             _ => "cavity",
         })
         .collect();
-    if j["edge_wear"] != J::Null {
+    if Weathering::parse(j)?.is_some() || j["edge_wear"] != J::Null {
         if !out.contains(&"base_color") {
             out.push("base_color");
         }
         out.push("metallic_roughness");
     }
     Ok(out)
+}
+// Seed droplets and spread them on a periodic volume once per bake. Sampling
+// in world coordinates keeps adjoining UV islands and mesh boundaries aligned.
+struct DepositField(Vec<u8>);
+impl DepositField {
+    const N: usize = 16;
+    fn build(seed: i32) -> R<Self> {
+        let xml = r#"<sequence values="BW">
+            <convolution neighborhood="VonNeumann" in="B" out="W" p="0.02" steps="1"/>
+            <convolution neighborhood="VonNeumann" periodic="True" steps="3">
+                <rule in="B" out="W" values="W" sum="1..6" p="0.5"/>
+            </convolution>
+        </sequence>"#;
+        let assets = crate::mjcore::Assets::new(Path::new("."));
+        let mut program = crate::mjcore::Program::load(xml, [Self::N; 3], &assets)?;
+        Ok(Self(program.run(seed, 5, false)?.grid.state.clone()))
+    }
+
+    fn warped(&self, p: V, grain: f64) -> f64 {
+        // Rotate the horizontal lattice away from façades and displace it
+        // with the existing grain, avoiding another noise lookup.
+        let offset = grain - 0.5;
+        self.sample(V(
+            0.93 * p.0 + 0.37 * p.2 + 0.32 * offset,
+            p.1 - 0.21 * offset,
+            0.93 * p.2 - 0.37 * p.0 + 0.25 * offset,
+        ))
+    }
+
+    fn sample(&self, p: V) -> f64 {
+        // ~10 cm cells elongated vertically along runoff. Smooth interpolation
+        // softens the binary frontier without a second volume or extra rays.
+        let axis = |x: f64| {
+            let lo = x.floor();
+            let i = lo as i64 as usize & (Self::N - 1);
+            let t = x - lo;
+            (i, (i + 1) & (Self::N - 1), t * t * (3. - 2. * t))
+        };
+        let (x, x1, u) = axis(p.0 * 10.);
+        let (y, y1, v) = axis(p.1 * 6.);
+        let (z, z1, w) = axis(p.2 * 10.);
+        let lerp = |a: f64, b: f64, t| a + (b - a) * t;
+        let row = |j: usize, k: usize| {
+            let off = Self::N * (j + Self::N * k);
+            lerp(self.0[off + x] as f64, self.0[off + x1] as f64, u)
+        };
+        let plane = |k| lerp(row(y, k), row(y1, k), v);
+        lerp(plane(z), plane(z1), w)
+    }
+}
+/// Apply in the existing UV pass, without extra cavity rays or mask textures.
+#[derive(Clone, Copy)]
+struct Weathering {
+    seed: Option<i32>,
+    edge: f64,
+    dirt: f64,
+    top: f64,
+    wet: f64,
+}
+impl Weathering {
+    fn parse(j: &J) -> R<Option<Self>> {
+        let w = &j["weathering"];
+        if *w == J::Null {
+            return Ok(None);
+        }
+        let seed = i32::try_from(w["seed"].opt_u(42)?)
+            .map_err(|_| "weathering.seed must be 0..2147483647")?;
+        let seed = match &w["layout"] {
+            J::Null => None,
+            layout if layout.s()? == "rules" => Some(seed),
+            _ => return fail("weathering.layout must be rules"),
+        };
+        for (key, v) in w.obj()? {
+            if matches!(key.as_str(), "seed" | "layout") {
+                continue;
+            }
+            if !matches!(
+                key.as_str(),
+                "edge_wear" | "cavity_dirt" | "top_accumulation" | "wetness"
+            ) || !(0.0..=1.).contains(&v.f()?)
+            {
+                return fail(&format!(
+                    "weathering.{key}: expected a supported strength in 0..1"
+                ));
+            }
+        }
+        // The explicit edge_wear pass owns both edges and crevices.
+        let manual = j["edge_wear"] != J::Null;
+        let edge = if manual {
+            0.
+        } else {
+            w["edge_wear"].opt_f(0.35)?
+        };
+        let dirt = if manual {
+            0.
+        } else {
+            w["cavity_dirt"].opt_f(0.4)?
+        };
+        let top = w["top_accumulation"].opt_f(0.25)?;
+        let wet = w["wetness"].opt_f(0.15)?;
+        Ok((edge + dirt + top + wet > 0.).then_some(Self {
+            seed,
+            edge,
+            dirt,
+            top,
+            wet,
+        }))
+    }
+
+    fn apply(
+        self,
+        paint: &mut crate::material::Surface,
+        pos: V,
+        up: f64,
+        bend: f64,
+        field: Option<&DepositField>,
+    ) {
+        let upward = up.clamp(0., 1.);
+        let edge = bend.max(0.) * self.edge;
+        let occlusion = (1. - paint.ao).clamp(0., 1.);
+        let dirt = (-bend).max(0.5 * occlusion) * self.dirt;
+        let top = upward * upward * self.top * (1. - occlusion);
+        if self.wet == 0. && edge == 0. && dirt == 0. && top == 0. {
+            return;
+        }
+        // Shared spatial mask follows the model across UV seams. Break up
+        // deposits at multiple scales without extra textures or frame-time work.
+        let grain = crate::material::fbm(pos * 4.);
+        let patch = ((grain - 0.34) * 3.2).clamp(0., 1.);
+        let patch = match field {
+            Some(f) => (0.28 * patch + 0.85 * f.warped(pos, grain)).min(1.),
+            None => patch,
+        };
+        let edge = edge * (0.5 + 0.5 * patch);
+        let dirt = dirt * (0.6 + 0.4 * patch);
+        let top = top * patch;
+        let wet = self.wet * (0.25 + 0.75 * upward) * (0.45 + 0.55 * patch);
+        for (c, deposit) in paint.base.iter_mut().zip([0.105, 0.16, 0.055]) {
+            *c += (0.65 - *c) * edge;
+            *c *= 1. - 0.74 * dirt;
+            *c += (deposit - *c) * top;
+            *c *= 1. - 0.4 * wet;
+        }
+        let cover = top + dirt * (1. - top);
+        paint.metal *= 1. - cover;
+        paint.rough += (0.27 - paint.rough) * edge;
+        paint.rough += (1. - paint.rough) * cover;
+        paint.rough *= 1. - 0.7 * wet;
+    }
 }
 #[derive(Clone, Copy)]
 struct EdgeWear {
@@ -55,6 +204,32 @@ struct EdgeWear {
     cavity_occlusion: f64,
 }
 impl EdgeWear {
+    /// Keep the legacy 8-bit composite inputs, then allow top deposits and
+    /// moisture to cover the exposed metal without a second image pass.
+    fn apply(
+        self,
+        paint: &mut crate::material::Surface,
+        composite: Composite,
+        curvature: u8,
+        cavity: u8,
+    ) {
+        let convex = ((curvature as f64 / 255. - composite.convex_start) / composite.convex_span)
+            .clamp(0., 1.);
+        let wear = convex * self.strength;
+        let crevice = 1. - cavity as f64 / 255.;
+        for (c, tint) in paint.base.iter_mut().zip(self.highlight_tint) {
+            let darkened = srgb_u8_to_linear(display(*c)) * (1. - self.cavity_occlusion * crevice);
+            *c = (darkened + (tint - darkened) * (wear * composite.highlight_mix)).clamp(0., 1.);
+        }
+        let base_r = (paint.rough.clamp(0.04, 1.) * 255.).round() / 255.;
+        let base_m = (paint.metal.clamp(0., 1.) * 255.).round() / 255.;
+        paint.rough = (base_r
+            + self.roughness_delta * wear
+            + composite.crevice_roughness * self.cavity_occlusion * crevice)
+            .clamp(0.04, 1.);
+        paint.metal = (base_m + self.metallic_delta * wear).clamp(0., 1.);
+    }
+
     fn parse(j: &J) -> R<Option<Self>> {
         if j["edge_wear"] == J::Null {
             return Ok(None);
@@ -156,7 +331,14 @@ impl Bend {
 /// Only hard creases wear: edges whose two faces split the shading normal by 20 degrees or more,
 /// full from 45. Smooth-shaded geometry (round shapes, soft bevels) and the faceting of spheres
 /// stay unworn, and the shading normals keep CSG slivers from posing as creases.
-fn bends(pos: &[V], nrm: &[V], tris: &[[usize; 3]], cell: f64) -> Vec<Bend> {
+fn bends(
+    pos: &[V],
+    nrm: &[V],
+    tris: &[[usize; 3]],
+    cell: f64,
+    band: f64,
+    hollow: &mut Vec<u8>,
+) -> Vec<Bend> {
     let mut weld = std::collections::BTreeMap::new();
     let wid: Vec<usize> = pos
         .iter()
@@ -167,6 +349,26 @@ fn bends(pos: &[V], nrm: &[V], tris: &[[usize; 3]], cell: f64) -> Vec<Bend> {
                 .or_insert(next)
         })
         .collect();
+    // A smooth groove has no split normal. Measure inward curvature per metre,
+    // keeping the strongest direction at shared corners (including UV splits).
+    if band > 0. {
+        let mut depth = vec![0u8; weld.len()];
+        for &[a, b, c] in tris {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                let d = pos[j] - pos[i];
+                let turn = (nrm[i] - nrm[j]).dot(d);
+                if turn <= 0. {
+                    continue;
+                }
+                let k = band * turn / d.dot(d).max((band * 0.05).powi(2));
+                let amount = (((k - 0.15) / 0.85).clamp(0., 1.) * 255.).round() as u8;
+                for v in [wid[i], wid[j]] {
+                    depth[v] = depth[v].max(amount);
+                }
+            }
+        }
+        hollow.extend(wid.iter().map(|&v| depth[v]));
+    }
     let mut edges = std::collections::BTreeMap::<(usize, usize), Vec<(usize, usize)>>::new();
     for (t, tri) in tris.iter().enumerate() {
         for k in 0..3 {
@@ -379,13 +581,16 @@ fn computed_maps(emitted: &[&'static str], edge_wear: bool) -> Vec<&'static str>
     }
     work_maps
 }
+fn bytes_per_texel(maps: usize) -> usize {
+    std::mem::size_of::<u16>() + 3 * maps
+}
 /// `(size, ao_samples, pad_px)`. The rasters of the `maps` computed maps (3 B per texel each) and
-/// the coverage mask (1 B per texel) must fit the working-memory budget (`--mem-mb`).
+/// the shared wear/coverage mask (2 B per texel) must fit the working-memory budget (`--mem-mb`).
 fn raster(j: &J, maps: usize) -> R<(usize, usize, usize)> {
     let size = j["size"].opt_u(512)?;
     let samples = j["ao_samples"].opt_u(12)?;
     let pad = j["pad_px"].opt_u(4)?;
-    let texel_bytes = 1 + 3 * maps;
+    let texel_bytes = bytes_per_texel(maps);
     let need = (size as f64).powi(2) * texel_bytes as f64;
     let budget = crate::system::mem_budget_bytes() as f64;
     if need > budget {
@@ -426,28 +631,37 @@ fn cost(size: usize, samples: usize, work_maps: &[&str], sim_s: Option<f64>) -> 
 }
 /// Pre-run check (sync, async, batch step, dry run): the size's rasters fit the memory budget.
 pub(crate) fn pre_run(j: &J) -> R<()> {
-    let maps = computed_maps(&exported_maps(j)?, j["edge_wear"] != J::Null);
+    let maps = exported_maps(j)?;
     raster(j, maps.len()).map(|_| ())
 }
 /// Dry-run cost: every bake input is a job field.
 pub(crate) fn estimate_cost(j: &J) -> Option<J> {
-    let maps = computed_maps(&exported_maps(j).ok()?, j["edge_wear"] != J::Null);
-    let (size, samples, _) = raster(j, maps.len()).ok()?;
+    let emitted = exported_maps(j).ok()?;
+    let maps = computed_maps(&emitted, j["edge_wear"] != J::Null);
+    let (size, samples, _) = raster(j, emitted.len()).ok()?;
     Some(cost(size, samples, &maps, None))
 }
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let started = std::time::Instant::now();
     let edge_wear = EdgeWear::parse(j)?;
+    let weathering = Weathering::parse(j)?;
+    let field = weathering
+        .and_then(|w| w.seed)
+        .map(DepositField::build)
+        .transpose()?;
     let composite = Composite::parse(j)?;
     let emitted = exported_maps(j)?;
     let work_maps = computed_maps(&emitted, edge_wear.is_some());
-    let need_curv = work_maps.contains(&"curvature");
-    let need_cav = work_maps.contains(&"cavity");
+    let cavity_needed = work_maps.contains(&"cavity");
+    let bends_needed = work_maps.contains(&"curvature")
+        || cavity_needed
+        || weathering.is_some_and(|w| w.edge > 0. || w.dirt > 0.);
 
-    let (size, samples, pad) = raster(j, work_maps.len())?;
+    let local_only = weathering.is_some() && !cavity_needed && !work_maps.contains(&"curvature");
+    let (size, samples, pad) = raster(j, emitted.len())?;
     let high = load(Path::new(j["high"].s()?))?;
     let low = load(Path::new(j["low"].s()?))?;
-    let raster_bytes = size * size * (1 + 3 * work_maps.len());
+    let raster_bytes = size * size * bytes_per_texel(emitted.len());
     let model_bytes = high.footprint()
         + if Arc::ptr_eq(&high, &low) {
             0
@@ -474,11 +688,24 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         faces: vec![],
     };
     let mut normals = vec![];
+    let mut masks = vec![];
     for (id, m) in high.meshes.iter().enumerate() {
         let pos = m.skin(&hw);
         let ns = m.skin_normals(&hw);
-        let bend = if need_curv || need_cav {
-            bends(&pos, &ns, &m.triangles, bias)
+        let mut hollow = Vec::new();
+        let span = if weathering.is_some() && !pos.is_empty() {
+            let (a, b) = crate::model::bounds(std::slice::from_ref(&pos))?;
+            (b - a).len()
+        } else {
+            diagonal
+        };
+        let band = if weathering.is_some_and(|w| w.dirt > 0.) {
+            (span * 0.025).min(0.08)
+        } else {
+            0.
+        };
+        let bend = if bends_needed {
+            bends(&pos, &ns, &m.triangles, bias, band, &mut hollow)
         } else {
             vec![Bend::default(); m.triangles.len()]
         };
@@ -489,6 +716,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 p: idx.map(|i| pos[i]),
                 bend,
             }));
+        masks.push(((span * 0.002).min(0.012).max(bias), hollow));
         normals.push(ns);
     }
     if bvh.faces.is_empty() {
@@ -502,7 +730,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         u: 0.,
         v: 0.,
     };
-    let mut images: Vec<_> = work_maps
+    let mut images: Vec<_> = emitted
         .iter()
         .map(|&s| Image {
             w: size,
@@ -517,10 +745,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             .repeat(size * size),
         })
         .collect();
-    // Per texel, the wear (|curvature| in 1/255) of the surface point it shows; None while unpainted.
+    // Per texel, the wear (|curvature| in 1/255) of the surface point it shows; u16::MAX while unpainted.
     // Overlapping UVs (CSG unions, re-meshed grooves, instances) share a texel among several points;
     // the least worn one keeps it, so crease wear never lands on a face that happens to share it.
-    let mut painted: Vec<Option<u8>> = vec![None; size * size];
+    let mut painted = vec![u16::MAX; size * size];
     let hemi_dirs = |count: usize| -> Vec<V> {
         (0..count)
             .map(|k| {
@@ -541,133 +769,164 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 .1,
             m.verts.len(),
         )?;
-        let paint_band =
-            |first: usize, painted: &mut [Option<u8>], mut images: Vec<&mut [u8]>| -> R<()> {
-                let last = first + painted.len() / size;
-                for &tri in &m.triangles {
-                    let [a, b, c] = tri.map(|i| uv[i]);
-                    let [u, v] = [b[0] - a[0], b[1] - a[1]];
-                    let [s, t] = [c[0] - a[0], c[1] - a[1]];
-                    let det = u * t - v * s;
-                    if det.abs() < 1e-14 {
-                        continue;
-                    }
-                    let xyz = tri.map(|i| p[i]);
-                    let (e, f) = (xyz[1] - xyz[0], xyz[2] - xyz[0]);
-                    let lt = (e * t - f * v) * (1. / det);
-                    let lb = (f * u - e * s) * (1. / det);
-                    let range = |k: usize| {
-                        let lo = a[k].min(b[k]).min(c[k]);
-                        let hi = a[k].max(b[k]).max(c[k]);
-                        ((lo * size as f64 - 0.5).ceil().clamp(0., size as f64) as usize)
-                            ..((hi * size as f64 + 0.5).floor().clamp(0., size as f64) as usize)
-                    };
-                    let yr = range(1);
-                    for y in yr.start.max(first)..yr.end.min(last) {
-                        crate::system::check_canceled()?;
-                        for x in range(0) {
-                            let pixel = (y - first) * size + x;
-                            if painted[pixel] == Some(0) {
-                                continue;
-                            }
-                            let dx = (x as f64 + 0.5) / size as f64 - a[0];
-                            let dy = (y as f64 + 0.5) / size as f64 - a[1];
-                            let (u, v) = ((dx * t - dy * s) / det, (dy * u - dx * v) / det);
-                            if u < -1e-10 || v < -1e-10 || u + v > 1. + 1e-10 {
-                                continue;
-                            }
-                            let pos = mix(xyz, u, v);
-                            let n = mix(tri.map(|i| ns[i]), u, v).unit();
-                            let mut hit = fresh(cage);
-                            bvh.query(0, pos, Some(n), &mut hit, false);
-                            bvh.query(0, pos, Some(-n), &mut hit, false);
-                            if hit.face == usize::MAX && !bvh.query(0, pos, None, &mut hit, false) {
-                                continue;
-                            }
-                            let h = &bvh.faces[hit.face];
-                            let signed_curv = h.bend.at(h.p, hit.u, hit.v, wear_radius);
-                            let wear = (signed_curv.abs() * 255.).round() as u8;
-                            if painted[pixel].is_some_and(|w| wear >= w) {
-                                continue;
-                            }
-                            let Some(paint) = mat.surface(h.mesh, h.idx, hit.u, hit.v) else {
-                                continue;
-                            };
-                            let hn = mix(h.idx.map(|i| normals[h.mesh][i]), hit.u, hit.v).unit();
-                            let detail = if let Some((t, b)) = mat.basis(h.mesh, h.idx, h.p) {
-                                let (t, b) = basis(hn, t, b);
-                                (t * paint.n.0 + b * paint.n.1 + hn * paint.n.2).unit()
-                            } else {
-                                hn
-                            };
-                            for (map, img) in work_maps.iter().zip(images.iter_mut()) {
-                                let rgb = match *map {
-                                    "base_color" => paint.base.map(display),
-                                    "normal" => {
-                                        let (t, b) = basis(n, lt, lb);
-                                        [detail.dot(t), detail.dot(b), detail.dot(n)]
-                                            .map(|x| ((x * 0.5 + 0.5) * 255.).round() as u8)
-                                    }
-                                    "curvature" => {
-                                        [((0.5 + 0.5 * signed_curv).clamp(0.0, 1.0) * 255.0).round()
-                                            as u8; 3]
-                                    }
-                                    "cavity" => {
-                                        let start = mix(h.p, hit.u, hit.v) + hn * bias;
-                                        let t = hn.perp();
-                                        let b = hn.cross(t);
-                                        let visible = cav_hemisphere
-                                            .iter()
-                                            .filter(|d| {
-                                                !bvh.query(
-                                                    0,
-                                                    start,
-                                                    Some(t * d.0 + b * d.1 + hn * d.2),
-                                                    &mut fresh(cavity_range),
-                                                    true,
-                                                )
-                                            })
-                                            .count();
-                                        let short_ao = visible as f64 / cav_hemisphere.len() as f64;
-                                        let concave = (-signed_curv).max(0.0);
-                                        let cav = (short_ao
-                                            * (1.0 - composite.cavity_concave * concave))
-                                            .clamp(0.0, 1.0);
-                                        [(cav * 255.0).round() as u8; 3]
-                                    }
-                                    "metallic_roughness" => [
-                                        255,
-                                        (paint.rough.clamp(0.04, 1.0) * 255.0).round() as u8,
-                                        (paint.metal.clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    ],
-                                    _ => {
-                                        let start = mix(h.p, hit.u, hit.v) + hn * bias;
-                                        let t = hn.perp();
-                                        let b = hn.cross(t);
-                                        let visible = hemisphere
-                                            .iter()
-                                            .filter(|d| {
-                                                !bvh.query(
-                                                    0,
-                                                    start,
-                                                    Some(t * d.0 + b * d.1 + hn * d.2),
-                                                    &mut fresh(f64::INFINITY),
-                                                    true,
-                                                )
-                                            })
-                                            .count();
-                                        [(255. * visible as f64 / samples as f64).round() as u8; 3]
-                                    }
-                                };
-                                img[pixel * 3..pixel * 3 + 3].copy_from_slice(&rgb)
-                            }
-                            painted[pixel] = Some(wear)
-                        }
-                    }
-                    crate::tick()?
+        let paint_band = |first: usize, painted: &mut [u16], mut images: Vec<&mut [u8]>| -> R<()> {
+            let last = first + painted.len() / size;
+            for &tri in &m.triangles {
+                let [a, b, c] = tri.map(|i| uv[i]);
+                let [u, v] = [b[0] - a[0], b[1] - a[1]];
+                let [s, t] = [c[0] - a[0], c[1] - a[1]];
+                let det = u * t - v * s;
+                if det.abs() < 1e-14 {
+                    continue;
                 }
-                Ok(())
-            };
+                let xyz = tri.map(|i| p[i]);
+                let (e, f) = (xyz[1] - xyz[0], xyz[2] - xyz[0]);
+                let lt = (e * t - f * v) * (1. / det);
+                let lb = (f * u - e * s) * (1. / det);
+                let range = |k: usize| {
+                    let lo = a[k].min(b[k]).min(c[k]);
+                    let hi = a[k].max(b[k]).max(c[k]);
+                    ((lo * size as f64 - 0.5).ceil().clamp(0., size as f64) as usize)
+                        ..((hi * size as f64 + 0.5).floor().clamp(0., size as f64) as usize)
+                };
+                let yr = range(1);
+                for y in yr.start.max(first)..yr.end.min(last) {
+                    crate::system::check_canceled()?;
+                    for x in range(0) {
+                        let pixel = (y - first) * size + x;
+                        if painted[pixel] == 0 {
+                            continue;
+                        }
+                        let dx = (x as f64 + 0.5) / size as f64 - a[0];
+                        let dy = (y as f64 + 0.5) / size as f64 - a[1];
+                        let (u, v) = ((dx * t - dy * s) / det, (dy * u - dx * v) / det);
+                        if u < -1e-10 || v < -1e-10 || u + v > 1. + 1e-10 {
+                            continue;
+                        }
+                        let pos = mix(xyz, u, v);
+                        let n = mix(tri.map(|i| ns[i]), u, v).unit();
+                        let mut hit = fresh(cage);
+                        bvh.query(0, pos, Some(n), &mut hit, false);
+                        bvh.query(0, pos, Some(-n), &mut hit, false);
+                        if hit.face == usize::MAX && !bvh.query(0, pos, None, &mut hit, false) {
+                            continue;
+                        }
+                        let h = &bvh.faces[hit.face];
+                        let (local, hollow) = &masks[h.mesh];
+                        let radius = if local_only { *local } else { wear_radius };
+                        let signed_curv = if bends_needed {
+                            h.bend.at(h.p, hit.u, hit.v, radius)
+                        } else {
+                            0.
+                        };
+                        let groove = if hollow.is_empty() {
+                            0.
+                        } else {
+                            let [a, b, c] = h.idx.map(|i| hollow[i] as f64);
+                            (a + (b - a) * hit.u + (c - a) * hit.v) / 255.
+                        };
+                        let wear = u16::from((signed_curv.abs().max(groove) * 255.).round() as u8);
+                        if wear >= painted[pixel] {
+                            continue;
+                        }
+                        let Some(mut paint) = mat.surface(h.mesh, h.idx, hit.u, hit.v) else {
+                            continue;
+                        };
+                        let hn = mix(h.idx.map(|i| normals[h.mesh][i]), hit.u, hit.v).unit();
+                        let curvature =
+                            ((0.5 + 0.5 * signed_curv).clamp(0., 1.) * 255.).round() as u8;
+                        let cavity = if cavity_needed {
+                            let start = mix(h.p, hit.u, hit.v) + hn * bias;
+                            let t = hn.perp();
+                            let b = hn.cross(t);
+                            let visible = cav_hemisphere
+                                .iter()
+                                .filter(|d| {
+                                    !bvh.query(
+                                        0,
+                                        start,
+                                        Some(t * d.0 + b * d.1 + hn * d.2),
+                                        &mut fresh(cavity_range),
+                                        true,
+                                    )
+                                })
+                                .count();
+                            let short_ao = visible as f64 / cav_hemisphere.len() as f64;
+                            let concave = (-signed_curv).max(0.0);
+                            let cav = (short_ao * (1.0 - composite.cavity_concave * concave))
+                                .clamp(0.0, 1.0);
+                            (cav * 255.).round() as u8
+                        } else {
+                            255
+                        };
+                        if let Some(ew) = edge_wear {
+                            ew.apply(&mut paint, composite, curvature, cavity);
+                        }
+                        if let Some(w) = weathering {
+                            let local = *local;
+                            let bend = if local == radius || (w.edge == 0. && w.dirt == 0.) {
+                                signed_curv
+                            } else {
+                                h.bend.at(h.p, hit.u, hit.v, local)
+                            };
+                            let bend = if groove > bend.abs() { -groove } else { bend };
+                            w.apply(
+                                &mut paint,
+                                mix(h.p, hit.u, hit.v),
+                                hn.1,
+                                bend,
+                                field.as_ref(),
+                            );
+                        }
+                        let detail = if let Some((t, b)) = mat.basis(h.mesh, h.idx, h.p) {
+                            let (t, b) = basis(hn, t, b);
+                            (t * paint.n.0 + b * paint.n.1 + hn * paint.n.2).unit()
+                        } else {
+                            hn
+                        };
+                        for (map, img) in emitted.iter().zip(images.iter_mut()) {
+                            let rgb = match *map {
+                                "base_color" => paint.base.map(display),
+                                "normal" => {
+                                    let (t, b) = basis(n, lt, lb);
+                                    [detail.dot(t), detail.dot(b), detail.dot(n)]
+                                        .map(|x| ((x * 0.5 + 0.5) * 255.).round() as u8)
+                                }
+                                "curvature" => [curvature; 3],
+                                "cavity" => [cavity; 3],
+                                "metallic_roughness" => [
+                                    255,
+                                    (paint.rough.clamp(0.04, 1.0) * 255.0).round() as u8,
+                                    (paint.metal.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ],
+                                _ => {
+                                    let start = mix(h.p, hit.u, hit.v) + hn * bias;
+                                    let t = hn.perp();
+                                    let b = hn.cross(t);
+                                    let visible = hemisphere
+                                        .iter()
+                                        .filter(|d| {
+                                            !bvh.query(
+                                                0,
+                                                start,
+                                                Some(t * d.0 + b * d.1 + hn * d.2),
+                                                &mut fresh(f64::INFINITY),
+                                                true,
+                                            )
+                                        })
+                                        .count();
+                                    [(255. * visible as f64 / samples as f64).round() as u8; 3]
+                                }
+                            };
+                            img[pixel * 3..pixel * 3 + 3].copy_from_slice(&rgb)
+                        }
+                        painted[pixel] = wear
+                    }
+                }
+                crate::tick()?
+            }
+            Ok(())
+        };
         let permits = crate::parallel::take_extra_permits(size.saturating_sub(1));
         let lanes = (permits.len() + 1).min(size).max(1);
         let band = size.div_ceil(lanes) * size;
@@ -709,51 +968,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             })?;
         }
     }
-    let mut mask: Vec<u8> = painted.iter().map(|w| w.is_some() as u8).collect();
+    // Reuse the priority buffer once all overlapping UVs have been resolved.
+    let mut mask = painted;
+    for w in &mut mask {
+        *w = u16::from(*w != u16::MAX);
+    }
     let covered = mask.iter().filter(|&&x| x == 1).count();
     if covered == 0 {
         return fail("no bake hits: check UVs, world alignment and cage_distance");
-    }
-    if let Some(ew) = edge_wear {
-        let base_idx = work_maps.iter().position(|&m| m == "base_color").unwrap();
-        let curv_idx = work_maps.iter().position(|&m| m == "curvature").unwrap();
-        let cav_idx = work_maps.iter().position(|&m| m == "cavity").unwrap();
-        let mr_idx = work_maps
-            .iter()
-            .position(|&m| m == "metallic_roughness")
-            .unwrap();
-        for (px_i, &mval) in mask.iter().enumerate() {
-            if mval != 1 {
-                continue;
-            }
-            let off = px_i * 3;
-            let curv_f = images[curv_idx].rgb[off] as f64 / 255.0;
-            let cav_f = images[cav_idx].rgb[off] as f64 / 255.0;
-            let convex =
-                ((curv_f - composite.convex_start) / composite.convex_span).clamp(0.0, 1.0);
-            let crevice = (1.0 - cav_f).clamp(0.0, 1.0);
-            // strength scales the mask as given; only the texel values below are kept in range
-            let wear_mask = convex * ew.strength;
-
-            for ch in 0..3 {
-                let lin = srgb_u8_to_linear(images[base_idx].rgb[off + ch]);
-                let darkened = lin * (1.0 - ew.cavity_occlusion * crevice);
-                let worn = darkened
-                    + (ew.highlight_tint[ch] - darkened) * (wear_mask * composite.highlight_mix);
-                images[base_idx].rgb[off + ch] = display(worn.clamp(0.0, 1.0));
-            }
-
-            let base_r = images[mr_idx].rgb[off + 1] as f64 / 255.0;
-            let base_m = images[mr_idx].rgb[off + 2] as f64 / 255.0;
-            let new_r = (base_r
-                + ew.roughness_delta * wear_mask
-                + composite.crevice_roughness * ew.cavity_occlusion * crevice)
-                .clamp(0.04, 1.0);
-            let new_m = (base_m + ew.metallic_delta * wear_mask).clamp(0.0, 1.0);
-            images[mr_idx].rgb[off] = 255;
-            images[mr_idx].rgb[off + 1] = (new_r * 255.0).round() as u8;
-            images[mr_idx].rgb[off + 2] = (new_m * 255.0).round() as u8;
-        }
     }
     // dilation: 1 = covered or filled by an earlier pass (a donor), 2 = filled by this pass
     for _ in 0..pad {
@@ -803,10 +1025,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ("wrapT", num(33071)),
     ]))?;
     let mut bindings = vec![];
-    for (map, img) in work_maps.iter().zip(images) {
-        if !emitted.contains(map) {
-            continue;
-        }
+    for (map, img) in emitted.iter().zip(images) {
         let path = png_path(dst, map);
         let export = j["export_pngs"] == J::Bool(true);
         let scratch = dst.with_extension(format!("{map}.bake"));
@@ -911,6 +1130,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ("bytes_embedded", num(bytes)),
         ("png_outputs", arr(sidecars)),
     ]);
+    if j["weathering"] != J::Null {
+        result["weathering_applied"] = J::Bool(weathering.is_some());
+    }
     let sim_s = started.elapsed().as_secs_f64();
     crate::cost::attach(
         &mut result,
@@ -922,6 +1144,112 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_grooves_collect_dirt_but_convex_edges_do_not() {
+        let p = [V(-0.01, 0., 0.), V(0.01, 0., 0.), V(0., 0., 0.01)];
+        for sign in [-1., 1.] {
+            let mut hollow = vec![];
+            let normals = p.map(|v| (V::Y - v * (sign * 25.)).unit());
+            bends(&p, &normals, &[[0, 1, 2]], 1e-6, 0.06, &mut hollow);
+            assert_eq!(hollow, vec![if sign > 0. { 255 } else { 0 }; 3]);
+        }
+    }
+
+    #[test]
+    fn rule_deposits_wrap_across_negative_coordinates() -> R<()> {
+        let j = parse(br#"{"maps":["base_color"],"weathering":{"layout":"rules","seed":17}}"#)?;
+        assert_eq!(estimate_cost(&j).unwrap()["rays_per_texel"].u()?, 2);
+        let seed = Weathering::parse(&j)?.unwrap().seed.unwrap();
+        let f = DepositField::build(seed)?;
+        assert_eq!(seed, 17);
+        assert_eq!(f.0, DepositField::build(seed)?.0);
+        assert_ne!(f.0, DepositField::build(seed + 1)?.0);
+        assert!(f.0.contains(&0) && f.0.contains(&1));
+        let p = V(-0.012, -0.52, -0.036);
+        let n = DepositField::N as f64;
+        assert!((f.sample(p) - f.sample(p + V(n / 10., n / 6., n / 10.))).abs() < 1e-12);
+        // Isolate the deposit field itself: the additive grain alone would
+        // also change the painted color even if the field still tiled.
+        let field = |v: V| f.warped(v, crate::material::fbm(v * 4.));
+        let w = Weathering::parse(&j)?.unwrap();
+        let shade = |v: V| {
+            let mut paint = crate::material::Surface::clay();
+            w.apply(&mut paint, v, 1., 0., Some(&f));
+            paint.base
+        };
+        assert!((0..128).any(|i| {
+            let a = p + V(i as f64 * 0.05, 0., 0.);
+            let b = a + V(1.6, 0., 0.);
+            (field(a) - field(b)).abs() > 1e-6 && shade(a) != shade(b)
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn weathering_masks_and_cost() -> R<()> {
+        assert_eq!(bytes_per_texel(2), 8);
+        let auto = parse(br#"{"maps":["base_color"],"weathering":{}}"#)?;
+        assert_eq!(exported_maps(&auto)?, ["base_color", "metallic_roughness"]);
+        assert_eq!(estimate_cost(&auto).unwrap()["rays_per_texel"].u()?, 2);
+        let off = parse(br#"{"maps":["normal"],"weathering":{"edge_wear":0,"cavity_dirt":0,"wetness":0,"top_accumulation":0}}"#)?;
+        assert_eq!(exported_maps(&off)?, ["normal"]);
+        for bad in [
+            br#"{"weathering":{"wetness":1.1}}"#.as_slice(),
+            br#"{"weathering":{"unknown":1}}"#,
+        ] {
+            assert!(exported_maps(&parse(bad)?).is_err());
+        }
+        let w = Weathering::parse(&auto)?.unwrap();
+        let shade = |x, up, curv| {
+            let mut p = crate::material::Surface::clay();
+            p.base = [0.31; 3];
+            w.apply(&mut p, V(x, 0., 0.), up, curv, None);
+            (p.base, p.rough)
+        };
+        let side = shade(0., 0., 0.);
+        let mut sheltered = crate::material::Surface::clay();
+        sheltered.base = [0.31; 3];
+        sheltered.ao = 0.;
+        w.apply(&mut sheltered, V::default(), 1., 0., None);
+        assert!(sheltered.base[0] < side.0[0]);
+        assert_eq!(sheltered.base[0], sheltered.base[1]);
+        assert!(shade(0., 0., 1.).0[0] > side.0[0]);
+        assert!(shade(0., 0., -1.).0[0] < side.0[0]);
+        assert!(shade(0., 1., 0.).1 < side.1);
+        // A pair of samples may fall in the same clear patch. Sweep a strip
+        // and verify both clear and deposited areas, independent of wetness.
+        let dry = Weathering { wet: 0., ..w };
+        let mut clear = false;
+        let mut deposited = false;
+        for i in 0..128 {
+            let mut p = crate::material::Surface::clay();
+            p.base = [0.31; 3];
+            dry.apply(&mut p, V(i as f64 * 0.05, 0., 0.), 1., 0., None);
+            clear |= p.base == [0.31; 3];
+            deposited |= p.base[1] > p.base[0] && p.base[0] < 0.31;
+        }
+        assert!(clear && deposited);
+        let combined = parse(br#"{"edge_wear":{},"weathering":{"wetness":1}}"#)?;
+        let w = Weathering::parse(&combined)?.unwrap();
+        assert_eq!((w.edge, w.dirt), (0., 0.));
+        let mut p = crate::material::Surface::clay();
+        EdgeWear::parse(&combined)?
+            .unwrap()
+            .apply(&mut p, Composite::parse(&combined)?, 255, 255);
+        let exposed = (p.metal, p.rough);
+        let mut recess = crate::material::Surface::clay();
+        recess.rough = 0.4;
+        let ew = EdgeWear::parse(&combined)?.unwrap();
+        let comp = Composite::parse(&combined)?;
+        ew.apply(&mut recess, comp, 0, 0);
+        assert_eq!(
+            recess.rough,
+            0.4 + comp.crevice_roughness * ew.cavity_occlusion
+        );
+        w.apply(&mut p, V::default(), 1., 1., None);
+        assert!(p.metal <= exposed.0 && p.rough < exposed.1);
+        Ok(())
+    }
     #[test]
     fn cage_projection_and_occluders() {
         let mut bvh = Bvh {

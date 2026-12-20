@@ -243,6 +243,73 @@ pub(super) struct Sensors {
     state: Mutex<State>,
 }
 
+/// Only listed actors share keys with the actors, world.actors and span metadata.
+pub(crate) fn check_report_keys(j: &J, labels: &[String]) -> R<()> {
+    let report = &j["frames_report"];
+    if *report == J::Bool(false) || j["passes"].items().is_ok_and(|p| !p.contains(&st("rgb"))) {
+        return Ok(());
+    }
+    let reserved = |label: &str| matches!(label, "cols" | "screen" | "luma" | "hf");
+    if labels.iter().any(|label| reserved(label)) {
+        let (_, listed, _) = listed_actors(j, labels, j["camera"]["subject_actor"].opt_u(0)?)?;
+        for a in listed {
+            if reserved(&labels[a]) {
+                return fail(&format!(
+                    "actor {a} label '{}' is reserved by frames_report; choose another label",
+                    labels[a]
+                ));
+            }
+        }
+    }
+    for (i, point) in report["points"].list()?.iter().enumerate() {
+        if point["id"].s().ok() == Some("cols") {
+            return fail(&format!(
+                "frames_report.points[{i}].id: 'cols' is reserved; choose another id"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn listed_actors(
+    j: &J,
+    labels: &[String],
+    camera_subject: usize,
+) -> R<(Option<usize>, Vec<usize>, usize)> {
+    let o = &j["frames_report"];
+    let subject = if o["subject"] != J::Null {
+        Some(actor_ref(&o["subject"], labels, "frames_report.subject")?)
+    } else if j["hero_actor"] != J::Null {
+        Some(crate::readability::hero_actor(j, labels)?)
+    } else {
+        (camera_subject < labels.len()).then_some(camera_subject)
+    };
+    let mut listed: Vec<usize> = subject.into_iter().collect();
+    let others = || (0..labels.len()).filter(move |&a| Some(a) != subject);
+    let mut actors_omitted = 0;
+    let pick = &o["actors"];
+    if let J::Arr(items) = pick {
+        for (i, v) in items.iter().enumerate() {
+            let a = actor_ref(v, labels, &format!("frames_report.actors[{i}]"))?;
+            if !listed.contains(&a) {
+                listed.push(a);
+            }
+        }
+    } else if *pick == st("all") {
+        listed.extend(others());
+    } else if *pick == J::Null || *pick == st("auto") {
+        listed.extend(others());
+        actors_omitted = listed.len().saturating_sub(AUTO_ACTORS);
+        listed.truncate(AUTO_ACTORS);
+    } else {
+        return fail(&format!(
+            "frames_report.actors: expected \"auto\", \"all\" or an array of actor labels or indices, got {}",
+            pick.got()
+        ));
+    }
+    Ok((subject, listed, actors_omitted))
+}
+
 impl Sensors {
     /// None when `frames_report` is false or the shot renders no rgb pass. Job thread.
     pub(super) fn plan(
@@ -277,36 +344,7 @@ impl Sensors {
         let count = end - start + 1;
         let size = [scene.w, scene.h];
 
-        let subject = if o["subject"] != J::Null {
-            Some(actor_ref(&o["subject"], labels, "frames_report.subject")?)
-        } else if j["hero_actor"] != J::Null {
-            Some(crate::readability::hero_actor(j, labels)?)
-        } else {
-            (cameras.subject < labels.len()).then_some(cameras.subject)
-        };
-        let mut listed: Vec<usize> = subject.into_iter().collect();
-        let others = || (0..labels.len()).filter(move |&a| Some(a) != subject);
-        let mut actors_omitted = 0;
-        let pick = &o["actors"];
-        if let J::Arr(items) = pick {
-            for (i, v) in items.iter().enumerate() {
-                let a = actor_ref(v, labels, &format!("frames_report.actors[{i}]"))?;
-                if !listed.contains(&a) {
-                    listed.push(a);
-                }
-            }
-        } else if *pick == st("all") {
-            listed.extend(others());
-        } else if *pick == J::Null || *pick == st("auto") {
-            listed.extend(others());
-            actors_omitted = listed.len().saturating_sub(AUTO_ACTORS);
-            listed.truncate(AUTO_ACTORS);
-        } else {
-            return fail(&format!(
-                "frames_report.actors: expected \"auto\", \"all\" or an array of actor labels or indices, got {}",
-                pick.got()
-            ));
-        }
+        let (subject, listed, actors_omitted) = listed_actors(j, labels, cameras.subject)?;
 
         let mut front = vec![V(0., 0., 1.); labels.len()];
         if o["front"] != J::Null {

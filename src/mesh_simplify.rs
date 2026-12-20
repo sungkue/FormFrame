@@ -408,6 +408,20 @@ fn locks(g: &Geometry, borders: bool, seams: bool) -> Vec<bool> {
     locked
 }
 
+// Extensions and custom extras may index the original tables. make-model's
+// extras describe parts and materials. The loader expands sparse accessors.
+fn can_compact(value: &J, from_modeler: bool) -> bool {
+    match value {
+        J::Arr(items) => items.iter().all(|v| can_compact(v, from_modeler)),
+        J::Obj(fields) => fields.iter().all(|(key, v)| match key.as_str() {
+            "extensions" | "extensionsUsed" | "extensionsRequired" | "sparse" => false,
+            "extras" if !from_modeler => false,
+            _ => can_compact(v, from_modeler),
+        }),
+        _ => true,
+    }
+}
+
 pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
     let ratio = j["simplify_target_ratio"].opt_f(1.0)?;
     let before: usize = m.meshes.iter().map(|x| x.triangles.len()).sum();
@@ -560,6 +574,10 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
         }
     }
     dropped.report();
+    let from_modeler = doc["asset"]["generator"].s().ok() == Some("FormFrame make-model");
+    if can_compact(&doc, from_modeler) {
+        bin = crate::retopo::compact_buffers(&mut doc, &bin)?;
+    }
     let dst = Path::new(j["output"].s()?);
     let out = crate::model::write_glb(doc, &bin, &[], dst)?;
     Model::load(&out.tmp)?;
@@ -580,7 +598,7 @@ pub(crate) fn execute(m: &Model, j: &J) -> R<J> {
             .warning(
                 "mesh-polish simplification",
                 "triangles",
-                "max_geometric_error, lock_borders or preserve_uv_seams left no further collapse; raise max_geometric_error or unlock borders and seams",
+                "try a higher triangle target or raise max_geometric_error within your tolerance. Keep lock_borders and preserve_uv_seams enabled for closed surfaces and verify the result with mesh-qa",
             )
             .map(|w| st(&w)),
     );

@@ -4,6 +4,33 @@ AI agents should [check hardware and prepare the runtime](../docs/GUIDE.md#photo
 
 Scene path integrator with Rust GLB ingestion (static or per-frame clip evaluation for node TRS, skinning and morph targets), CUDA shading and OptiX traversal. Builds separately from the normal preview pipeline. This release targets Windows x64 and RTX 4070 (Ada). It needs a compatible NVIDIA driver, Python 3, numpy and opencv-python. It does not call Blender. The comparison harness separately uses bpy 4.5.3.
 
+## Core landscapes on Windows RTX
+
+Run the same shot through `formframe shot scene.json --photoreal on --dry-run` and then omit `--dry-run`. Choose a fresh output or omit it. `--inspect` checks the raw geometry input. Use the dry run for the full shot.
+
+```json
+{
+  "model":"house.glb",
+  "terrain":{"preset":"alpine","layout":"rules","seed":22,"erosion":{}},
+  "instances":[
+    {"model":"pine.glb","scatter":{"seed":43,"radius":120,"count":100,"layout":"rules"}},
+    {"model":"blade.glb","transforms":[{"pos":[0,0,2],"rot_deg":[0,31,0],"scale":[1,1.2,1]}]}
+  ],
+  "atmosphere":{"sun_elevation_deg":32,"clouds":{"layout":"rules","seed":7,"coverage":0.58}},
+  "camera":{"pos":[0,2,10],"target":[0,3,0],"fov_deg":55}
+}
+```
+
+Paths are relative to the job. Use actual opaque meshes for branches, leaves and blades. Each group stores the original model once and shares it across placements. Supply multiple models for different shapes. Explicit transforms use world coordinates, scatter can follow the ground. Group tint is averaged. Animated wind, alpha cards, emissive instances and Metal instancing are unsupported.
+
+The exporter bakes terrain color and roughness. The worker traces the terrain and plant shadows. Explicit atmosphere takes precedence over an adjacent env.hdr and supplies the environment for illumination and reflections. The sky stays fixed at the first camera and frame. Cloud shadows use one average sun attenuation across the scene. Path uses its own air and exposure. The GPU look preset is skipped. Deploy ff-path, worker and device.ptx together for FFT2. Use FFT1 for legacy static scenes.
+
+### Repeated trees on OptiX
+
+Put copies of each tree in one instance group. A shot shares the model, decoded embedded maps and identical texture uploads. Generated pine and broadleaf scatter varies width, depth and lean from the seed. Use `scatter.shape_variation: 0` for the original proportions. Explicit transforms remain unchanged. Rotation and scale apply to the whole tree. Use distinct generated seeds for different branch structures.
+
+An explicit camera permits simplification of subpixel folds on generated broadleaf blades. All copies in a group retain the detail needed by the closest copy throughout the entire camera path. Keep the same full camera keys when splitting a move into frame ranges. Automatic framing and pine needles retain full detail. Primary visibility uses all cameras together. Offscreen instances still participate in shadows and reflections.
+
 ## One-shot workflow
 
 Save `{"model":"scene.glb"}` in shot.json. For night use
