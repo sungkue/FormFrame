@@ -116,6 +116,8 @@ fn every_new_template_is_planned_as_written() {
     prop(dir.path(), "rock", false, [0.2, 0.2, 0.2]);
     prop(dir.path(), "charm", false, [0.06, 0.1, 0.01]);
     prop(dir.path(), "wall", false, [4., 2.5, 0.4]);
+    // end_cutscene uses screen shaders. A shared daemon can be pinned to CPU.
+    let daemon = common::TestDaemon::start(None);
     for name in NEW {
         let out = run_cli(&["tool", "template", name, "--json"], None, None);
         assert!(out.status.success(), "tool template {name}");
@@ -124,11 +126,7 @@ fn every_new_template_is_planned_as_written() {
             .unwrap()
             .replace(r#""clip":"action","#, "")
             .replace(r#""clip": "action","#, "");
-        let out = run_cli(
-            &["submit", "--standalone", "--dry-run", "--json", "-"],
-            Some(&job),
-            Some(dir.path()),
-        );
+        let out = daemon.submit_with(&job, Some(dir.path()), &["--dry-run"]);
         let reply = parse_json(&String::from_utf8_lossy(&out.stdout));
         assert!(out.status.success(), "{name}: {reply:?}");
         assert_eq!(reply.get("error"), &Val::Null, "{name}: {reply:?}");
