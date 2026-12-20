@@ -18643,7 +18643,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "Who painted the pixels no mesh covers: extension:<shot field> (a render extension such as cosmos), atmosphere (its physical sky), background:<transparent|vacuum|color|gradient|sky|image>, or default (the core grey gradient). Rule in film_background.",
+                    "Uncovered pixels: extension:<shot field> (e.g. cosmos), atmosphere (physical sky), background:<transparent|vacuum|color|gradient|sky|image>, or default (grey gradient). See film_background.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -18734,7 +18734,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             name: "depth_mode",
             schema: SchemaSpec {
                 description: Some(
-                    "GPU renders only: scene depth convention of the GL context. reversed_z (GL 4.5 / ARB_clip_control): no far clip, about 2^-23 relative depth precision at any distance. standard_infinite (fallback): no far clip, but depth order between surfaces far away is coarse.",
+                    "GPU GL depth, no far clip. reversed_z (GL 4.5/ARB_clip_control) has ~2^-23 relative precision at any range. standard_infinite fallback loses distant depth precision.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("reversed_z"),
@@ -18795,7 +18795,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "Monotonic completion intervals for at least two frames handed to the encoder queue.",
+                    "Monotonic intervals between encoder queue submissions (2+ frames).",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -18813,7 +18813,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "f=sample frames. src e=even c=cut i=impact t=trigger p=proximity k=request s=min footprint m=max motion. frame mean luma 0..1, black Y<=.03 and white all channels>=250 shares, hf=mean absolute 4-neighbor Laplacian of Y8. Full adds p5/p95/s_mean/s_sharp and cam moves. actors by label per f (null if all points behind eye) give UV box, cov=frame pixel share, vis=drawn/on-screen points, face=deg front to camera about +Y, dist m, mv px since previous frame. occ=[f,actor,occluder(label/env/other/empty),on-screen fraction]. emitters per path over samples report visible range and peaks (full adds peak_alive/box/lum). fx per f covers all effects (GPU only, CPU null). points=[u,v,depth]. blend lists blended/custom meshes by actor, pass, reason, count and first names. span luma=[min,f,max,f], hf=[max,f], off/rest=inclusive offscreen/bind ranges per label. actors_omitted, slots_omitted (no pixel columns past 29 actors or node 65534), sheet_skip.",
+                    "f=sample frames. src: e even,c cut,i impact,t trigger,p proximity,k request,s min footprint,m max motion. frame: mean luma 0..1, black (Y<=.03) and white (all channels>=250) shares, hf=mean abs 4-neighbor Y8 Laplacian. Full adds p5/p95/s_mean/s_sharp and cam moves. actors per label/f (null if all behind eye): UV box,cov=frame share,vis=drawn/on-screen points,face=front to camera deg about +Y,dist m,mv px since prior frame. occ=[f,actor,occluder(label/env/other/empty),on-screen fraction]. emitters: visible range and peaks per path (full adds peak_alive/box/lum). fx=all effects per f (CPU null). points=[u,v,depth]. blend: blended/custom meshes by actor,pass,reason,count,first names. span: luma=[min,f,max,f],hf=[max,f],off/rest=inclusive offscreen/bind ranges by label. actors_omitted,slots_omitted (pixel limits: 29 actors,node 65534),sheet_skip.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -19003,7 +19003,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "First frame, 4 significant digits. clipped = share with all RGB >=250/255, black = share at display luma <=0.03. subject_clipped and subject_black use hero mask or covered pixels. chroma_skew = lit fraction skewed magenta or single-channel clipped. hero_occlusion = hero fraction skewed and >2x hero median. Effect = nonhero luma > nonhero median + 0.01, core = top 20% of effect. skirt_spill = count at 5-25% of core mean / core count. halo_anisotropy = core luma-weighted covariance eigenvalue ratio (1 round). defocus_ratio = DOF blur diameter at sharpest subject depth / screen size. Absent regions or buffers omit metrics. codes and unmeasured require probe_thresholds.",
+                    "Frame 1, 4 significant digits. clipped/black=fractions with all RGB>=250/255 or display luma<=.03 respectively. subject_clipped/subject_black use hero mask or covered pixels. chroma_skew=lit fraction magenta or single-channel clipped. hero_occlusion=hero fraction skewed and >2x hero median. Effect=nonhero luma>nonhero median+.01, core=top 20% of effect. skirt_spill=count at 5-25% core mean/core count. halo_anisotropy=core luma-weighted covariance eigenvalue ratio (1 round). defocus_ratio=DOF diameter at sharpest subject depth/screen size. Missing regions/buffers omit metrics. codes/unmeasured need probe_thresholds.",
                 ),
                 properties: &[
                     FieldSpec {
@@ -19121,7 +19121,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "Screen passes that drew: cols [i, name, frames]; one row per screen_shaders index that drew at least one frame (name = preset name or glsl file stem, frames = frames drawn). Absent when none drew.",
+                    "One row per active screen_shaders pass: [index,preset name or GLSL file stem,frames drawn]. Omitted if none drew.",
                 ),
                 properties: &[
                     FieldSpec {
