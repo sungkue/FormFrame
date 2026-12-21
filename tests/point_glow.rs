@@ -95,7 +95,7 @@ fn planar_receiver_reflects_only_visible_glow() {
                 .is_some_and(|e| e.starts_with("GPU renderer unavailable: "))
         {
             assert!(!image.exists());
-            eprintln!("No GPU for planar glow: {out}");
+            common::gpu_skip(format!("No GPU for planar glow: {out}"));
             return None;
         }
         assert!(ok, "{out} {err}");

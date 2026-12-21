@@ -189,7 +189,7 @@ fn gpu_matches_cpu_visual_parity() {
         probe_png.to_string_lossy().replace('\\', "\\\\")
     ));
     if extract_str(&probe_out, "renderer") != Some("gpu") {
-        eprintln!("Skipping hardware GPU parity test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping hardware GPU parity test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -325,7 +325,9 @@ fn gpu_540x960_video_benchmark() {
     assert_eq!(extract_num(&cpu_res, "frames"), Some(120.0));
 
     if !has_gpu {
-        eprintln!("CPU 540x960x120 = {cpu_s:.3}s (GPU benchmark skipped on headless CI)");
+        common::gpu_skip(format!(
+            "CPU 540x960x120 = {cpu_s:.3}s (GPU benchmark skipped on headless CI)"
+        ));
         return;
     }
 
@@ -388,7 +390,7 @@ fn gpu_near_plane_spanning_corridor_not_clipped() {
         probe_png.to_string_lossy().replace('\\', "\\\\")
     ));
     if extract_str(&probe_out, "renderer") != Some("gpu") {
-        eprintln!("Skipping GPU near-plane clipping test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping GPU near-plane clipping test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -598,7 +600,7 @@ fn gpu_issue_15_exposure_normal_shadow_and_ortho_ghost_parity() {
         esc_path(&probe_png)
     ));
     if extract_str(&probe_out, "renderer") != Some("gpu") {
-        eprintln!("Skipping GPU Issue #15 parity test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping GPU Issue #15 parity test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -832,7 +834,7 @@ fn gpu_active(dir: &Path, test: &str) -> bool {
     ));
     let gpu = extract_str(&out, "renderer") == Some("gpu");
     if !gpu {
-        eprintln!("Skipping {test} (no hardware OpenGL GPU active)");
+        common::gpu_skip(format!("Skipping {test} (no hardware OpenGL GPU active)"));
     }
     gpu
 }
@@ -1106,6 +1108,7 @@ fn cinematic_transparent_silhouette_preserves_straight_rgb() {
     };
     let (receipt, regular) = render("regular.png", "");
     if extract_str(&receipt, "renderer") != Some("gpu") {
+        common::gpu_skip("GPU render fell back to the CPU");
         return;
     }
     let (receipt, cine) = render("cine.png", r#","render_profile":"cinematic""#);
@@ -1153,6 +1156,7 @@ fn cinematic_cloud_wind_preserves_initial_shape_and_moves_at_fixed_eye() {
     };
     let (gpu, base) = render(0, 0);
     if !gpu {
+        common::gpu_skip("GPU render fell back to the CPU");
         return;
     }
     let (gpu, initial) = render(2, 0);
@@ -1266,7 +1270,7 @@ fn gpu_contact_shadows_point_lights_convex_sphere_has_no_staircase_bands() {
     };
     let (is_gpu, c_on) = render_crease(true);
     if !is_gpu {
-        eprintln!("Skipping hardware GPU contact_shadows crease check (no GPU active)");
+        common::gpu_skip("Skipping hardware GPU contact_shadows crease check (no GPU active)");
         return;
     }
     let (off_gpu, c_off) = render_crease(false);

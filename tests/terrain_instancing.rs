@@ -18,7 +18,11 @@ fn has_gpu(dir: &Path, model_s: &str) -> bool {
         r#"{{"op":"shot","model":"{model_s}","renderer":"auto","frame":0,"width":64,"height":64,"output":"{}"}}"#,
         probe_p.to_string_lossy().replace('\\', "\\\\")
     ));
-    extract_str(&out, "renderer") == Some("gpu")
+    let gpu = extract_str(&out, "renderer") == Some("gpu");
+    if !gpu {
+        common::gpu_skip("GPU probe rendered on the CPU");
+    }
+    gpu
 }
 
 fn build_marker_hero(dir: &Path) -> PathBuf {
@@ -128,7 +132,7 @@ fn gpu_instancing_scatter_on_terrain_and_wind_foliage() {
     let hero_s = hero.to_string_lossy().replace('\\', "\\\\");
     let tree_s = tree.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &hero_s) {
-        eprintln!("Skipping GPU instancing scatter test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping GPU instancing scatter test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -228,7 +232,7 @@ fn crown_shadow_only_darkens_an_opaque_trunk() {
     let hero_s = hero.to_string_lossy().replace('\\', "\\\\");
     let trunk_s = trunk.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &hero_s) {
-        eprintln!("Skipping crown shadow trunk test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping crown shadow trunk test (no hardware OpenGL GPU active)");
         return;
     }
     let render = |crown: bool| {
@@ -326,7 +330,7 @@ fn terrain_casts_directional_shadows_on_gpu() {
     fs::write(&marker, builder.build()).unwrap();
     let model = marker.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model) {
-        eprintln!("Skipping terrain shadow parity test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping terrain shadow parity test (no hardware OpenGL GPU active)");
         return;
     }
     let mut masks = Vec::new();
@@ -402,7 +406,7 @@ fn instances_cast_local_shadows_on_gpu() {
     let model = marker.to_string_lossy().replace('\\', "\\\\");
     let instance = cube.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model) {
-        eprintln!("Skipping local instance shadow test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping local instance shadow test (no hardware OpenGL GPU active)");
         return;
     }
     let mut frames = Vec::new();
