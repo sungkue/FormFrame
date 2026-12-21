@@ -109,11 +109,9 @@ pub(crate) fn report(
         foot_contacts[format!("#{}", limb.contact_node).as_str()] = arr(spans);
     }
 
-    let mut out = obj([(
-        "moves",
-        pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu),
-    )]);
-    let collapse = collapse_rows(&out["moves"]);
+    let (moves, drops) = pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu);
+    let collapse = collapse_rows(&moves, &drops);
+    let mut out = obj([("moves", moves)]);
     put(&mut out, "collapse", &COLLAPSE_COLS, collapse);
     put(&mut out, "limits", &LIMIT_COLS, p.limits.clone());
     put(&mut out, "slide", &SLIDE_COLS, slide);
@@ -156,6 +154,8 @@ pub(crate) fn report(
 /// from where the planned body path puts it: the COM match), `tilt_max_deg` (largest tilt of the root's
 /// up axis from its rest up: bank and pitch lean), `end_split_m` (at the move's last frame,
 /// the support-foot pair whose horizontal distance most differs from rest: that difference, signed).
+/// Also returns each row's unrounded `hip_drop` (NaN where the move owns no output frame), so a
+/// threshold test is not moved by the table's rounding.
 #[allow(clippy::too_many_arguments)]
 fn pose_cols(
     m: &Model,
@@ -166,7 +166,7 @@ fn pose_cols(
     contact: &[Vec<bool>],
     fps: f64,
     mpu: f64,
-) -> J {
+) -> (J, Vec<f64>) {
     let rest = m.world(&m.rest);
     let h = body.hip_h;
     let flex = |w: &World, l: &LocoLimb| {
@@ -180,6 +180,7 @@ fn pose_cols(
     let root_q = rest[body.root].decomp().q;
     let mut t = p.moves.clone();
     let mut rows = t["rows"].items().map(<[J]>::to_vec).unwrap_or_default();
+    let mut drops = vec![f64::NAN; rows.len()];
     for (k, row) in rows.iter_mut().enumerate() {
         let fr: Vec<usize> = (0..worlds.len())
             .filter(|&f| p.samples.get(f).is_some_and(|s| s.mv == k))
@@ -223,6 +224,7 @@ fn pose_cols(
             }
         }
         let at = |f: usize| r(f as f64 / fps, 2);
+        drops[k] = drop.0;
         add.extend([
             r2(drop.0),
             at(drop.1),
@@ -240,7 +242,7 @@ fn pose_cols(
     cols.extend(MOVE_POSE_COLS.map(st));
     t["cols"] = J::Arr(cols);
     t["rows"] = J::Arr(rows);
-    t
+    (t, drops)
 }
 
 /// A hip lower than this many hip heights below rest is no longer a stance: the planted IK has
@@ -248,8 +250,9 @@ fn pose_cols(
 const COLLAPSE_HIP_DROP: f64 = 0.5;
 
 /// `collapse` rows from a report's `moves` table: generated moves (an `act` plays an authored clip
-/// that may crouch on purpose) whose `hip_drop` passes `COLLAPSE_HIP_DROP`.
-fn collapse_rows(moves: &J) -> Vec<J> {
+/// that may crouch on purpose) whose unrounded hip drop (`drops`, one per row) passes
+/// `COLLAPSE_HIP_DROP`.
+fn collapse_rows(moves: &J, drops: &[f64]) -> Vec<J> {
     let Ok(cols) = moves["cols"].items() else {
         return vec![];
     };
@@ -264,11 +267,12 @@ fn collapse_rows(moves: &J) -> Vec<J> {
         return vec![];
     };
     let mut out = vec![];
-    for row in moves["rows"].items().unwrap_or_default() {
+    for (k, row) in moves["rows"].items().unwrap_or_default().iter().enumerate() {
         let Ok(row) = row.items() else { continue };
         let cell = |k: usize| row.get(k).cloned().unwrap_or(J::Null);
         let is_act = row.get(what).and_then(|v| v.s().ok()) == Some("act");
-        if !is_act && cell(drop).f().is_ok_and(|d| d > COLLAPSE_HIP_DROP) {
+        let raw = drops.get(k).copied().unwrap_or(f64::NAN);
+        if !is_act && raw > COLLAPSE_HIP_DROP {
             out.push(arr([
                 cell(i),
                 cell(what),
@@ -655,4 +659,31 @@ fn omega(a: Q, b: Q, dt: f64) -> V {
     // q and -q are the same rotation: take the short way round
     let s = if rel.1 < 0. { -1. } else { 1. };
     rel.0.unit() * (s * 2. * rel.0.len().atan2(rel.1.abs()) / dt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_tests_the_unrounded_hip_drop() {
+        // both rows read 0.5 in the table; only the one measured above the threshold collapses
+        let moves = obj([
+            (
+                "cols",
+                arr(["i", "do", "hip_drop", "hip_drop_at_s", "tilt_max_deg"].map(st)),
+            ),
+            (
+                "rows",
+                arr([
+                    arr([num(0), st("lunge"), J::Num(0.5), J::Num(1.), J::Num(10.)]),
+                    arr([num(1), st("lunge"), J::Num(0.5), J::Num(2.), J::Num(10.)]),
+                    arr([num(2), st("act"), J::Num(0.9), J::Num(3.), J::Num(10.)]),
+                ]),
+            ),
+        ]);
+        let rows = collapse_rows(&moves, &[0.504, 0.496, 0.9]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].items().unwrap()[0].f().unwrap(), 0.);
+    }
 }
