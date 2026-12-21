@@ -1037,6 +1037,60 @@ fn contact_scope_reports_disabled_and_ignored_actors_without_failing() {
 }
 
 #[test]
+fn walking_away_while_looking_back_keeps_the_held_prop_on_one_shoulder() {
+    // B holds a charm, looks at A and walks away from A almost straight: A sits right behind B, so the wanted
+    // gaze yaw swings across +-180 deg with every step. The turn has to stay over one shoulder; a flip moves the
+    // chest, arm and charm to the other side within a frame.
+    let dir = scene("w3g_look_back");
+    let mut mesh = SceneGlbBuilder::new();
+    mesh.add_box([0.; 3], [0.06; 3], &PbrMat::new("charm", [0.6; 3], 0., 0.5));
+    fs::write(dir.path().join("charm.glb"), mesh.build()).unwrap();
+    let charm = r#"{"label":"charm","model":"charm.glb"}"#;
+    shot(
+        dir.path(),
+        "back",
+        &[A, B, charm],
+        5.,
+        r#","script":[
+            {"who":"B","do":"hold","prop":"charm","side":"R","at":0},
+            {"who":"B","do":"look","to":"A","at":0},
+            {"who":"B","do":"approach","to":[0.03,0,8],"stop":0,"speed_mps":1.4,"at":0.5}
+        ]"#,
+    );
+    let traj = read(dir.path(), "back.traj.json");
+    let frames = traj.get("frames").as_arr();
+    let at = |f: &Val, id: &str| -> [f64; 3] {
+        let a = f.get("actors").get(id);
+        let p = match a.get("root").get("pos") {
+            Val::Arr(_) if id == "B" => a.get("root").get("pos").as_arr(),
+            _ => a.get("pos").as_arr(),
+        };
+        [p[0].as_f64(), p[1].as_f64(), p[2].as_f64()]
+    };
+    // the charm relative to B's walking root: arm swing and the gaze turn move it a few cm a frame at most
+    let rel: Vec<[f64; 3]> = frames
+        .iter()
+        .map(|f| {
+            let (c, b) = (at(f, "charm"), at(f, "B"));
+            [c[0] - b[0], c[1] - b[1], c[2] - b[2]]
+        })
+        .collect();
+    let walked = at(frames.last().unwrap(), "B")[2] - at(&frames[0], "B")[2];
+    assert!(walked > 3., "B walked {walked} m away from A");
+    let worst = rel
+        .windows(2)
+        .map(|w| {
+            let d = [w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .fold(0., f64::max);
+    assert!(
+        worst < 0.12,
+        "the held charm jumps {worst} m in one frame relative to B"
+    );
+}
+
+#[test]
 fn trajectory_out_follows_an_approach_and_events_out_lists_its_footfalls() {
     // A walks 2 m toward a point. The actor's placement stays where it was staged; trajectory_out's
     // root follows the walk, and events_out has one footfall per planted step with the foot's position.

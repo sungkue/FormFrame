@@ -431,6 +431,8 @@ tuning! {
     blink_s: [f64; 2] = [0.1, 0.15],
     /// Mean blink interval while speaking, otherwise (s).
     blink_mean_s: [f64; 2] = [2.5, 4.],
+    /// A target behind the actor stays over the same shoulder until it is this far past 180 (deg).
+    behind_switch_deg: f64 = 45.,
     /// A gaze shift larger than this blinks (deg).
     blink_shift_deg: f64 = 30.,
     /// Micro-saccade interval range (s) and extent +- yaw, +- pitch (deg) on a face.

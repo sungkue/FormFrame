@@ -220,6 +220,21 @@ fn cascade(s: &Shift, want: [f64; 2], t: f64, cfg: &Cfg, torso: bool) -> State {
     }
 }
 
+/// The wanted [yaw, pitch] `next` kept continuous with the last one `prev` (same target): yaw is unwrapped
+/// so a target passing straight behind stays over the same shoulder (yaw past +-180) instead of flipping to
+/// the other side within a frame; once it is `behind_switch_deg` past 180 it switches shoulders, and the
+/// caller eases that like a new target (`true`).
+fn behind(next: [f64; 2], prev: Option<[f64; 2]>, tu: &Tuning) -> ([f64; 2], bool) {
+    let Some(prev) = prev else {
+        return (next, false);
+    };
+    let yaw = next[0] + 360. * ((prev[0] - next[0]) / 360.).round();
+    if yaw.abs() > 180. + tu.behind_switch_deg {
+        return ([yaw - 360. * yaw.signum(), next[1]], true);
+    }
+    ([yaw, next[1]], false)
+}
+
 /// Gaze weight at `t` after shift `s`: from `from` toward 1 while a target is active (`on`), else toward 0,
 /// eased like the head turn of the shift.
 fn gaze_weight(s: &Shift, from: f64, on: bool, t: f64) -> f64 {
@@ -673,12 +688,14 @@ pub(crate) fn track(
         let now = active(&spans, t);
         // the target in model space; without one the last target is held while the weight fades out
         let target = now.map(|i| (i, place.inv_dir(spans[i].aim.at(cast, t) - place.1)));
+        let mut switched = false;
         if let Some((i, p)) = target
             && let Some(v) = gt.solve.want(m, &w, p)
         {
-            want = [v[0] + spans[i].off[0], v[1] + spans[i].off[1]];
+            let next = [v[0] + spans[i].off[0], v[1] + spans[i].off[1]];
+            (want, switched) = behind(next, (now == cur && f > 0).then_some(want), &cfg.tu);
         }
-        if f > 0 && now != cur {
+        if f > 0 && (now != cur || switched) {
             // fading out turns back toward the front (the clip's head) over a head-turn time
             let a = norm(if now.is_some() {
                 sub(want, state.g)

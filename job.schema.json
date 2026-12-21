@@ -19251,6 +19251,14 @@
               "minItems": 2,
               "type": "array"
             },
+            "behind_switch_deg": {
+              "default": 45,
+              "description": "A target behind the actor is followed over the same shoulder until it is this far past straight behind; only then does the turn switch shoulders, eased like a new target. Default 45.",
+              "maximum": 180,
+              "minimum": 0,
+              "title": "Look-behind shoulder switch, deg past 180",
+              "type": "number"
+            },
             "blink_mean_s": {
               "default": [
                 2.5,

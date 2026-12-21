@@ -4529,6 +4529,20 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                         },
                     },
                     FieldSpec {
+                        name: "behind_switch_deg",
+                        schema: SchemaSpec {
+                            ty: TypeSpec::One("number"),
+                            title: Some("Look-behind shoulder switch, deg past 180"),
+                            description: Some(
+                                "A target behind the actor is followed over the same shoulder until it is this far past straight behind; only then does the turn switch shoulders, eased like a new target. Default 45.",
+                            ),
+                            default: Some(ConstVal::Num(45.0)),
+                            minimum: Some(0.0),
+                            maximum: Some(180.0),
+                            ..SchemaSpec::EMPTY
+                        },
+                    },
+                    FieldSpec {
                         name: "blink_mean_s",
                         schema: SchemaSpec {
                             ty: TypeSpec::One("array"),
