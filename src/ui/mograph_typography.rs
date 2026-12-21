@@ -904,7 +904,8 @@ impl Typography {
         if count > 4096 || j["animate"].list()?.len() > 16 || text.contains('\0') {
             return fail("text supports up to 4096 chars without NUL and 16 animators");
         }
-        if crate::text::BACKEND == "boxes" && count as f64 * (stl.size * h as f64).powi(2) > 64e6 {
+        if crate::text::backend() == "boxes" && count as f64 * (stl.size * h as f64).powi(2) > 64e6
+        {
             return fail("placeholder font text exceeds 64M em pixels");
         }
         let width = (stl.max_width * width_px) as f32;

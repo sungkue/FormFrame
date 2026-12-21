@@ -116,7 +116,7 @@ To shoot one continuous performance from multiple angles without re-creating act
 
 Exit 1 indicates validation or execution failure. Read `error`, `did_you_mean` and `hint` when present. A completed QA check exits 0 even on a failed verdict. For `score` with `output_mode:"gate"`, the CLI can return fewer complete failure rows than `max_issues` to fit 1,800 bytes. Check `omitted_count`. Follow optional `affordances` for suggested next steps.
 
-Check `result.renderer` and `result.renderer_fallback` on rendered shots. On Windows, Job Object assignment error 5 leaves worker limits active and reports the missing cap in `metrics.warnings`. Check `warnings` in the shot result or dry-run preview for non-ASCII chapters on the boxes backend. Use Windows or macOS for readable subtitles.
+Check `result.renderer` and `result.renderer_fallback` on rendered shots. On Windows, Job Object assignment error 5 leaves worker limits active and reports the missing cap in `metrics.warnings`. Check `warnings` in the shot result or dry-run preview for non-ASCII chapters on the boxes backend. On Linux, install a TrueType Korean font such as NanumGothic for Hangul text, or add a font folder with `FORMFRAME_FONT_DIRS`.
 
 ## Optional Core environment tools
 

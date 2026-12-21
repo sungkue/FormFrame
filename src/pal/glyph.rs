@@ -609,11 +609,82 @@ mod unix_text {
         out.width = pen;
         out
     }
+    /// Installed TrueType faces: the requested family (or the first default) and fallbacks for
+    /// chars it lacks. Without any face, placeholder boxes with every non-space char missing.
+    pub(crate) fn lay(text: &str, f: &FontReq, raster: bool) -> crate::R<Laid> {
+        let faces = crate::pal::ttf::faces(f.family, f.weight);
+        let Some(primary) = faces.first() else {
+            return Ok(boxes(text, f));
+        };
+        let px = f.px.max(1.);
+        let mut laid = Laid {
+            chars: Vec::with_capacity(text.len()),
+            ascent: primary.ascent(px),
+            descent: primary.descent(px),
+            weight: primary.weight,
+            missing: Vec::with_capacity(text.len()),
+        };
+        for c in text.chars() {
+            let found = faces.iter().find_map(|face| {
+                let g = face.glyph(c);
+                (g != 0).then_some((face, g))
+            });
+            // a char no face has draws the primary face's .notdef glyph
+            let (face, g) = found.unwrap_or((primary, 0));
+            laid.missing.push(found.is_none() && !c.is_whitespace());
+            let ink = face.ink(g, px, raster).map(|i| Bitmap {
+                x: i.x,
+                y: i.y,
+                width: i.width,
+                height: i.height,
+                bits: i.bits,
+            });
+            laid.chars.push((face.advance(g, px), ink));
+        }
+        Ok(laid)
+    }
+    /// One line of `height` px rows: the em sized so ascent plus descent fit, baseline at the
+    /// ascent.
+    pub(crate) fn line(s: &str, height: usize) -> Line {
+        let faces = crate::pal::ttf::faces(None, 600);
+        let Some(primary) = faces.first() else {
+            return rasterize(s, height);
+        };
+        let full = primary.ascent(1.) + primary.descent(1.);
+        let px = height as f32 / full.max(0.5);
+        let req = FontReq {
+            family: None,
+            weight: 600,
+            px,
+        };
+        let Ok(laid) = lay(s, &req, true) else {
+            return rasterize(s, height);
+        };
+        let base = laid.ascent.round() as i32;
+        let mut out = Line {
+            width: 0,
+            height: height as i32,
+            glyphs: Vec::new(),
+        };
+        let mut pen = 0f32;
+        for (advance, ink) in laid.chars {
+            if let Some(b) = ink {
+                out.glyphs.push(Bitmap {
+                    x: pen.round() as i32 + b.x,
+                    y: base + b.y,
+                    ..b
+                });
+            }
+            pen += advance;
+        }
+        out.width = pen.ceil() as i32;
+        out
+    }
     /// Placeholder boxes use no font. Report non-space glyphs as missing.
-    pub(crate) fn lay(text: &str, f: &FontReq, _raster: bool) -> crate::R<Laid> {
+    fn boxes(text: &str, f: &FontReq) -> Laid {
         let px = f.px.round().max(1.) as usize;
         let mut buf = [0u8; 4];
-        Ok(Laid {
+        Laid {
             chars: text
                 .chars()
                 .map(|c| {
@@ -629,22 +700,32 @@ mod unix_text {
             descent: 0.,
             weight: f.weight,
             missing: text.chars().map(|c| !c.is_whitespace()).collect(),
-        })
+        }
     }
 }
-/// Text path of this build: "gdi" (Windows), "coretext" (macOS), "boxes" (placeholder boxes, no
-/// font).
-#[cfg(windows)]
-pub(crate) const BACKEND: &str = "gdi";
-#[cfg(target_os = "macos")]
-pub(crate) const BACKEND: &str = "coretext";
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) const BACKEND: &str = "boxes";
+/// Text path of this process: "gdi" (Windows), "coretext" (macOS), "truetype" (installed
+/// TrueType fonts on other Unix systems) or "boxes" (placeholder boxes, no font found).
+pub(crate) fn backend() -> &'static str {
+    #[cfg(windows)]
+    {
+        "gdi"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "coretext"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if crate::pal::ttf::available() {
+            "truetype"
+        } else {
+            "boxes"
+        }
+    }
+}
 /// Face of `text_run`: family name (None = Malgun Gothic on Windows, Apple SD Gothic Neo on
 /// macOS), CSS weight 100..=900, em height in px.
 pub(crate) struct FontReq<'a> {
-    // The Unix boxes backend has no installed font face to select.
-    #[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
     pub family: Option<&'a str>,
     pub weight: u16,
     pub px: f32,
@@ -679,7 +760,7 @@ impl Line {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            unix_text::rasterize(s, height)
+            unix_text::line(s, height)
         }
         #[cfg(windows)]
         {

@@ -694,7 +694,7 @@ fn subject_defocus(
 /// Solver outcomes (`ik_report`, `look_at_report`, `flight_6dof_report`, `motion_6dof_report`)
 /// and their result warnings, written alike into a run's result and a dry run's preview.
 pub(super) fn solve_reports(scene: &Scene, world: &World, out: &mut J) -> R<()> {
-    if let Some(w) = crate::text::chapter_warning(&scene.chapters, crate::text::BACKEND) {
+    if let Some(w) = crate::text::chapter_warning(&scene.chapters, crate::text::backend()) {
         out["warnings"].push(st(w))?;
     }
     for (k, v) in world.motion_reports.obj()? {

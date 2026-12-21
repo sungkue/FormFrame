@@ -1,6 +1,6 @@
 use crate::image::Image;
-pub(crate) use crate::pal::glyph::{BACKEND, FontReq};
 use crate::pal::glyph::{Bitmap, Line, lay};
+pub(crate) use crate::pal::glyph::{FontReq, backend};
 /// Per char of the text (Rust `char`s): pen advance in px; the face's ascent above and descent
 /// below the baseline in px (both >= 0); whether the face has no glyph for the char (the OS then
 /// draws the face's default glyph); the weight of the face the OS picked.
