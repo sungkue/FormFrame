@@ -42,6 +42,11 @@ If a search or job returns `quality_gap`, explain the relevant Core limitation a
 ## Moving fog and smoke
 For low mist, dry ice or a wake around a moving actor, start with `formframe tool template ground_mist --json`. Replace `scene.glb` and position the vents and camera in world metres. Use `shot.vfx_fluid_2d[].volumetric=true` even for dark smoke. Add `colliders` with the moving actor index and radius to stir the fog. Use `fog` for distance haze. Keep `renderer` on `auto`. On a fresh solve check `metrics.cache_events.fluid_compute` to confirm GPU physics. A `fluid_hit` reuses a bake. See [2.5D fog](FLUID_25D.md) for fallback and memory details.
 
+## Sound and editing
+- `op: "sound"` synthesizes effects and ambience natively and writes a WAV without FFmpeg. Start from `formframe tool template sound --minimal --json`. `formframe tool preset sound --json` lists the layer presets. Bind `layers[].on` to shot events through `shots[]`.
+- `op: "edit"` joins videos, images and colour cards with transitions and audio tracks. It needs FFmpeg. The `end_cutscene` and `beat_sync_cutscene` templates chain shot, sound and edit in one batch.
+- `shot.hdri`, `custom_shader` and `screen_shaders` need the GPU renderer. On a CPU-only host they fail with an error instead of falling back.
+
 ## Run a job
 Use UTF-8 JSON with an `op` or a job script. Paths are relative to the job file, or the working directory for stdin (`-`). Default space is +Y up, +Z forward, meters. Field units take precedence.
 

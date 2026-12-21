@@ -5,7 +5,7 @@ All notable changes to **FormFrame** are documented in this file.
 ## [Unreleased] - 2026-12-11
 
 ### Changed — Built-in modeler replaces Forma
-- **Breaking:** removed `op: "forma"`, the `formframe forma` command, `FORMFRAME_FORMA_BIN`, and the bundled `tools/forma/forma.exe` (GPL-3.0). Procedural modeling is now the built-in `make-model` op (`.mm` scripts; see [docs/ai/make-model.md](docs/ai/make-model.md)).
+- **Breaking:** removed `op: "forma"`, the `formframe forma` command, `FORMFRAME_FORMA_BIN`, and the bundled `tools/forma/forma.exe` (GPL-3.0). Procedural modeling is now the built-in `make-model` op (`.mm` scripts; see `formframe make-model help` and `formframe make-model spec`).
 - **Breaking:** removed `retopo` `mode: "voxel"`; the schema rejects it and points to `skin_aware` or `make-model`. `instant_meshes` keeps the external Instant Meshes remesh; its post-processing is now built in (`smooth_iters` and the other `skin_aware` fields have no effect there and are listed in `adjusted`, `unwrap_uv` defaults to off).
 - **Breaking (library):** `OpMeta.needs_forma_hash` is renamed `needs_tool_hash`.
 - **Fixed:** batch cache now hashes the `make-model` `script_file` text, so editing a `.mm` file reruns the step instead of reusing the stale GLB.
@@ -17,7 +17,7 @@ All notable changes to **FormFrame** are documented in this file.
 ### Changed — Renderer and documentation
 - **Behavior change:** default `renderer` is now `auto`: probe the GPU first and fall back to CPU without error when unsupported; `shot` reports the reason in `renderer_fallback`. For bit determinism use `--renderer cpu` or `"renderer":"cpu"`. Explicit `gpu` and `custom_shader` still require a working GPU.
 - **Fixed:** concurrent `shot` renders (batch `max_parallel`, daemon `--renders`) shared the single GL worker and failed with `GPU worker has no active shot` (or rendered with another shot's setup). A process-wide GPU lease now serializes GPU shots; concurrent `auto` shots fall back to CPU with `renderer_fallback: "GPU busy with another shot"`.
-- Updated the schema `renderer` default and description, documented 41 operations including `shell`, and synchronized top-level guides. Added the [GPU guide](docs/ai/gpu.md).
+- Updated the schema `renderer` default and description, documented 41 operations including `shell`, and synchronized top-level guides. Added a GPU guide to the paid Playbook add-in (not in this repository); `formframe guide` covers renderer setup.
 
 ### Added — Core Engine Feature Upgrades
 - **Reach IK, Prop Locking & Grip Poses (`clip-edit`)**:

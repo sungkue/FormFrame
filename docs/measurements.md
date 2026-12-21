@@ -7,6 +7,7 @@
 1. **조회**　사용할 실행본에서 `formframe tool search fsi_2way --json`으로 정식 경로를 찾는다. 일반판에는 이 확장의 등록 경로가 없다. 전체 응답의 `more`에서 다음 조회를 확인한다. 경로만 빠르게 볼 때는 `formframe tool search fsi_2way --compact --json`을 쓴다.
 2. **등록**　`formframe tool controls --op shot --json`의 `addins.terra_fsi.registered`는 작업이나 필드 하나만 등록돼도 참이다. 각 경로를 따로 확인한다. 단순 조회에서 실행 권한은 미확인이다.
 3. **실행 조건**　Pro의 독립 계산은 `formframe tool describe --op terra-fsi --with-result --json`, `shot.terra_fsi` 입력은 `formframe tool describe --op shot --fields terra_fsi --json`으로 확인한다. `--op`을 바꿔 `score.terra_fsi`의 물리 품질 검사와 `framing-qa.terra_fsi`의 입력 등록도 확인한다. 후자의 등록만으로 물리 계산을 단정할 수 없다. 모델·프레임 범위·솔버·장치 조건을 대조한다. 한 샷에서 `direct.physics`와 `terra_fsi`를 함께 쓸 수 없다.
+   Pro 행의 `crates/pro-terra-fsi/...` 경로는 유료 Pro 소스라 공개 저장소에는 없다.
 4. **측정과 비용**　Pro 샷의 [물리 사건](#물리)은 `result.terra_fsi.physical_events`에서 확인한다. 사전 실행의 샷 미리보기에는 이 렌더 요약이 없다. 렌더 패스가 있을 때 `result.cost.render.work`는 렌더 작업량 추정치다. 실제 실행은 `result.renderer`와 [처리·대기 시간](#운영비용)을 대조한다. `metrics.wall_s`에는 물리 계산 외의 처리와 대기도 포함된다.
 
 **젖은 컵이 기울어 물이 쏟아진다면**　[손과 컵의 거리·접촉·마찰](#물리)을 먼저 확인한다. `direct.physics`를 켠 샷에서 최상위 `applied:true`를 생략하면 접촉 횟수와 적용 마찰계수는 **미측정**이다. 일반판 `shot.vfx_fluid_2d`는 단방향 효과라 물이 컵에 가하는 반력 계산은 **미지원**이다. Pro의 `water.swe`는 2차원 천수 모델이므로 컵 안의 3차원 자유표면이나 손에 전달된 힘을 입증하지 못한다. 날씨를 설정한 Pro 렌더의 `result.terra_fsi.surface_roughness_scale`은 표면 거칠기 배율이다. 반사는 실제 화면에서 확인하고, 물막으로 마찰이 달라졌는지는 별도 근거가 있을 때만 판정한다.
