@@ -52,7 +52,7 @@ fn has_gpu(dir: &Path, model_s: &str) -> bool {
     ));
     let ok = extract_str(&out, "renderer") == Some("gpu");
     if !ok {
-        eprintln!("GPU probe fallback: {out}");
+        common::gpu_skip(format!("GPU probe fallback: {out}"));
     }
     ok
 }
@@ -127,7 +127,7 @@ fn volumetric_clouds_and_ground_shadows_respond_to_params() {
     let model = build_exterior_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model_s) {
-        eprintln!("Skipping GPU volumetric cloud test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping GPU volumetric cloud test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -277,7 +277,9 @@ fn gpu_volumetric_sky_24f_timing_fast() {
     let model = build_exterior_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model_s) {
-        eprintln!("Skipping GPU volumetric sky 24f benchmark (no hardware OpenGL GPU active)");
+        common::gpu_skip(
+            "Skipping GPU volumetric sky 24f benchmark (no hardware OpenGL GPU active)",
+        );
         return;
     }
 

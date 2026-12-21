@@ -208,7 +208,7 @@ fn legacy_fog_color_matches_on_cpu_and_gpu() {
             .replace('\\', "\\\\")
     ));
     if extract_str(&probe, "renderer") != Some("gpu") {
-        eprintln!("no GPU; skipping legacy fog parity: {probe}");
+        common::gpu_skip(format!("no GPU; skipping legacy fog parity: {probe}"));
         return;
     }
     let fogged = |r: &str| {

@@ -82,7 +82,7 @@ fn gpu_active(dir: &Path) -> bool {
     let (_, _, out) = render(dir, "auto", [0.0; 3]);
     let gpu = extract_str(&out, "renderer") == Some("gpu");
     if !gpu {
-        eprintln!("Skipping GPU large-world test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping GPU large-world test (no hardware OpenGL GPU active)");
     }
     gpu
 }

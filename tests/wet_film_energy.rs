@@ -42,7 +42,7 @@ fn wet_film_darkens_diffuse_but_not_highlights_or_emission() {
     };
     let grey = r#""color":[0.5,0.5,0.5]"#;
     if extract_str(&render("auto", grey, false).0, "renderer") != Some("gpu") {
-        eprintln!("Skip wet film GPU test on CPU fallback");
+        common::gpu_skip("Skip wet film GPU test on CPU fallback");
         return;
     }
 
@@ -107,7 +107,7 @@ fn wet_film_blocks_grazing_diffuse_without_stretch() {
         (report, sum)
     };
     if extract_str(&render("auto", 0.5, 0).0, "renderer") != Some("gpu") {
-        eprintln!("Skip wet film grazing GPU test on CPU fallback");
+        common::gpu_skip("Skip wet film grazing GPU test on CPU fallback");
         return;
     }
     // The black floor holds only the reflection, so the difference is the diffuse share.

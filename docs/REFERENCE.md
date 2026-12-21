@@ -263,6 +263,8 @@ cargo build --release --offline
 
 After building from source, run `.\target\release\formframe.exe` on Windows or `./target/release/formframe` on macOS and Linux.
 
+GPU tests return early on a host without a hardware OpenGL GPU and print `SKIPPED without GPU`, so a CPU-only run passes them. On a GPU machine, set `FORMFRAME_REQUIRE_GPU=1` before `cargo test` to turn those skips into failures.
+
 For module boundaries, the cross-platform compatibility matrix, and the refactoring plan, see [docs/ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
