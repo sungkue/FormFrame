@@ -6536,20 +6536,6 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
-            name: "locomotion_qa",
-            schema: SchemaSpec {
-                ty: TypeSpec::One("array"),
-                description: Some(
-                    "shot: actors whose locomotion_report has collapse rows, [{actor, status}].",
-                ),
-                items: Some(&SchemaSpec {
-                    ty: TypeSpec::One("object"),
-                    ..SchemaSpec::EMPTY
-                }),
-                ..SchemaSpec::EMPTY
-            },
-        },
-        FieldSpec {
             name: "marks",
             schema: SchemaSpec {
                 ref_name: Some("marks_report"),
@@ -6582,7 +6568,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             name: "status",
             schema: SchemaSpec {
                 description: Some(
-                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
+                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion collapse row; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("ok"),

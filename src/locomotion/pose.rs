@@ -659,6 +659,8 @@ fn plant(
 /// How fast a girdle may sink or rise for its legs' reach, in its own hip heights per second:
 /// lowered only in the frame a foot plants, it dropped up to 0.1 hip heights at once.
 const GIRDLE_RATE_HIP_PER_S: f64 = 0.6;
+/// Passes of `ease_lowering` at most (each re-solves every frame).
+const EASE_PASSES: usize = 3;
 
 /// `need[f]` spread into a cone of slope `rate` per frame on both sides: never below `need`, never
 /// changing faster than `rate` between frames.
@@ -966,38 +968,45 @@ pub(crate) fn synthesize(
         }
         (pose, on, lowered)
     };
-    let first: Vec<_> = pass1
+    let mut out: Vec<_> = pass1
         .iter()
         .enumerate()
         .map(|(f, pose)| solve(f, pose.clone(), [0.; 2]))
         .collect();
-    let need: Vec<[f64; 2]> = first.iter().map(|x| x.2).collect();
-    let (mut poses, mut contact) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    if need.iter().all(|d| d[0] <= 1e-9 && d[1] <= 1e-9) {
-        for (pose, on, _) in first {
-            poses.push(pose);
-            contact.push(on);
-        }
-    } else {
-        let hips = |gi: usize| {
-            let h: Vec<f64> = body
-                .limbs
-                .iter()
-                .filter(|l| matches!((&l.girdle, gi), (Girdle::Hind, 0) | (Girdle::Front, 1)))
-                .map(|l| l.hip_h)
-                .collect();
-            h.iter().sum::<f64>() / h.len().max(1) as f64
-        };
-        let rate = [0, 1].map(|gi| GIRDLE_RATE_HIP_PER_S * hips(gi).max(1e-6) / fps);
-        for (f, (pose, pre)) in pass1
-            .into_iter()
-            .zip(ease_lowering(&need, rate))
-            .enumerate()
+    let hips = |gi: usize| {
+        let h: Vec<f64> = body
+            .limbs
+            .iter()
+            .filter(|l| matches!((&l.girdle, gi), (Girdle::Hind, 0) | (Girdle::Front, 1)))
+            .map(|l| l.hip_h)
+            .collect();
+        h.iter().sum::<f64>() / h.len().max(1) as f64
+    };
+    let rate = [0, 1].map(|gi| GIRDLE_RATE_HIP_PER_S * hips(gi).max(1e-6) / fps);
+    // Eased lowering moves the COM match a little, and with it what a frame still needs: ease
+    // again from what each frame took until no frame takes more than it was given.
+    let mut pre = vec![[0.; 2]; n];
+    for _ in 0..EASE_PASSES {
+        let took: Vec<[f64; 2]> = out.iter().map(|x| x.2).collect();
+        if took
+            .iter()
+            .zip(&pre)
+            .all(|(t, p)| t[0] <= p[0] + 1e-4 && t[1] <= p[1] + 1e-4)
         {
-            let (pose, on, _) = solve(f, pose, pre);
-            poses.push(pose);
-            contact.push(on);
+            break;
         }
+        pre = ease_lowering(&took, rate);
+        out = pass1
+            .iter()
+            .zip(&pre)
+            .enumerate()
+            .map(|(f, (pose, &pre))| solve(f, pose.clone(), pre))
+            .collect();
+    }
+    let (mut poses, mut contact) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for (pose, on, _) in out {
+        poses.push(pose);
+        contact.push(on);
     }
 
     let chains = follow_chains(m, body, req, skip_bones)?;

@@ -536,23 +536,20 @@ pub(super) fn report(
 }
 
 /// A locomotion move that collapsed the hips (`locomotion_report[].collapse`, each row also a
-/// `metrics.warnings` line) fails a `framing_qa` the request asked for, and `locomotion_qa` names the
-/// actors, so a body lying on the floor never passes as ok.
+/// `metrics.warnings` line naming the actor) fails a `framing_qa` the request asked for, so a body
+/// lying on the floor never passes as ok.
 fn locomotion_verdict(loco: &[J], result: &mut J) -> R<()> {
-    let named: Vec<J> = loco
+    let collapsed = loco
         .iter()
-        .filter(|row| row["collapse"]["rows"].items().is_ok_and(|r| !r.is_empty()))
-        .map(|row| obj([("actor", row["actor"].clone()), ("status", st("fail"))]))
-        .collect();
+        .any(|row| row["collapse"]["rows"].items().is_ok_and(|r| !r.is_empty()));
     let fq = &mut result["framing_qa"];
-    if !named.is_empty() && *fq != J::Null {
+    if collapsed && *fq != J::Null {
         let cur = fq["status"].s().unwrap_or("ok").to_string();
         fq["status"] = st(if cur.chars().all(|c| c.is_ascii_uppercase()) {
             "FAIL"
         } else {
             "fail"
         });
-        fq["locomotion_qa"] = arr(named);
     }
     Ok(())
 }

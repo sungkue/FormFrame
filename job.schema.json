@@ -23759,13 +23759,6 @@
           },
           "type": "array"
         },
-        "locomotion_qa": {
-          "description": "shot: actors whose locomotion_report has collapse rows, [{actor, status}].",
-          "items": {
-            "type": "object"
-          },
-          "type": "array"
-        },
         "marks": {
           "$ref": "#/$defs/marks_report"
         },
@@ -23782,7 +23775,7 @@
           "type": "array"
         },
         "status": {
-          "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
+          "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion collapse row; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
           "enum": [
             "ok",
             "warn",

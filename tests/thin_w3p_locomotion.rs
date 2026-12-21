@@ -934,12 +934,6 @@ fn a_long_lunge_stays_upright_and_a_forced_collapse_is_reported() {
     let rep = &res.get("locomotion_report").as_arr()[0];
     assert!(collapsed(rep), "{:?}", rep.get("moves"));
     assert_eq!(res.get("framing_qa").get("status").as_str(), "fail");
-    assert_eq!(
-        res.get("framing_qa").get("locomotion_qa").as_arr()[0]
-            .get("actor")
-            .as_str(),
-        "boss"
-    );
     assert!(
         r.get("metrics")
             .get("warnings")
