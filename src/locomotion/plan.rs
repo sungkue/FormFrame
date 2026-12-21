@@ -983,7 +983,9 @@ impl Ctx<'_> {
         last: bool,
     ) -> Prof {
         let len = path.len;
-        let n = ((len / (0.01 * self.h)).ceil() as usize).clamp(1, 100_000);
+        // At least two steps: a chain that ends in a stop pins both end samples to 0, and a
+        // one-step profile then has no sample to move at (its time would be 2 ds / 1e-9).
+        let n = ((len / (0.01 * self.h)).ceil() as usize).clamp(2, 100_000);
         let ds = len / n as f64;
         let leg_at = |s: f64| {
             bounds
@@ -2274,6 +2276,22 @@ mod tests {
     }
     fn num_at(j: &J) -> f64 {
         j.f().unwrap_or(f64::NAN)
+    }
+
+    #[test]
+    fn a_walk_shorter_than_one_profile_step_before_a_stop_takes_a_finite_time() {
+        // 5 mm is under the 0.01 h speed-profile step, and the stop pins the chain's end speed
+        // to 0 as well as its start: both samples of a one-step profile were 0, the step's time
+        // 2 ds / 1e-9 and the sample count tens of gigabytes
+        for d in [0.0005, 0.005, 0.02] {
+            let p = run(
+                false,
+                &format!(r#"{{"moves":[{{"do":"walk","dist_m":{d}}},{{"do":"stop"}}]}}"#),
+            )
+            .unwrap();
+            let end = p.samples.len() as f64 / 60.;
+            assert!(end < 10., "{d} m walk planned over {end} s");
+        }
     }
 
     #[test]
