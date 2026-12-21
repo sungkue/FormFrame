@@ -984,3 +984,21 @@ fn a_steady_walk_lowers_the_hips_before_touchdown_not_in_one_frame() {
         .fold(0., f64::max);
     assert!(step < 0.05 * 0.82, "the pelvis drops {step} m in one frame");
 }
+
+/// The trunk does not pitch back and forth with the foot-to-foot COM sway of a steady walk (leaning
+/// with the solved COM's acceleration swung it about +-10 deg a step); it leans with the body path.
+#[test]
+fn a_steady_walk_keeps_the_trunk_from_pitching_every_step() {
+    let tmp = TempDir::new("w5_loco_walk_pitch");
+    let (_, pitch, steady) = steady_walk(tmp.path(), "pitch");
+    let (lo, hi) = pitch[steady]
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+            (a.min(x), b.max(x))
+        });
+    assert!(
+        hi - lo < 8.,
+        "the trunk pitches over {} deg while walking steadily",
+        hi - lo
+    );
+}

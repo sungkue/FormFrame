@@ -2089,14 +2089,19 @@ impl Ctx<'_> {
                     } else {
                         k
                     };
+                    let pos = |j: usize, a: usize| fr[j].q.pos[a];
                     [
-                        (cx[m + 1] - 2. * cx[m] + cx[m - 1]) * fps * fps,
-                        (cz[m + 1] - 2. * cz[m] + cz[m - 1]) * fps * fps,
+                        (pos(m + 1, 0) - 2. * pos(m, 0) + pos(m - 1, 0)) * fps * fps,
+                        (pos(m + 1, 1) - 2. * pos(m, 1) + pos(m - 1, 1)) * fps * fps,
                     ]
                 } else {
                     [0.; 2]
                 };
-                // Lean so gravity plus the inertial force passes through the support.
+                // Lean so gravity plus the inertial force of the body's path passes through the
+                // support: starting, stopping, turning, a lunge's push. The solved COM also swings
+                // from foot to foot every step; the legs carry that sway, and leaning the trunk with
+                // it pitched the body +-10 deg a step, which the COM match then paid for by pulling
+                // the hips back behind the landing foot (a pelvis dip at every touchdown).
                 let (lat, lon) = (dot(cdd, rot(q.yaw, [1., 0.])), dot(cdd, dir(q.yaw)));
                 let girdle_pitch = if quad {
                     ((d[1] - d[0]) / b.girdle_dist.max(1e-9)).atan()
