@@ -1,4 +1,5 @@
 //! Rain on a 45° concrete ramp, GPU renderer. A canopy covers the ramp's +x half only.
+mod common;
 use formframe::{Model, R, V, img_decode::decode_png_rgba, parse, shot, st};
 use std::{fs, path::Path, sync::Arc};
 
@@ -61,7 +62,7 @@ fn write_scene(dir: &Path) -> R<()> {
 /// RGBA stills of `(surface_rain, frame)` at 24 fps; None without a GPU.
 fn stills<const K: usize>(name: &str, shots: [(f64, usize); K]) -> R<Option<[Vec<u8>; K]>> {
     if let Err(e) = formframe::gpu::with_scratch_gl(|_, _| ()) {
-        eprintln!("skipped, no GPU: {e}");
+        common::gpu_skip(format!("rain runoff stills: {e}"));
         return Ok(None);
     }
     let dir = std::env::temp_dir().join(format!("formframe-runoff-{name}-{}", std::process::id()));

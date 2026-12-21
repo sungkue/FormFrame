@@ -431,7 +431,7 @@ fn moving_gpu_sky_matches_fresh_render_at_seam_and_pole() {
     let model = build_exterior_scene(tmp.path());
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model_s) {
-        eprintln!("GPU unavailable; sky region comparison requires hardware");
+        common::gpu_skip("sky region comparison");
         return;
     }
     for (name, y, target, up, fov) in [
@@ -485,7 +485,7 @@ fn gpu_cloud_reflections_stop_with_the_world_clock() {
     fs::write(&model, b.build()).unwrap();
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model_s) {
-        eprintln!("GPU unavailable; cloud reflection clock requires hardware");
+        common::gpu_skip("cloud reflection clock");
         return;
     }
     // The sphere fills the view, so only its reflections can show the clouds.
@@ -529,7 +529,7 @@ fn overhead_sun_haze_matches_cpu_and_gpu() {
     fs::write(&model, common::glb::build_glb(&gltf, &bin)).unwrap();
     let model_s = model.to_string_lossy().replace('\\', "\\\\");
     if !has_gpu(tmp.path(), &model_s) {
-        eprintln!("GPU unavailable; overhead sun comparison requires hardware");
+        common::gpu_skip("overhead sun comparison");
         return;
     }
     for (name, target, up) in [

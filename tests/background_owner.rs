@@ -137,7 +137,7 @@ fn gpu_extension_depth_is_not_hazed() {
         );
         let plain_result = plain_result.unwrap();
         if plain_result["renderer"].s().unwrap() != "gpu" {
-            eprintln!("GPU unavailable; extension background GPU case requires hardware");
+            common::gpu_skip("extension background GPU case");
             return;
         }
         let (result, warnings, covered) = run_renderer(
