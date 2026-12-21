@@ -950,3 +950,41 @@ fn a_long_lunge_stays_upright_and_a_forced_collapse_is_reported() {
         r.get("metrics").get("warnings")
     );
 }
+
+/// Per-frame pelvis heights and pelvis-to-chest pitch (deg) of a steady 1.4 m/s, 6 m walk on the box
+/// humanoid, with the frames of its steady middle half.
+fn steady_walk(d: &Path, clip: &str) -> (Vec<[f64; 3]>, Vec<f64>, std::ops::Range<usize>) {
+    let model = human(d);
+    let spec = r#"{"moves":[{"do":"walk","to":[0,6.0],"speed_mps":1.4},{"do":"stop"}]}"#;
+    let r = walk(d, &model, clip, spec);
+    let n = r.get("result").get("frames").as_f64() as usize;
+    let frames = sample(
+        d,
+        &format!("{clip}.glb"),
+        clip,
+        &["pelvis".into(), "chest".into()],
+        0..n,
+    );
+    let pel = frames.iter().map(|f| p3(f.get("pelvis"))).collect();
+    let pitch = frames
+        .iter()
+        .map(|f| {
+            let (a, b) = (p3(f.get("pelvis")), p3(f.get("chest")));
+            (b[2] - a[2]).atan2(b[1] - a[1]).to_degrees()
+        })
+        .collect();
+    (pel, pitch, n / 4..3 * n / 4)
+}
+
+/// The landing leg's reach deficit lowers the hips over the frames around its touchdown: lowered
+/// only once planted, it dropped the pelvis about 10 cm in the touchdown frame of every step.
+#[test]
+fn a_steady_walk_lowers_the_hips_before_touchdown_not_in_one_frame() {
+    let tmp = TempDir::new("w5_loco_walk_touchdown");
+    let (pel, _, steady) = steady_walk(tmp.path(), "touchdown");
+    let step = steady
+        .skip(1)
+        .map(|f| pel[f - 1][1] - pel[f][1])
+        .fold(0., f64::max);
+    assert!(step < 0.03, "the pelvis drops {step} m in one frame");
+}

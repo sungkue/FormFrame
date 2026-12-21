@@ -3675,7 +3675,7 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Biped lunge: how far the planted rear foot may trail the hip, in mean leg chain lengths (deeper drops the pelvis past a fall). A longer lunge lifts the rear foot there and steps it up behind the body (a limits row).",
+                                "Biped lunge: rear-foot reach in mean leg chain lengths; past it a limits row.",
                             ),
                             default: Some(ConstVal::Num(0.5)),
                             ..SchemaSpec::EMPTY
@@ -6540,7 +6540,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
                 description: Some(
-                    "shot only, the actors whose locomotion_report has collapse rows: [{actor, status: fail}]; status is then fail.",
+                    "shot: actors whose locomotion_report has collapse rows, [{actor, status}].",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("object"),
@@ -6582,7 +6582,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             name: "status",
             schema: SchemaSpec {
                 description: Some(
-                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry (a locomotion move that collapsed the hips); warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
+                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("ok"),

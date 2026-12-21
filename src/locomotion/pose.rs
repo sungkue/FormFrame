@@ -588,7 +588,9 @@ enum Goal {
 /// the farthest planted goal is within reach, plus `drop`, and its limbs solved once more (2.3.5
 /// step 6, reach). A swinging foot's path point that the leg cannot reach leaves that leg
 /// stretched toward it: lowering the body for a foot in the air drops the pelvis toward the floor
-/// (a long lunge's swing) without anything to stand on.
+/// (a long lunge's swing) without anything to stand on. `pre` lowers the girdles first (the eased
+/// lowering of `synthesize`); returns how far each girdle went down in all.
+#[allow(clippy::too_many_arguments)]
 fn plant(
     m: &Model,
     body: &LocoBody,
@@ -597,7 +599,15 @@ fn plant(
     poles: &[V],
     planted: &[bool],
     drop: f64,
-) {
+    pre: [f64; 2],
+) -> [f64; 2] {
+    let mut lowered = [0f64; 2];
+    for (gi, d) in pre.into_iter().enumerate().filter(|(_, d)| *d > 1e-9) {
+        let b = body.girdle_bones[gi].unwrap_or(body.root);
+        let w = m.world(pose);
+        set_world(m, pose, &w, b, w[b].1 - V::Y * d, w[b].decomp().q);
+        lowered[gi] += d;
+    }
     for retry in [false, true] {
         let w = m.world(pose);
         let mut short = [0f64; 2];
@@ -634,14 +644,37 @@ fn plant(
             }
         }
         if retry || short.iter().all(|&d| d <= 1e-9) {
-            return;
+            return lowered;
         }
         for (gi, d) in short.into_iter().enumerate().filter(|(_, d)| *d > 1e-9) {
             let b = body.girdle_bones[gi].unwrap_or(body.root);
             let w = m.world(pose);
             set_world(m, pose, &w, b, w[b].1 - V::Y * (d + drop), w[b].decomp().q);
+            lowered[gi] += d + drop;
         }
     }
+    lowered
+}
+
+/// How fast a girdle may sink or rise for its legs' reach, in its own hip heights per second:
+/// lowered only in the frame a foot plants, it dropped up to 0.1 hip heights at once.
+const GIRDLE_RATE_HIP_PER_S: f64 = 0.6;
+
+/// `need[f]` spread into a cone of slope `rate` per frame on both sides: never below `need`, never
+/// changing faster than `rate` between frames.
+fn ease_lowering(need: &[[f64; 2]], rate: [f64; 2]) -> Vec<[f64; 2]> {
+    let mut e = need.to_vec();
+    for f in 1..e.len() {
+        for g in 0..2 {
+            e[f][g] = e[f][g].max(e[f - 1][g] - rate[g]);
+        }
+    }
+    for f in (0..e.len().saturating_sub(1)).rev() {
+        for g in 0..2 {
+            e[f][g] = e[f][g].max(e[f + 1][g] - rate[g]);
+        }
+    }
+    e
 }
 
 type PosesAndContacts = (Vec<Vec<Tr>>, Vec<Vec<bool>>);
@@ -861,9 +894,10 @@ pub(crate) fn synthesize(
     let drop = 0.002 / mpu;
 
     // Pass 2: plant, then match the planned COM (not in `act` moves, whose clip owns the body).
-    let mut poses = Vec::with_capacity(n);
-    let mut contact = Vec::with_capacity(n);
-    for (f, mut pose) in pass1.into_iter().enumerate() {
+    // Run once to see how far each frame's legs lower the girdles, then again with that lowering
+    // eased in over the frames around it, so a foot that plants out of reach does not drop the body
+    // in one frame.
+    let solve = |f: usize, mut pose: Vec<Tr>, pre: [f64; 2]| -> (Vec<Tr>, Vec<bool>, [f64; 2]) {
         let s = &p.samples[f];
         let fr = frame(body, s);
         let act_move = matches!(req.moves[s.mv].kind, Kind::Act);
@@ -918,7 +952,7 @@ pub(crate) fn synthesize(
         // Each COM step re-plants from the unplanted pose: plant only lowers, so a girdle lowered
         // for an earlier root position would otherwise stay lower than the final one needs.
         let base = pose.clone();
-        plant(m, body, &mut pose, &goals, &poles, &on, drop);
+        let mut lowered = plant(m, body, &mut pose, &goals, &poles, &on, drop, pre);
         if !act_move {
             let (r, mut shift) = (body.root, V::default());
             for _ in 0..k.com_iters {
@@ -927,11 +961,43 @@ pub(crate) fn synthesize(
                 pose = base.clone();
                 let w = m.world(&pose);
                 set_world(m, &mut pose, &w, r, w[r].1 + shift, w[r].decomp().q);
-                plant(m, body, &mut pose, &goals, &poles, &on, drop);
+                lowered = plant(m, body, &mut pose, &goals, &poles, &on, drop, pre);
             }
         }
-        poses.push(pose);
-        contact.push(on);
+        (pose, on, lowered)
+    };
+    let first: Vec<_> = pass1
+        .iter()
+        .enumerate()
+        .map(|(f, pose)| solve(f, pose.clone(), [0.; 2]))
+        .collect();
+    let need: Vec<[f64; 2]> = first.iter().map(|x| x.2).collect();
+    let (mut poses, mut contact) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    if need.iter().all(|d| d[0] <= 1e-9 && d[1] <= 1e-9) {
+        for (pose, on, _) in first {
+            poses.push(pose);
+            contact.push(on);
+        }
+    } else {
+        let hips = |gi: usize| {
+            let h: Vec<f64> = body
+                .limbs
+                .iter()
+                .filter(|l| matches!((&l.girdle, gi), (Girdle::Hind, 0) | (Girdle::Front, 1)))
+                .map(|l| l.hip_h)
+                .collect();
+            h.iter().sum::<f64>() / h.len().max(1) as f64
+        };
+        let rate = [0, 1].map(|gi| GIRDLE_RATE_HIP_PER_S * hips(gi).max(1e-6) / fps);
+        for (f, (pose, pre)) in pass1
+            .into_iter()
+            .zip(ease_lowering(&need, rate))
+            .enumerate()
+        {
+            let (pose, on, _) = solve(f, pose, pre);
+            poses.push(pose);
+            contact.push(on);
+        }
     }
 
     let chains = follow_chains(m, body, req, skip_bones)?;
