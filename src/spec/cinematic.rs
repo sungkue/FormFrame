@@ -543,6 +543,126 @@ pub const OP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "text",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                title: Some("Text cards over the edited video"),
+                description: Some(
+                    "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video, later entries on top. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
+                ),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("object"),
+                    required: &["text"],
+                    properties: &[
+                        FieldSpec {
+                            name: "bold",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("boolean"),
+                                description: Some("Bold face (weight 700)."),
+                                default: Some(ConstVal::Bool(false)),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "box",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("boolean"),
+                                description: Some(
+                                    "Draw a 55% black box behind the text, padded by 0.3 of its size.",
+                                ),
+                                default: Some(ConstVal::Bool(true)),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "color",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("array"),
+                                description: Some("Text colour [r, g, b], 0..255. Default white."),
+                                items: Some(&SchemaSpec {
+                                    ty: TypeSpec::One("number"),
+                                    minimum: Some(0.0),
+                                    maximum: Some(255.0),
+                                    ..SchemaSpec::EMPTY
+                                }),
+                                min_items: Some(3),
+                                max_items: Some(3),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "end_s",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("number"),
+                                description: Some(
+                                    "Output second the card disappears. Default: the end of the edit.",
+                                ),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "font",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("string"),
+                                description: Some(
+                                    "Font family name. Default: the system default face, Korean-capable first on Linux.",
+                                ),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "position",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("string"),
+                                description: Some(
+                                    "Horizontally centred; bottom and top keep 6% of the frame height from the edge.",
+                                ),
+                                enum_vals: Some(&[
+                                    ConstVal::Str("bottom"),
+                                    ConstVal::Str("top"),
+                                    ConstVal::Str("center"),
+                                ]),
+                                default: Some(ConstVal::Str("bottom")),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "size_px",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("number"),
+                                description: Some(
+                                    "Text height in output pixels. Default: frame height / 18.",
+                                ),
+                                minimum: Some(4.0),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "start_s",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("number"),
+                                description: Some("Output second the card appears. Default 0."),
+                                minimum: Some(0.0),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                        FieldSpec {
+                            name: "text",
+                            schema: SchemaSpec {
+                                ty: TypeSpec::One("string"),
+                                description: Some("One line of text (no line breaks)."),
+                                min_length: Some(1),
+                                ..SchemaSpec::EMPTY
+                            },
+                        },
+                    ],
+                    additional_properties: AddlProps::Closed,
+                    ..SchemaSpec::EMPTY
+                }),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "threads",
             schema: SchemaSpec {
                 ty: TypeSpec::One("integer"),
