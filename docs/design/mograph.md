@@ -454,7 +454,7 @@ ui.layers.4.matte.layer: no layer 'bgx' before this one in the group; have bg, t
 
 공통으로 할 일:
 - `job.schema.json` 필드마다 요지 한 줄(`tests/schema_semantics.rs`)
-- `docs/ai/ui.md` 갱신, `tool template` 예제
+- Playbook 애드인의 UI 가이드 갱신(공개 저장소에는 없음), `tool template` 예제
 - 펼친 행을 포함한 응답 크기 상한 테스트
 
 ## 9. 열린 질문

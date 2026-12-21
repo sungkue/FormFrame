@@ -448,6 +448,13 @@ pub(super) fn report(
         };
         let mut row = report.clone();
         row["actor"] = st(label);
+        let prefix = match ai.checked_sub(own) {
+            None => String::new(),
+            Some(k) => format!("actors.{k}."),
+        };
+        for w in crate::locomotion::collapse_warnings(report, &prefix) {
+            crate::system::input_warning(w);
+        }
         loco.push(row);
         for (field, got, used, why) in rows {
             let field = match ai.checked_sub(own) {
@@ -694,7 +701,7 @@ fn subject_defocus(
 /// Solver outcomes (`ik_report`, `look_at_report`, `flight_6dof_report`, `motion_6dof_report`)
 /// and their result warnings, written alike into a run's result and a dry run's preview.
 pub(super) fn solve_reports(scene: &Scene, world: &World, out: &mut J) -> R<()> {
-    if let Some(w) = crate::text::chapter_warning(&scene.chapters, crate::text::BACKEND) {
+    if let Some(w) = crate::text::chapter_warning(&scene.chapters, crate::text::backend()) {
         out["warnings"].push(st(w))?;
     }
     for (k, v) in world.motion_reports.obj()? {

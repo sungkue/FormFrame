@@ -3951,6 +3951,11 @@
           "description": "Body plan used: plan, fwd [x, z] and fwd_src (where rig_roles found the forward axis), mass_kg, com_h_m (rest COM above ground), com_resid_cm (largest horizontal posed - planned COM gap), root, head (bone names), spine_n, neck_n, tails [bones per tail], limbs {cols: key, end, contact (contact node), girdle, hip_h_m, len_m, foot (plantigrade|digitigrade), rows}.",
           "type": "object"
         },
+        "collapse": {
+          "$ref": "#/$defs/result_mg_table",
+          "description": "Moves (not act) whose hips dropped more than 0.5 hip heights below rest: the planted IK pulled the body toward the ground. Each row is also listed in metrics.warnings. Columns: i, do, at_s, hip_drop (hip heights), tilt_max_deg.",
+          "type": "object"
+        },
         "derived": {
           "description": "Values the engine derived, under the request's own keys (copy one into the request to override it): gaits.<gait> {speed_mps, stride_m, cadence_hz, duty, phase, swing_h_m, crouch_m}, limits, cycle_clips, style (+ bob_src), follow_through [{bones [first, last], n, hz, zeta}], windup_s / settle_s per action.",
           "type": "object"
@@ -27241,7 +27246,7 @@
           "type": "object"
         },
         "backend": {
-          "description": "Text path: gdi, coretext, or boxes (placeholder boxes, no font: widths and missing are not real).",
+          "description": "Text path: gdi, coretext, truetype (installed TrueType fonts on Linux), or boxes (placeholder boxes, no font: widths and missing are not real).",
           "type": "string"
         },
         "cols": {

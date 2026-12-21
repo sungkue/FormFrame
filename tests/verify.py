@@ -2158,7 +2158,9 @@ def wave15_perf_and_scale(folder):
         return json.loads(run.stdout)
     try:
         ready = server.stderr.readline()
-        assert b"workers=8 render_limit=8 cpu_cap_pct=Some(80)" in ready, ready
+        # The CPU rate cap is a Windows job-object limit. Elsewhere --cpu-pct is reported as not enforced.
+        cap = b"Some(80)" if sys.platform == "win32" else b"None"
+        assert b"workers=8 render_limit=8 cpu_cap_pct=" + cap in ready, ready
         if sys.platform == "win32":
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             def mask(handle):

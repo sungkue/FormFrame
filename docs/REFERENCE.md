@@ -200,7 +200,7 @@ With SSGI enabled, cinematic GPU single RGB video reprojects indirect light acro
 - `--threads 1..=256|auto` (`FORMFRAME_THREADS`) & `--renders 1..=256|auto` (`FORMFRAME_RENDERS`)
 - `--renderer auto|gpu|cpu` (`FORMFRAME_RENDERER`, default `"auto"`): explicitly supplied flags are forwarded by `--auto-start`; `shot.renderer` overrides selection. Results report actual `renderer`, `gpu_device` on GPU, and `renderer_fallback` when applicable.
 - `--mem-mb 256..=65536` (`FORMFRAME_MEM_MB`) sets the working memory budget at daemon startup.
-- `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, Windows default 80) limits the daemon and its child encoders together. Use 100 to disable the CPU cap.
+- `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, Windows default 80) limits the daemon and its child encoders together. Use 100 to disable the CPU cap. The cap is enforced only on Windows. On macOS and Linux it only sizes the default worker pool, and each job reports a warning; use `--threads` there.
 - FORMFRAME_CACHE_TTL_S defaults to zero (no idle expiry). A positive value enables idle eviction of models and GPU assets in seconds. FORMFRAME_CACHE_MB overrides the default retention budget of 25% of physical RAM.
 - Parsed models, model parts, motion, rigging, mesh skinning, physics, world generation, sound and media intermediates draw from one RAM budget. An eviction score combines build time, reuse frequency, size and age. GPU residency is trimmed separately under VRAM pressure. The async queue and job receipts have a separate working-memory budget. Check metrics.cache_events for per-request counters and job-list result.cache.shared_budget_bytes, shared_bytes, shared_hits, shared_evictions and shared_saved_us for estimated totals. Legacy per-domain budget fields refer to the same shared ceiling. Do not add them together.
 - A batch action with "version":"v2","reuse_from":"v1" can reuse matching single-file shot, sound, edit and clip-edit steps from the same action. Input signatures and product digests are checked before publication under the new version. Multi-file products, extension shots, PNG sequences and UI with implicit assets are excluded.
@@ -251,6 +251,20 @@ Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic 
 - **Dynamic Moving Fur in `shot` (`--renderer gpu`)**: Passing an `engine-ready` `.glb` directly into `shot` automatically runs GPU-instanced shells with a 120Hz 2nd-order spring-damper motion inertia solver + spatially coherent wind gusts (tunable via `shell_dynamics`: `wind`, `wind_gust`, `wind_freq`, `stiffness_hz`, `damping`, `inertia_scale`, `ang_inertia_scale`, `material_tint`).
 
 ---
+
+### 12. Character Acting, Locomotion, Contacts & Flight (schema fields)
+
+These shot and clip-edit fields have no section of their own above. `formframe tool describe --op <op> --fields <path> --json` prints each one in full.
+
+- **`shot.script`** — lines (`say`) and verbs (`do`: look, turn_to, point, beckon, wave_off, shout, startle, recoil, nod, shake, reach, take, give, throw, hold, approach) animated on the actors as an additive layer. `result.acting` reports items, gaze, throws and contacts. Templates: `dialogue_scene`, `physics_throw`.
+- **`shot.actors[].gaze`** — eyes, head and chest follow each script target change. On for every scripted actor; not with `look_at`.
+- **`shot.actors[].locomotion`, `clip-edit.locomotion`** — `moves[].do`: walk, trot, run, gallop, move, turn, stop, hold, lunge, pounce, act. `result.locomotion_report` lists limits, foot slide and reach deficits. Template: `gait_shot`.
+- **`shot.actors[].seat`** — sit at a named seat's top centre, or at `point` for a chair with a backrest.
+- **`shot.character_contacts`** — contact, reach, grip, limit and self-hit solver. Automatic with script, staging, seat or locomotion; plain clips need `true`.
+- **`clip-edit.reach_ik`** — `mode` `hand_to_prop` moves the arm to the goal, `prop_to_hand` moves the prop to the hand.
+- **`score.grip_checks`** — hand-to-prop distance and angle checks per frame; failures add grip issues. Off unless listed.
+- **`shot.physical_material`, `shot.actors[].physical_material`** — approximate friction and restitution presets for `direct.physics`.
+- **`shot.actors[].flight_6dof`, `clip-edit.solve_6dof`** — 6-DOF flight and orbit integration for a whole actor or one bone (default root).
 
 ## Build & Test
 
