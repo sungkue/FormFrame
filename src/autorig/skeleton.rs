@@ -196,14 +196,29 @@ fn band_centroid(verts: &[V], y_lo: f64, y_hi: f64, filter: impl Fn(V) -> bool) 
     (count > 0).then(|| sum * (1.0 / count as f64))
 }
 
-fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_origin: V, lat: V, torso_hw: f64) -> f64 {
+/// Crotch height: the top of the slices where the legs stand apart (no vertex near the symmetry plane).
+/// A garment hem can close the gap below the real crotch: there the cross-section jumps outward in depth
+/// (a skirt or robe flares around the legs) while a crotch only widens a little into the hips. Legs that
+/// disappear into such a garment have their crotch hidden, so the anthropometric default stands (0.46 h)
+/// instead of the hem height.
+fn detect_crotch_y(
+    verts: &[V],
+    lo: V,
+    height: f64,
+    sym_origin: V,
+    (lat, front): (V, V),
+    torso_hw: f64,
+) -> f64 {
     let slices = 24usize;
     let y_start = lo.1 + 0.15 * height;
     let y_end = lo.1 + 0.56 * height;
     let dy = (y_end - y_start) / slices as f64;
     let gap_tol = (0.015 * height).max(torso_hw * 0.04).min(0.03 * height);
-    let mut best_y = lo.1 + 0.46 * height;
+    let hidden = lo.1 + 0.46 * height;
+    let mut best_y = hidden;
     let mut saw_split = false;
+    // depth (front extent) of the last split slice
+    let mut leg_depth = 0f64;
     for s in 0..slices {
         let a = y_start + s as f64 * dy;
         let b = a + dy;
@@ -212,6 +227,7 @@ fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_origin: V, lat: V, torso
         let mut any_l = false;
         let mut any_r = false;
         let mut has_center = false;
+        let (mut f_lo, mut f_hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &v in verts {
             if v.1 >= a && v.1 <= b {
                 let dl = (v - sym_origin).dot(lat);
@@ -225,18 +241,30 @@ fn detect_crotch_y(verts: &[V], lo: V, height: f64, sym_origin: V, lat: V, torso
                 if dl.abs() <= gap_tol * 0.5 {
                     has_center = true;
                 }
+                let df = (v - sym_origin).dot(front);
+                f_lo = f_lo.min(df);
+                f_hi = f_hi.max(df);
             }
         }
+        let depth = (f_hi - f_lo).max(0.);
         if any_l && any_r && !has_center && (l_min - r_max) >= gap_tol {
             saw_split = true;
             best_y = b;
+            leg_depth = depth;
         } else if saw_split && has_center {
-            best_y = a;
+            best_y = if depth > HEM_DEPTH_JUMP * leg_depth {
+                hidden
+            } else {
+                a
+            };
             break;
         }
     }
     best_y.clamp(lo.1 + 0.36 * height, lo.1 + 0.55 * height)
 }
+
+/// A slice this many times deeper than the legs below it is a garment around the legs, not the hips.
+const HEM_DEPTH_JUMP: f64 = 1.8;
 
 fn generate_humanoid(
     verts: &[V],
@@ -265,7 +293,7 @@ fn generate_humanoid(
         0.12 * h
     };
 
-    let crotch_y = detect_crotch_y(verts, lo, h, sym_origin, lat, torso_hw);
+    let crotch_y = detect_crotch_y(verts, lo, h, sym_origin, (lat, front), torso_hw);
 
     let on_sym_plane = |c: V, y: f64| -> V {
         let p = c - lat * (c - sym_origin).dot(lat);
@@ -1118,6 +1146,58 @@ pub fn branches_incompatible(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use crate::model::{Mesh, Model};
+
+    /// Legs (two posts, 0.1 deep) up to `split` h, then a body `body_depth` deep up to the head, all 1.8 m.
+    fn legs_then_body(split: f64, body_depth: f64) -> Vec<V> {
+        let h = 1.8;
+        let mut verts = Vec::new();
+        for y in 0..=180 {
+            let yf = y as f64 / 180. * h;
+            if yf < split * h {
+                for s in [-1.0, 1.0] {
+                    for x in [0.05, 0.13] {
+                        verts.push(V(s * x, yf, -0.05));
+                        verts.push(V(s * x, yf, 0.05));
+                    }
+                }
+            } else {
+                for x in [-0.18, -0.09, 0., 0.09, 0.18] {
+                    verts.push(V(x, yf, -body_depth / 2.));
+                    verts.push(V(x, yf, body_depth / 2.));
+                }
+            }
+        }
+        verts
+    }
+
+    #[test]
+    fn a_skirt_hem_is_not_taken_for_the_crotch() {
+        let crotch = |split: f64, depth: f64| {
+            let verts = legs_then_body(split, depth);
+            let y = detect_crotch_y(
+                &verts,
+                V(0., 0., 0.),
+                1.8,
+                V(0., 0., 0.),
+                (V(1., 0., 0.), V(0., 0., 1.)),
+                0.18,
+            );
+            y / 1.8
+        };
+        // trousers: the legs join the hips (1.3 x deeper) at 0.47 h, which is the crotch
+        let pants = crotch(0.47, 0.13);
+        assert!((pants - 0.47).abs() < 0.02, "trousers crotch at {pants} h");
+        // a skirt flaring 4 x deeper than the legs from 0.2 h: the crotch is hidden, not at the hem
+        // (the hem used to clamp to 0.36 h: thigh 0.10 h, shin 0.21 h, a pelvis that sinks with every step)
+        let skirt = crotch(0.2, 0.4);
+        assert!((skirt - 0.46).abs() < 1e-9, "skirt crotch at {skirt} h");
+        // a short leg stance that really is split up to 0.40 h keeps its own crotch
+        let short = crotch(0.40, 0.12);
+        assert!(
+            (short - 0.40).abs() < 0.02,
+            "short-legged crotch at {short} h"
+        );
+    }
 
     #[test]
     fn symmetry_uses_both_ends_of_a_511_vertex_mesh() {
