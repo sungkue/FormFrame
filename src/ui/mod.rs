@@ -1493,7 +1493,7 @@ pub(crate) fn report(
     ];
     let cols = cols.into_iter().chain(limits.map(|_| "pass"));
     let mut out = obj([
-        ("backend", st(crate::text::BACKEND)),
+        ("backend", st(crate::text::backend())),
         ("cols", arr(cols.map(st))),
         ("rows", arr(rows)),
     ]);

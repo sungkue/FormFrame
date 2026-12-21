@@ -20262,7 +20262,7 @@ pub const FACET_RESULT_UI: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "Text path: gdi, coretext, or boxes (placeholder boxes, no font: widths and missing are not real).",
+                    "Text path: gdi, coretext, truetype (installed TrueType fonts on Linux), or boxes (placeholder boxes, no font: widths and missing are not real).",
                 ),
                 ..SchemaSpec::EMPTY
             },

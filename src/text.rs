@@ -1,6 +1,6 @@
 use crate::image::Image;
-pub(crate) use crate::pal::glyph::{BACKEND, FontReq};
 use crate::pal::glyph::{Bitmap, Line, lay};
+pub(crate) use crate::pal::glyph::{FontReq, backend};
 /// Per char of the text (Rust `char`s): pen advance in px; the face's ascent above and descent
 /// below the baseline in px (both >= 0); whether the face has no glyph for the char (the OS then
 /// draws the face's default glyph); the weight of the face the OS picked.
@@ -345,18 +345,6 @@ mod tests {
             assert!(chapter_warning(&chapters, "coretext").is_none());
         }
         Ok(())
-    }
-    /// The Unix placeholder boxes ink their interior fully (coverage 64 of 64), so white text
-    /// is delivered as white (255) and counts in the probe's clipped share, with a half-covered
-    /// rim like an anti-aliased edge.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[test]
-    fn placeholder_boxes_are_fully_inked_inside() {
-        let l = Line::new("H", 24);
-        let bits = &l.glyphs[0].bits;
-        assert!(bits.contains(&64));
-        assert!(bits.contains(&32));
-        assert!(bits.iter().all(|&b| b == 0 || b == 32 || b == 64));
     }
     #[test]
     fn korean_glyphs_have_partial_coverage() {

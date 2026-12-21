@@ -27246,7 +27246,7 @@
           "type": "object"
         },
         "backend": {
-          "description": "Text path: gdi, coretext, or boxes (placeholder boxes, no font: widths and missing are not real).",
+          "description": "Text path: gdi, coretext, truetype (installed TrueType fonts on Linux), or boxes (placeholder boxes, no font: widths and missing are not real).",
           "type": "string"
         },
         "cols": {
