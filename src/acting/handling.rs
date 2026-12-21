@@ -1195,6 +1195,53 @@ impl Track {
         })
     }
 }
+/// How far before and after a throw's contact a reacting item of the hit actor may start (s).
+const REACT_WINDOW_S: [f64; 2] = [0.5, 1.0];
+
+/// `metrics.warnings` lines for throws (the `throws` table) that hit an actor with arms who does
+/// nothing about it: no startle, recoil, take or reach starts around the contact, and no item is
+/// timed `on` the prop's contact mark. The engine adds no reaction of its own.
+pub(crate) fn unanswered_hits(script: &Script, cast: &[CastRef], throws: &J) -> Vec<String> {
+    let Ok(cols) = throws["cols"].items() else {
+        return vec![];
+    };
+    let at = |name: &str| cols.iter().position(|c| c.s().ok() == Some(name));
+    let (Some(ip), Some(iw), Some(it)) = (at("prop"), at("with"), at("contact_t")) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for row in throws["rows"].items().unwrap_or_default() {
+        let Ok(row) = row.items() else { continue };
+        let cell = |k: usize| row.get(k).unwrap_or(&J::Null);
+        let (Ok(prop), Ok(with), Ok(t)) = (cell(ip).s(), cell(iw).s(), cell(it).f()) else {
+            continue;
+        };
+        let Some(who) = cast.iter().position(|c| c.label == with) else {
+            continue;
+        };
+        if cast[who].timeline.body.arms.iter().all(Option::is_none) {
+            continue;
+        }
+        let mark = format!("{prop}:contact");
+        let answered = script.items.iter().any(|e| {
+            e.who == who
+                && (e.spec["on"].s().ok() == Some(mark.as_str())
+                    || matches!(
+                        e.verb,
+                        Verb::Startle | Verb::Recoil | Verb::Take | Verb::Reach
+                    ) && (t - REACT_WINDOW_S[0]..=t + REACT_WINDOW_S[1]).contains(&e.start))
+        });
+        if !answered {
+            out.push(format!(
+                "script: {prop} hits {with} at {t:.2} s and {with} does not react (the engine adds \
+                 no reaction); add {{\"do\":\"recoil\",\"who\":\"{with}\",\"on\":\"{mark}\"}} \
+                 to flinch, or a take by {with} to catch it"
+            ));
+        }
+    }
+    out
+}
+
 /// Align the palm before baking the prop trajectory.
 pub(crate) fn pickups(script: &Script, cast: &[CastRef]) -> Vec<(usize, super::contact::Pickup)> {
     let mut out = Vec::new();
