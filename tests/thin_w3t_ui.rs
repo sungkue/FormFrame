@@ -233,13 +233,26 @@ fn thresholds_add_a_pass_column() {
 #[test]
 fn a_char_the_face_lacks_is_reported() {
     let tmp = TempDir::new("thin_w3t_ui_missing");
-    let reply = shot(tmp.path(), "a", 40, r#"{"texts":[{"text":"A😀"}]}"#).unwrap();
+    // Linux searches every installed face, and DejaVu Sans has the emoji: use a private-use
+    // code point that no font maps.
+    let lacked = if cfg!(target_os = "linux") {
+        '\u{10FFFD}'
+    } else {
+        '\u{1F600}'
+    };
+    let reply = shot(
+        tmp.path(),
+        "a",
+        40,
+        &format!(r#"{{"texts":[{{"text":"A{lacked}"}}]}}"#),
+    )
+    .unwrap();
     if reply.get("result").get("ui").get("backend").as_str() == "boxes" {
         return;
     }
     assert_eq!(
         cell(&row(&reply, "ui.texts.0"), "missing").as_str(),
-        "\u{1F600}"
+        lacked.to_string()
     );
     let adjusted = reply.get("adjusted").as_arr_or_empty();
     assert!(

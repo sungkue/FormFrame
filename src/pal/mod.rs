@@ -11,3 +11,5 @@ pub(crate) mod paths;
 pub(crate) mod resource;
 pub(crate) mod sidecar;
 pub(crate) mod spool;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) mod ttf;
