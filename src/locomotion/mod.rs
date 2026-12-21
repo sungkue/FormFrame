@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 mod body;
 mod measure;
+pub(crate) use measure::collapse_warnings;
 mod plan;
 mod pose;
 

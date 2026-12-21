@@ -47,6 +47,7 @@ const MOVE_POSE_COLS: [&str; 9] = [
 ];
 const SLIDE_COLS: [&str; 3] = ["limb", "td", "slide_cm"];
 const REACH_COLS: [&str; 4] = ["limb", "t0", "t1", "deficit_cm"];
+const COLLAPSE_COLS: [&str; 5] = ["i", "do", "at_s", "hip_drop", "tilt_max_deg"];
 
 /// The report object and the GLB `extras.formframe_events` (retarget's shape: `foot_contacts` keyed
 /// `#<contact node>`, inclusive frame spans of the planted mask).
@@ -112,6 +113,8 @@ pub(crate) fn report(
         "moves",
         pose_cols(m, body, p, &worlds, &feet, contact, fps, mpu),
     )]);
+    let collapse = collapse_rows(&out["moves"]);
+    put(&mut out, "collapse", &COLLAPSE_COLS, collapse);
     put(&mut out, "limits", &LIMIT_COLS, p.limits.clone());
     put(&mut out, "slide", &SLIDE_COLS, slide);
     put(&mut out, "reach", &REACH_COLS, reach);
@@ -238,6 +241,65 @@ fn pose_cols(
     t["cols"] = J::Arr(cols);
     t["rows"] = J::Arr(rows);
     t
+}
+
+/// A hip lower than this many hip heights below rest is no longer a stance: the planted IK has
+/// pulled the girdle toward the ground (a too-long biped lunge, for example).
+const COLLAPSE_HIP_DROP: f64 = 0.5;
+
+/// `collapse` rows from a report's `moves` table: generated moves (an `act` plays an authored clip
+/// that may crouch on purpose) whose `hip_drop` passes `COLLAPSE_HIP_DROP`.
+fn collapse_rows(moves: &J) -> Vec<J> {
+    let Ok(cols) = moves["cols"].items() else {
+        return vec![];
+    };
+    let at = |name: &str| cols.iter().position(|c| c.s().ok() == Some(name));
+    let (Some(i), Some(what), Some(drop), Some(when), Some(tilt)) = (
+        at("i"),
+        at("do"),
+        at("hip_drop"),
+        at("hip_drop_at_s"),
+        at("tilt_max_deg"),
+    ) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for row in moves["rows"].items().unwrap_or_default() {
+        let Ok(row) = row.items() else { continue };
+        let cell = |k: usize| row.get(k).cloned().unwrap_or(J::Null);
+        let is_act = row.get(what).and_then(|v| v.s().ok()) == Some("act");
+        if !is_act && cell(drop).f().is_ok_and(|d| d > COLLAPSE_HIP_DROP) {
+            out.push(arr([
+                cell(i),
+                cell(what),
+                cell(when),
+                cell(drop),
+                cell(tilt),
+            ]));
+        }
+    }
+    out
+}
+
+/// One `metrics.warnings` line per `collapse` row of a report; `prefix` names the actor path.
+pub(crate) fn collapse_warnings(report: &J, prefix: &str) -> Vec<String> {
+    let rows = report["collapse"]["rows"].items().unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| r.items().ok())
+        .map(|r| {
+            let f = |k: usize| r.get(k).and_then(|v| v.f().ok()).unwrap_or(0.);
+            format!(
+                "{prefix}locomotion.moves.{} ({}): the hips drop {} hip heights below rest at {} s \
+                 (tilt {} deg), so the body collapses toward the ground; shorten the move, give \
+                 the actor a cycle clip, or check moves[].do",
+                f(0),
+                r.get(1).and_then(|v| v.s().ok()).unwrap_or("move"),
+                f(3),
+                f(2),
+                f(4),
+            )
+        })
+        .collect()
 }
 
 /// `x` to 2 significant digits, at most 3 decimals.

@@ -289,6 +289,9 @@ pub(super) fn synthesize_base_poses(
         for (field, got, used, why) in built.adjusted {
             crate::system::adjusted(&field, got, used, why);
         }
+        for w in crate::locomotion::collapse_warnings(&built.report, "") {
+            crate::system::input_warning(w);
+        }
         let mut poses = built.poses;
         let mut last = (poses.len() - 1).max(max_morph_f);
         if let Ok(req_n) = j["frames"].u() {
