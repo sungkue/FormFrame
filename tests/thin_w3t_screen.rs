@@ -53,7 +53,7 @@ fn gpu(dir: &Path, test: &str) -> bool {
     let r = ok(still(dir, "probe.png", 0, "auto", ""));
     let gpu = r.get("renderer") == &Val::Str("gpu".into());
     if !gpu {
-        eprintln!("Skipping {test} (no hardware OpenGL GPU active)");
+        common::gpu_skip(format!("Skipping {test} (no hardware OpenGL GPU active)"));
     }
     gpu
 }

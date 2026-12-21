@@ -17,7 +17,11 @@ fn has_gpu(dir: &Path) -> bool {
         jstr(&model),
         jstr(&out)
     ));
-    res.contains(r#""renderer":"gpu""#)
+    let gpu = res.contains(r#""renderer":"gpu""#);
+    if !gpu {
+        common::gpu_skip("GPU probe rendered on the CPU");
+    }
+    gpu
 }
 
 /// Write a standalone quad GLB on the XY plane centered at (0, cy, z), spanning [-half, +half],

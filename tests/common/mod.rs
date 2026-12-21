@@ -12,6 +12,15 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+/// GPU tests return early when no hardware OpenGL GPU is active, which counts as a pass.
+/// Set `FORMFRAME_REQUIRE_GPU=1` on a GPU machine to turn every such skip into a failure.
+pub fn gpu_skip(what: impl std::fmt::Display) {
+    if std::env::var("FORMFRAME_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+        panic!("FORMFRAME_REQUIRE_GPU=1 but the GPU path was skipped: {what}");
+    }
+    eprintln!("SKIPPED without GPU: {what}");
+}
+
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_formframe")
 }

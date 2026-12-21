@@ -525,7 +525,7 @@ fn gpu_shell_mixed_mask_boundary_does_not_stretch_to_corner() {
 
     let (is_gpu, on_rgb) = render_shot(&on_png, true);
     if !is_gpu {
-        eprintln!("Skipping GPU shell mixed-mask corner check (no GPU active)");
+        common::gpu_skip("Skipping GPU shell mixed-mask corner check (no GPU active)");
         return;
     }
     let (is_gpu_off, off_rgb) = render_shot(&off_png, false);
@@ -661,7 +661,7 @@ fn gpu_shell_fibers_illuminated_by_point_lights_only() {
         r#""point_lights":[{"pos":[1.2,0.9,1.6],"intensity":2.8},{"pos":[-1.6,0.55,0.9],"intensity":1.9}],"#,
     );
     if !is_gpu {
-        eprintln!("Skipping GPU shell point-light check (no GPU active)");
+        common::gpu_skip("Skipping GPU shell point-light check (no GPU active)");
         return;
     }
     let (dark_gpu, dark_rgb) = render(&dark_png, "");

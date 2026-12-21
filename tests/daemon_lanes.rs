@@ -200,7 +200,11 @@ fn lights_beside_heavy(
     let solo = daemon.submit(&still(99));
     assert_eq!(solo.get("error"), &Val::Null, "{solo:?}");
     if solo.get("result").get("renderer").as_str() != on {
-        eprintln!("Skipping {on} lanes (no {on} renderer active)");
+        if on == "gpu" {
+            common::gpu_skip("gpu lanes (no gpu renderer active)");
+        } else {
+            eprintln!("Skipping {on} lanes (no {on} renderer active)");
+        }
         return;
     }
     // On fast CPU runners 360 frames can end before the light requests have a measurable window.

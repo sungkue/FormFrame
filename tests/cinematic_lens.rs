@@ -156,7 +156,7 @@ fn cine_golden_hour_cpu_gpu_parity() {
         probe_p.to_string_lossy().replace('\\', "\\\\")
     ));
     if extract_str(&probe_out, "renderer") != Some("gpu") {
-        eprintln!("Skipping cine GPU parity test (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping cine GPU parity test (no hardware OpenGL GPU active)");
         return;
     }
 
@@ -214,7 +214,11 @@ fn gpu_available(dir: &Path, model_s: &str) -> bool {
         r#"{{"op":"shot","model":"{model_s}","renderer":"auto","frame":0,"width":64,"height":64,"output":"{}"}}"#,
         probe_p.to_string_lossy().replace('\\', "\\\\")
     ));
-    extract_str(&probe_out, "renderer") == Some("gpu")
+    let gpu = extract_str(&probe_out, "renderer") == Some("gpu");
+    if !gpu {
+        common::gpu_skip("GPU probe rendered on the CPU");
+    }
+    gpu
 }
 
 fn rgb_mae(a: &[u8], b: &[u8]) -> f64 {

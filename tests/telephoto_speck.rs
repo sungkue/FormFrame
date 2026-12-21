@@ -41,7 +41,7 @@ fn moving_telephoto_camera_does_not_create_isolated_dark_pixels_on_a_cylinder() 
             String::from_utf8_lossy(&result.stderr)
         );
         if extract_str(&stdout, "renderer") != Some("gpu") {
-            eprintln!("Skipping GPU telephoto test: no GPU renderer");
+            common::gpu_skip("Skipping GPU telephoto test: no GPU renderer");
             return;
         }
         let mask = decode_stored_png_rgb(&tmp.path().join(format!("frame{frame}_mask.png"))).2;

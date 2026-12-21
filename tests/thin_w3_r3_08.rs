@@ -50,7 +50,7 @@ fn an_old_gpu_post_request_keeps_its_pixels() {
     let dir = TempDir::new("r3_08_post");
     let reply = render(common::bin(), dir.path());
     if reply.get("error") != &Val::Null {
-        eprintln!("skipped: no hardware OpenGL GPU ({reply:?})");
+        common::gpu_skip(format!("skipped: no hardware OpenGL GPU ({reply:?})"));
         return;
     }
     let base_dir = TempDir::new("r3_08_post_base");

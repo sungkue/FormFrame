@@ -139,7 +139,7 @@ fn old_vfx_request_renders_the_baseline_bytes_and_hits_the_shader_cache() {
     let dir = assets("r2_07_old");
     let first = submit(common::bin(), dir.path(), &still);
     if renderer(&first) != "gpu" {
-        eprintln!("skipped: no hardware GPU");
+        common::gpu_skip("no hardware GPU");
         return;
     }
     let video = submit(
@@ -200,7 +200,7 @@ fn two_thousand_quad_frames_are_not_slower_than_the_baseline() {
             ),
         );
         if renderer(&new) != "gpu" {
-            eprintln!("skipped: no hardware GPU");
+            common::gpu_skip("no hardware GPU");
             return;
         }
         let base = submit(&base_exe, base_dir.path(), &dust_video(&out, ""));
@@ -235,7 +235,7 @@ fn gpu_videos_default_to_quality_encoding() {
     ] {
         let default = submit(common::bin(), implicit.path(), &default_job);
         if renderer(&default) != "gpu" {
-            eprintln!("skipped: no hardware GPU");
+            common::gpu_skip("no hardware GPU");
             return;
         }
         let quality = submit(common::bin(), explicit.path(), &quality_job);
