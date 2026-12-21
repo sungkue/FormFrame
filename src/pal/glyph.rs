@@ -592,8 +592,11 @@ mod unix_text {
                 let h1 = height.saturating_sub(height / 6).max(h0 + 1);
                 for row in h0..h1 {
                     for col in 1..cw.saturating_sub(1).max(2) {
+                        // Coverage is 0..=64: the interior is fully inked so the placeholder
+                        // carries the text colour exactly (white reaches 255), the rim is half
+                        // covered like an anti-aliased edge.
                         let edge = row == h0 || row + 1 == h1 || col == 1 || col + 2 == cw;
-                        bits[row * stride + col] = if edge { 32 } else { 56 };
+                        bits[row * stride + col] = if edge { 32 } else { 64 };
                     }
                 }
                 out.glyphs.push(Bitmap {
