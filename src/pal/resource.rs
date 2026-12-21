@@ -480,18 +480,43 @@ mod unix {
         fn getrusage(who: i32, usage: *mut RUsage) -> i32;
     }
     pub fn trim_working_set() {}
+    /// The CPU cap this process runs under, read back from the kernel (Linux cgroup quota).
     pub fn job_cpu_cap() -> Option<u32> {
-        None
+        #[cfg(target_os = "linux")]
+        {
+            super::cgroup::current()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
     pub fn init(
         threads: usize,
         _pin: bool,
-        _cpu_pct: Option<usize>,
+        cpu_pct: Option<usize>,
     ) -> R<(usize, Option<&'static str>)> {
         if threads == 0 {
             return fail("invalid CPU affinity");
         }
-        Ok((threads, None))
+        let Some(pct) = cpu_pct else {
+            return Ok((threads, None));
+        };
+        #[cfg(target_os = "linux")]
+        let warning = super::cgroup::apply(pct).err().map(|e| {
+            &*Box::leak(
+                format!(
+                    "cpu cap {pct}% not applied: {e}. Continuing with worker limits only; run as root, delegate a cgroup with the cpu controller, or start under systemd-run -p CPUQuota=."
+                )
+                .into_boxed_str(),
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let warning = Some(&*Box::leak(
+            format!("cpu cap {pct}% not applied: this OS has no process CPU-rate cap. Continuing with worker limits only.")
+                .into_boxed_str(),
+        ));
+        Ok((threads, warning))
     }
     fn usage(who: i32) -> RUsage {
         let mut ru = RUsage::default();
@@ -520,6 +545,270 @@ mod unix {
             }
         };
         (to_bytes(usage(0).ru_maxrss), to_bytes(usage(-1).ru_maxrss))
+    }
+}
+
+/// Linux CPU cap: the process (and the encoders it starts, which inherit the group) moves into its
+/// own cgroup whose CFS quota is `pct`% of the CPUs it could use, the kernel counterpart of the
+/// Windows Job Object CPU rate. cgroup v2 is preferred, v1 (`cpu` hierarchy) is the fallback.
+#[cfg(target_os = "linux")]
+mod cgroup {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    const PERIOD_US: u64 = 100_000;
+    const PREFIX: &str = "formframe-";
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum Ver {
+        V1,
+        V2,
+    }
+    /// The cgroup this process joined, its hierarchy, its path as /proc/self/cgroup names it, and
+    /// the CPU count the quota is a share of.
+    static APPLIED: OnceLock<(PathBuf, Ver, String, usize)> = OnceLock::new();
+
+    /// A cgroup mount: (mount point, mount root).
+    pub(super) type Mount = Option<(PathBuf, String)>;
+    /// (cgroup2 mount, v1 `cpu` mount) from /proc/self/mountinfo.
+    pub(super) fn mounts(info: &str) -> (Mount, Mount) {
+        let (mut v2, mut v1) = (None, None);
+        for line in info.lines() {
+            let Some((head, tail)) = line.split_once(" - ") else {
+                continue;
+            };
+            let f: Vec<&str> = head.split(' ').collect();
+            let t: Vec<&str> = tail.split(' ').collect();
+            if f.len() < 5 || t.len() < 3 {
+                continue;
+            }
+            let at = (PathBuf::from(f[4].replace("\\040", " ")), f[3].to_string());
+            match t[0] {
+                "cgroup2" if v2.is_none() => v2 = Some(at),
+                "cgroup" if v1.is_none() && t[2].split(',').any(|o| o == "cpu") => v1 = Some(at),
+                _ => {}
+            }
+        }
+        (v2, v1)
+    }
+    /// (v2 path, v1 `cpu` path) of this process from /proc/self/cgroup.
+    pub(super) fn paths(cg: &str) -> (Option<String>, Option<String>) {
+        let (mut v2, mut v1) = (None, None);
+        for line in cg.lines() {
+            let mut it = line.splitn(3, ':');
+            let (Some(id), Some(ctl), Some(path)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if id == "0" && ctl.is_empty() {
+                v2 = Some(path.to_string());
+            } else if ctl.split(',').any(|c| c == "cpu") {
+                v1 = Some(path.to_string());
+            }
+        }
+        (v2, v1)
+    }
+    /// The directory of cgroup `path` under a mount whose root is `root`.
+    pub(super) fn dir(mnt: &Path, root: &str, path: &str) -> Option<PathBuf> {
+        let rel = if root == "/" {
+            path
+        } else {
+            path.strip_prefix(root)?
+        };
+        let rel = rel.trim_start_matches('/');
+        Some(if rel.is_empty() {
+            mnt.to_path_buf()
+        } else {
+            mnt.join(rel)
+        })
+    }
+    pub(super) fn quota_us(cpus: usize, pct: usize) -> u64 {
+        PERIOD_US * cpus as u64 * pct as u64 / 100
+    }
+    /// Percent of `cpus` that a `quota period` pair allows; None for `max`/-1 (no quota).
+    pub(super) fn pct_of(quota: &str, period: &str, cpus: usize) -> Option<u32> {
+        let (q, p) = (
+            quota.trim().parse::<f64>().ok()?,
+            period.trim().parse::<f64>().ok()?,
+        );
+        (q > 0. && p > 0. && cpus > 0).then(|| (q * 100. / (p * cpus as f64)).round() as u32)
+    }
+    fn write(p: &Path, v: &str) -> Result<(), String> {
+        fs::write(p, v).map_err(|e| format!("write {}: {e}", p.display()))
+    }
+    /// Removes empty groups earlier FormFrame processes left (a group cannot be removed while its
+    /// own process still runs in it).
+    fn sweep(parent: &Path, own: &str) {
+        let Ok(rd) = fs::read_dir(parent) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(PREFIX) && name != own {
+                let procs = fs::read_to_string(e.path().join("cgroup.procs")).unwrap_or_default();
+                if procs.trim().is_empty() {
+                    let _ = fs::remove_dir(e.path());
+                }
+            }
+        }
+    }
+    /// Creates `parent/formframe-PID`, sets the quota, and moves this process into it.
+    fn join(parent: &Path, ver: Ver, quota: u64) -> Result<PathBuf, String> {
+        let own = format!("{PREFIX}{}", std::process::id());
+        sweep(parent, &own);
+        let g = parent.join(&own);
+        if let Err(e) = fs::create_dir(&g)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(format!("create {}: {e}", g.display()));
+        }
+        let set = || -> Result<(), String> {
+            match ver {
+                Ver::V2 => write(&g.join("cpu.max"), &format!("{quota} {PERIOD_US}"))?,
+                Ver::V1 => {
+                    write(&g.join("cpu.cfs_period_us"), &PERIOD_US.to_string())?;
+                    write(&g.join("cpu.cfs_quota_us"), &quota.to_string())?;
+                }
+            }
+            write(&g.join("cgroup.procs"), &std::process::id().to_string())
+        };
+        set().map(|()| g.clone()).inspect_err(|_| {
+            let _ = fs::remove_dir(&g);
+        })
+    }
+    fn v2(mnt: &Path, root: &str, path: &str, quota: u64) -> Result<PathBuf, String> {
+        let own = dir(mnt, root, path).ok_or("cgroup2 path outside its mount")?;
+        // Only the root group may hold processes and enabled controllers at once, so a group of
+        // its own goes under the root, or next to the current group.
+        let parent = if own == mnt {
+            own.clone()
+        } else {
+            own.parent().ok_or("no parent cgroup")?.to_path_buf()
+        };
+        let has = |f: &str| {
+            fs::read_to_string(parent.join(f))
+                .is_ok_and(|s| s.split_whitespace().any(|c| c == "cpu"))
+        };
+        if !has("cgroup.controllers") {
+            return Err("the cgroup2 hierarchy has no cpu controller here".into());
+        }
+        if !has("cgroup.subtree_control") {
+            write(&parent.join("cgroup.subtree_control"), "+cpu")?;
+        }
+        join(&parent, Ver::V2, quota)
+    }
+    pub(super) fn apply(pct: usize) -> Result<(), String> {
+        if APPLIED.get().is_some() {
+            return Ok(());
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let quota = quota_us(cpus, pct.clamp(1, 100));
+        let info =
+            fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("mountinfo: {e}"))?;
+        let cg = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+        let ((m2, m1), (p2, p1)) = (mounts(&info), paths(&cg));
+        let mut why = vec![];
+        if let (Some((mnt, root)), Some(path)) = (&m2, &p2) {
+            match v2(mnt, root, path, quota) {
+                Ok(g) => {
+                    let up = path
+                        .trim_end_matches('/')
+                        .rsplit_once('/')
+                        .map_or("", |x| x.0);
+                    let rel = format!("{up}/{PREFIX}{}", std::process::id());
+                    let _ = APPLIED.set((g, Ver::V2, rel, cpus));
+                    return Ok(());
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        if let (Some((mnt, root)), Some(path)) = (&m1, &p1) {
+            match dir(mnt, root, path)
+                .ok_or_else(|| "cgroup v1 path outside its mount".to_string())
+                .and_then(|own| join(&own, Ver::V1, quota))
+            {
+                Ok(g) => {
+                    let rel = format!(
+                        "{}/{PREFIX}{}",
+                        path.trim_end_matches('/'),
+                        std::process::id()
+                    );
+                    let _ = APPLIED.set((g, Ver::V1, rel, cpus));
+                    return Ok(());
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        if why.is_empty() {
+            why.push("no cgroup cpu controller is mounted".into());
+        }
+        Err(why.join("; "))
+    }
+    /// The applied cap, read back from the kernel, while this process is still in its group.
+    pub(super) fn current() -> Option<u32> {
+        let (g, ver, rel, cpus) = APPLIED.get()?;
+        let cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let (p2, p1) = paths(&cg);
+        if (if *ver == Ver::V2 { p2 } else { p1 }).as_deref() != Some(rel.as_str()) {
+            return None;
+        }
+        match ver {
+            Ver::V2 => {
+                let s = fs::read_to_string(g.join("cpu.max")).ok()?;
+                let (q, p) = s.trim().split_once(' ')?;
+                pct_of(q, p, *cpus)
+            }
+            Ver::V1 => pct_of(
+                &fs::read_to_string(g.join("cpu.cfs_quota_us")).ok()?,
+                &fs::read_to_string(g.join("cpu.cfs_period_us")).ok()?,
+                *cpus,
+            ),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cgroup_tests {
+    use super::cgroup::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn finds_the_cgroup2_and_v1_cpu_mounts_and_this_process_paths() {
+        let info = "35 24 0:30 / /sys/fs/cgroup/unified rw,nosuid shared:10 - cgroup2 cgroup2 rw\n\
+                    36 24 0:31 / /sys/fs/cgroup/cpu,cpuacct rw,nosuid shared:11 - cgroup cgroup rw,cpu,cpuacct\n\
+                    37 24 0:32 / /sys/fs/cgroup/cpuset rw shared:12 - cgroup cgroup rw,cpuset\n";
+        let (v2, v1) = mounts(info);
+        assert_eq!(
+            v2,
+            Some((PathBuf::from("/sys/fs/cgroup/unified"), "/".into()))
+        );
+        assert_eq!(
+            v1,
+            Some((PathBuf::from("/sys/fs/cgroup/cpu,cpuacct"), "/".into()))
+        );
+        let cg = "12:cpuset:/\n4:cpu,cpuacct:/user.slice\n0::/user.slice/session-3.scope\n";
+        assert_eq!(
+            paths(cg),
+            (
+                Some("/user.slice/session-3.scope".into()),
+                Some("/user.slice".into())
+            )
+        );
+    }
+
+    #[test]
+    fn resolves_paths_under_a_bind_mounted_root_and_sizes_the_quota() {
+        let m = Path::new("/sys/fs/cgroup");
+        assert_eq!(dir(m, "/", "/"), Some(m.to_path_buf()));
+        assert_eq!(dir(m, "/", "/a/b"), Some(m.join("a/b")));
+        assert_eq!(dir(m, "/docker/x", "/docker/x/y"), Some(m.join("y")));
+        assert_eq!(dir(m, "/docker/x", "/other"), None);
+        // 80 % of 4 CPUs: 3.2 CPUs of CFS time per 100 ms period, read back as 80 %
+        assert_eq!(quota_us(4, 80), 320_000);
+        assert_eq!(pct_of("320000", "100000", 4), Some(80));
+        assert_eq!(pct_of("max", "100000", 4), None);
+        assert_eq!(pct_of("-1", "100000", 4), None);
     }
 }
 

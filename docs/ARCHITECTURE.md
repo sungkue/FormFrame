@@ -150,7 +150,7 @@ Start a new CLI process after editing files. The merged pack content participate
 - `src/media.rs` — FFmpeg and FFprobe selection, encoder discovery, H.264 policy and the filter file flag.
 - `src/sound/` — Native audio synthesis and mixing. Inspect `formframe tool index --op sound --with-result --json` for the job interface.
 - `src/parallel.rs` — Elastic work-stealing pool (`enter_job`, fair-share permits, mid-pass `should_yield_worker`) + ordered parallel map.
-- `src/system.rs` — Cross-platform memory budgets, child tracking/termination, CPU% measurement, Windows Job Object CPU cap (`DEFAULT_CPU_PCT=80`) & `trim_working_set`, Unix `getrusage`/`kill`.
+- `src/system.rs` — Cross-platform memory budgets, child tracking/termination, CPU% measurement, Windows Job Object CPU cap (`DEFAULT_CPU_PCT=80`), Linux cgroup CPU quota (explicit `--cpu-pct`) & `trim_working_set`, Unix `getrusage`/`kill`.
 - `src/replay.rs` — Frame replay spooler (Win32 Cabinet compression via `src/pal/spool.rs` on Windows; unlinked temp spool file on Unix/macOS).
 
 ### OpSpec Domain & Operation Inventory
@@ -177,7 +177,7 @@ Start a new CLI process after editing files. The merged pack content participate
 | **Daemon IPC Transport** | Named pipe (`\\.\pipe\formframe-v1.shared-<id>`) | Unix socket (`/tmp/ff-<UID>/shared-<id>.sock`) | Same as macOS | Requests include an 8-byte compatibility tag before the 4-byte length-prefixed JSON frame |
 | **H.264 automatic selection** | Hardware probe then software fallback | Same | Same | [Media policy](../src/media.rs) selects software when hardware is disabled or width is below 160 or height below 64. Explicit codec requests follow their own availability checks. |
 | **Subtitles (`shot.chapters`)** | Win32 `Gdi32` (`GetGlyphOutlineW`) | macOS `CoreText` + `CoreGraphics` (full CJK/Korean anti-aliased) | Placeholder boxes for all characters | Non-ASCII chapter text triggers a warning on the boxes backend |
-| **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | Soft thread count + idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` defaults to `0` (idle expiry off; positive seconds enable idle eviction on all platforms); `FORMFRAME_CACHE_MB` defaults to 25% of physical RAM (`0` disables RAM cache) |
+| **CPU Cap (`--cpu-pct`) & Memory Trim** | Windows Job Object hard cap (default 80%) + `K32EmptyWorkingSet` | Soft thread count + idle cache TTL eviction | cgroup CFS quota (v2, else v1 `cpu`) when `--cpu-pct` is given, else soft thread count; a `metrics.warnings` entry when no writable cgroup; idle cache TTL eviction | `FORMFRAME_CACHE_TTL_S` defaults to `0` (idle expiry off; positive seconds enable idle eviction on all platforms); `FORMFRAME_CACHE_MB` defaults to 25% of physical RAM (`0` disables RAM cache) |
 | **Replay Spool Compression** | Win32 `cabinet.dll` (algorithm 3) | Raw unlinked temp file | Raw unlinked temp file | Transparent to callers |
 
 ---

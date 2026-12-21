@@ -164,9 +164,12 @@ pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
     }
 }
 
+/// The CPU cap to apply: `--cpu-pct` below 100, or the Windows default. Elsewhere only an explicit
+/// `--cpu-pct` caps (Linux: cgroup quota), so the soft thread count stays the default there.
 #[allow(dead_code)]
 pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
-    Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
+    let default = cfg!(windows).then_some(DEFAULT_CPU_PCT);
+    cpu_pct.or(default).filter(|pct| *pct < 100)
 }
 
 static LIMIT_WARNING: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -702,7 +705,7 @@ mod tests {
 
     #[test]
     fn default_cpu_cap_protects_desktop_and_allows_override() {
-        assert_eq!(effective_cpu_cap(None), Some(80));
+        assert_eq!(effective_cpu_cap(None), cfg!(windows).then_some(80));
         assert_eq!(effective_cpu_cap(Some(50)), Some(50));
         assert_eq!(effective_cpu_cap(Some(100)), None);
     }
