@@ -454,7 +454,7 @@ pub(crate) const MEASUREMENTS: &[Measurement] = &[
     Measurement {
         name: "beat-review",
         args: "JOB.json",
-        summary: "Read-only GLB motion and VFX timing. Peak bone speed/acceleration, projected path, planted foot slide, ballistic error and RGB peak offset from hit. See docs/ai/beat-review.md.",
+        summary: "Read-only GLB motion and VFX timing. Peak bone speed/acceleration, projected path, planted foot slide, ballistic error and RGB peak offset from hit. Run formframe beat-review --help for usage.",
         frames: "JSON {model,fps,meters_per_unit,view_deg:[yaw,pitch],pin_xz:bone,beats:[{clip,hit_f,range:[first,last],track:[bone],plants:[[bone,first,last]],flight:[bone,first,last,gravity_m_s2],vfx:[base_dir,effect_dir]}]}. Optional fps (60), pin_xz (subtract pivot XZ), plants, flight, vfx. Null if no visible effect or no acceleration sample.",
         basis: "Y-up model space, orthographic view from +Z at yaw 0. Absolute clip frames. Matched rgb_NNNN.png pairs on the same clock. Paths relative to JOB.",
     },

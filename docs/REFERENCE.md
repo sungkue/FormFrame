@@ -252,6 +252,20 @@ Single CLI/JSON call computing vertex growth masks, rendering a 2×2 diagnostic 
 
 ---
 
+### 12. Character Acting, Locomotion, Contacts & Flight (schema fields)
+
+These shot and clip-edit fields have no section of their own above. `formframe tool describe --op <op> --fields <path> --json` prints each one in full.
+
+- **`shot.script`** — lines (`say`) and verbs (`do`: look, turn_to, point, beckon, wave_off, shout, startle, recoil, nod, shake, reach, take, give, throw, hold, approach) animated on the actors as an additive layer. `result.acting` reports items, gaze, throws and contacts. Templates: `dialogue_scene`, `physics_throw`.
+- **`shot.actors[].gaze`** — eyes, head and chest follow each script target change. On for every scripted actor; not with `look_at`.
+- **`shot.actors[].locomotion`, `clip-edit.locomotion`** — `moves[].do`: walk, trot, run, gallop, move, turn, stop, hold, lunge, pounce, act. `result.locomotion_report` lists limits, foot slide and reach deficits. Template: `gait_shot`.
+- **`shot.actors[].seat`** — sit at a named seat's top centre, or at `point` for a chair with a backrest.
+- **`shot.character_contacts`** — contact, reach, grip, limit and self-hit solver. Automatic with script, staging, seat or locomotion; plain clips need `true`.
+- **`clip-edit.reach_ik`** — `mode` `hand_to_prop` moves the arm to the goal, `prop_to_hand` moves the prop to the hand.
+- **`score.grip_checks`** — hand-to-prop distance and angle checks per frame; failures add grip issues. Off unless listed.
+- **`shot.physical_material`, `shot.actors[].physical_material`** — approximate friction and restitution presets for `direct.physics`.
+- **`shot.actors[].flight_6dof`, `clip-edit.solve_6dof`** — 6-DOF flight and orbit integration for a whole actor or one bone (default root).
+
 ## Build & Test
 
 ```powershell
