@@ -879,3 +879,32 @@ fn a_walk_off_keeps_the_steady_gait_height_through_the_last_frame() {
         "lowest pelvis height {late} m, mid-walk {steady} m"
     );
 }
+
+#[test]
+fn a_lunge_that_collapses_the_hips_is_reported_but_a_plain_walk_is_not() {
+    let tmp = TempDir::new("w3p_lunge_collapse");
+    let d = tmp.path();
+    let model = human(d);
+    // the report's collapse table names the move
+    let collapse = |r: &Val| {
+        let t = r.get("result").get("locomotion").get("collapse");
+        rows(t)
+            .iter()
+            .any(|row| cell(t, row, "do").as_str() == "lunge")
+    };
+    let plain = walk(d, &model, "go", r#"{"moves":[{"do":"walk","dist_m":2}]}"#);
+    assert!(!collapse(&plain), "{:?}", plain.get("metrics"));
+    // gait_shot's lunge, 1.5 m past the 1.2-leg-length biped limit
+    let lunge = walk(
+        d,
+        &model,
+        "lunge",
+        r#"{"moves":[{"do":"walk","dist_m":2},{"do":"lunge","by":[0,1.5]},{"do":"stop"}]}"#,
+    );
+    assert!(
+        collapse(&lunge),
+        "{:?}\n{:?}",
+        lunge.get("result").get("locomotion").get("collapse"),
+        lunge.get("result").get("locomotion").get("moves")
+    );
+}

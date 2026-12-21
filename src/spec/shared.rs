@@ -4035,6 +4035,17 @@ pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "collapse",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Moves (not act) whose hips dropped more than 0.5 hip heights below rest: the planted IK pulled the body toward the ground. Each row is also listed in metrics.warnings. Columns: i, do, at_s, hip_drop (hip heights), tilt_max_deg.",
+                ),
+                ref_name: Some("result_mg_table"),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "derived",
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),

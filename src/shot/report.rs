@@ -448,6 +448,13 @@ pub(super) fn report(
         };
         let mut row = report.clone();
         row["actor"] = st(label);
+        let prefix = match ai.checked_sub(own) {
+            None => String::new(),
+            Some(k) => format!("actors.{k}."),
+        };
+        for w in crate::locomotion::collapse_warnings(report, &prefix) {
+            crate::system::input_warning(w);
+        }
         loco.push(row);
         for (field, got, used, why) in rows {
             let field = match ai.checked_sub(own) {
