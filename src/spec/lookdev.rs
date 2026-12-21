@@ -2152,7 +2152,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 title: Some("Proximity and impact events in JSON"),
                 description: Some(
-                    "JSON {fps,start_frame,events}. Proximity enter/exit from frame 0 (trigger_pos,distance) and direct.physics impact in the output range (other,speed_mps,impulse_ns,surfaces,impact_preset). Each row has frame,kind,trigger_id,actor,pos,time_s from frame 0 and video_s from start_frame. Frame f covers [f/fps,(f+1)/fps). Its image shows the start of that interval.",
+                    "JSON {fps,start_frame,events}. Proximity enter/exit from frame 0 (trigger_pos,distance), direct.physics impact in the output range (other,speed_mps,impulse_ns,surfaces,impact_preset) and footfall rows of locomotion and script walks in the output range (event and kind footfall, node = the contact node, pos = its world position on the first frame at or after the touchdown; sound on {match: footfall}). Each row has frame,kind,trigger_id,actor,pos,time_s from frame 0 and video_s from start_frame. Frame f covers [f/fps,(f+1)/fps). Its image shows the start of that interval.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -5431,7 +5431,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 title: Some("JSON per-frame actor and camera trajectory"),
                 description: Some(
-                    "JSON path; per-frame actor pos (world, m), rot_xyzw (quaternion [x,y,z,w]), scale (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run. Repeated previews and renders can reuse a byte-identical trajectory without overwriting it.",
+                    "JSON path; per-frame actor pos (world, m; the placement), rot_xyzw (quaternion [x,y,z,w]), scale, root {pos (world, m), yaw_deg} for an actor with a root bone: where the body is, which walks (locomotion, script approach) and root motion move while the placement stays (as in state_out; sound follow reads it) (flight_6dof actors add flight: vel_mps, mass_kg, throttle 0..1, rcs weights +X,-X,+Y,-Y,+Z,-Z) and the camera as in camera_out (pos, target, up, rot_quat, fov_deg, shake_offset). Written while rendering, with passes: [], or alone with --dry-run. Repeated previews and renders can reuse a byte-identical trajectory without overwriting it.",
                 ),
                 ..SchemaSpec::EMPTY
             },

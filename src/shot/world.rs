@@ -366,9 +366,32 @@ impl World {
                 events.push(e)?;
             }
         }
-        if !world_fx.triggers.is_empty() || !self.impacts.is_empty() {
+        // Footfalls of locomotion (and script approach) walks: the first output frame at or after
+        // each touchdown, the contact node's world position there (sound `on: {match:
+        // "footfall"}` places a step on each, `follow` the actor's root).
+        let mut footfalls = 0;
+        for (a, label) in actors.iter().zip(labels) {
+            for (t, node) in a.timeline.footfalls() {
+                let Some(f) = (start..=end).find(|&f| clock.at(f as f64 / fps) >= t - 1e-9) else {
+                    continue;
+                };
+                let (world, place) = super::actor_pose_at(a, f, start, fps, clock);
+                events.push(obj([
+                    ("event", st("footfall")),
+                    ("kind", st("footfall")),
+                    ("actor", st(label)),
+                    ("node", st(&a.model.names[node])),
+                    ("frame", num(f)),
+                    ("time_s", J::Num(f as f64 / fps)),
+                    ("video_s", J::Num((f - start) as f64 / fps)),
+                    ("pos", nums(place.pt(world[node].1).a())),
+                ]))?;
+                footfalls += 1;
+            }
+        }
+        if !world_fx.triggers.is_empty() || !self.impacts.is_empty() || footfalls > 0 {
             if let J::Arr(rows) = &mut events
-                && !self.impacts.is_empty()
+                && (!self.impacts.is_empty() || footfalls > 0)
             {
                 rows.sort_by_key(|e| e["frame"].u().unwrap_or_default());
             }
@@ -469,6 +492,21 @@ impl World {
                     ("rot_xyzw", nums(tr.q.a())),
                     ("scale", nums(tr.s.a())),
                 ]);
+                // Where the body is: walks (locomotion, script approach) and root motion move the
+                // root bone, not the placement. Same as state_out's root block.
+                if let Some(r) = a.timeline.root() {
+                    let (world, place) = super::actor_pose_at(a, f, self.start, fps, &self.clock);
+                    let q = place.decomp().q;
+                    row["root"] = obj([
+                        ("pos", nums(place.pt(world[r].1).a())),
+                        (
+                            "yaw_deg",
+                            J::Num(crate::shot_beats::heading(
+                                q * world[r].decomp().q * a.timeline.rest_q(r).inv(),
+                            )),
+                        ),
+                    ]);
+                }
                 if let Some(track) = &a.flight {
                     // the solver state at the time the anchor was sampled (`Timeline::at` quantizes)
                     let s = track.sample(a.timeline.quantize(sim_t));

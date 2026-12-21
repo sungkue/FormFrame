@@ -1035,3 +1035,71 @@ fn contact_scope_reports_disabled_and_ignored_actors_without_failing() {
             .any(|n| n.as_str() == "Blanket_Top")
     );
 }
+
+#[test]
+fn trajectory_out_follows_an_approach_and_events_out_lists_its_footfalls() {
+    // A walks 2 m toward a point. The actor's placement stays where it was staged; trajectory_out's
+    // root follows the walk, and events_out has one footfall per planted step with the foot's position.
+    let dir = scene("w3g_traj_walk");
+    let v = shot(
+        dir.path(),
+        "walk",
+        &[A],
+        4.,
+        r#","events_out":"walk.events.json","script":[{"who":"A","do":"approach","to":[0,0,2.5],"stop":0.5,"speed_mps":1.2,"at":0.2}]"#,
+    );
+    assert!(v.get("error") == &Val::Null, "{v:?}");
+    let traj = read(dir.path(), "walk.traj.json");
+    let frames = traj.get("frames").as_arr();
+    let root = |f: &Val| -> [f64; 3] {
+        let p = f.get("actors").get("A").get("root").get("pos").as_arr();
+        [p[0].as_f64(), p[1].as_f64(), p[2].as_f64()]
+    };
+    let (first, last) = (root(&frames[0]), root(frames.last().unwrap()));
+    near(first[2], 0., 0.1, "root z before the walk");
+    near(
+        last[2],
+        2.0,
+        0.15,
+        "root z at the stop point (2.5 - stop 0.5)",
+    );
+    // the staged placement itself does not move
+    let pos = frames
+        .last()
+        .unwrap()
+        .get("actors")
+        .get("A")
+        .get("pos")
+        .as_arr();
+    near(pos[2].as_f64(), 0., 1e-9, "placement z");
+    let events = read(dir.path(), "walk.events.json");
+    let steps: Vec<&Val> = events
+        .get("events")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("event").as_str() == "footfall")
+        .collect();
+    assert!(
+        steps.len() >= 3,
+        "{} footfalls over a 2 m walk",
+        steps.len()
+    );
+    let mut prev = -1.;
+    for e in &steps {
+        assert_eq!(e.get("actor").as_str(), "A");
+        let f = e.get("frame").as_f64();
+        assert!(f > prev, "footfalls in frame order");
+        prev = f;
+        let p = e.get("pos").as_arr();
+        assert!(
+            p[1].as_f64() < 0.15,
+            "a footfall at height {}",
+            p[1].as_f64()
+        );
+        assert!(
+            (-0.2..=2.3).contains(&p[2].as_f64()),
+            "a footfall at z {}",
+            p[2].as_f64()
+        );
+    }
+}

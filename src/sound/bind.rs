@@ -271,7 +271,8 @@ struct Traj {
     cam_up: Vec<V>,
     /// timeline seconds of rows with `camera.cut`
     cuts: Vec<f64>,
-    /// label, root position per frame, flight throttle per frame (NaN without flight)
+    /// label, root position per frame (`root.pos`, else `pos`), flight throttle per frame (NaN
+    /// without flight)
     actors: Vec<(String, Vec<V>, Vec<f64>)>,
 }
 
@@ -318,7 +319,12 @@ impl Traj {
             }
             for (label, pos, throttle) in &mut tr.actors {
                 let a = &fr["actors"][label.as_str()];
-                pos.push(vec3(&a["pos"], &format!("{row}.actors.{label}.pos"))?);
+                // the body's root where the shot gives it (a walk moves the root, not the
+                // placement), else the placement
+                pos.push(match &a["root"]["pos"] {
+                    J::Null => vec3(&a["pos"], &format!("{row}.actors.{label}.pos"))?,
+                    p => vec3(p, &format!("{row}.actors.{label}.root.pos"))?,
+                });
                 throttle.push(a["flight"]["throttle"].f().unwrap_or(f64::NAN));
             }
         }

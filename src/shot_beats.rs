@@ -407,6 +407,8 @@ pub struct Timeline {
     acting: Option<crate::acting::Layer>,
     /// `locomotion`: the plan report and the caller values it did not reach (`adjusted` rows).
     loco: Option<LocomotionReport>,
+    /// `locomotion`: the planted spans per contact node (`formframe_events`: fps, foot_contacts).
+    loco_events: J,
     bounds_clamp: Option<BoundsClamp>,
     fps: f64,
 }
@@ -498,6 +500,7 @@ impl Timeline {
         let mut keys: Vec<(String, String)> = vec![(String::new(), initial.to_owned())];
         let mut travel = [[0.; 3]; 2];
         let mut loco = None;
+        let mut loco_events = J::Null;
         let base_source = if j["locomotion"] == J::Null {
             Source {
                 name: initial.to_owned(),
@@ -531,6 +534,7 @@ impl Timeline {
             clip.duration = clip.duration.max(built.duration);
             travel = built.travel;
             loco = Some((built.report, built.adjusted));
+            loco_events = built.events;
             Source {
                 name: "@locomotion".to_owned(),
                 clip,
@@ -702,6 +706,7 @@ impl Timeline {
             additive: crate::anim_layers::Additive::parse(m, &j["additive_layers"])?,
             acting: None,
             loco,
+            loco_events,
             bounds_clamp,
             fps: 30.,
         };
@@ -985,6 +990,33 @@ impl Timeline {
     /// `locomotion`: the plan report and the caller values the plan did not reach.
     pub(crate) fn locomotion(&self) -> Option<&LocomotionReport> {
         self.loco.as_ref()
+    }
+    /// `locomotion`: each touchdown as (timeline s, contact node): the start of a planted span
+    /// after the first frame (the plan starts every limb planted).
+    pub(crate) fn footfalls(&self) -> Vec<(f64, usize)> {
+        let fps = self.loco_events["fps"].f().unwrap_or(0.);
+        let mut out = vec![];
+        if fps <= 0. {
+            return out;
+        }
+        for (key, spans) in self.loco_events["foot_contacts"]
+            .obj()
+            .into_iter()
+            .flatten()
+        {
+            let Some(node) = key.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) else {
+                continue;
+            };
+            for span in spans.items().unwrap_or(&[]) {
+                if let Some(a) = span.items().ok().and_then(|c| c.first()?.u().ok())
+                    && a > 0
+                {
+                    out.push((a as f64 / fps, node));
+                }
+            }
+        }
+        out.sort_by(|x, y| x.0.total_cmp(&y.0));
+        out
     }
     /// Installs the acting layer, gaze track and IK goals of a script performance; the IK goals
     /// run after the actor's own `ik_targets`.
