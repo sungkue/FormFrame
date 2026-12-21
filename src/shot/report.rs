@@ -458,6 +458,7 @@ pub(super) fn report(
         }
     }
     if !loco.is_empty() {
+        locomotion_verdict(&loco, &mut result)?;
         result["locomotion_report"] = arr(loco);
     }
     for (k, v) in track_result.obj()? {
@@ -525,6 +526,67 @@ pub(super) fn report(
         ("actors", arr(prov_actors)),
     ]);
     Ok(result)
+}
+
+/// The locomotion posture verdicts (`locomotion_report[].qa`, always measured) reach the shot's
+/// result: a warning per actor that is not ok, and a `framing_qa` the request asked for is no
+/// better than the worst of them (`locomotion_qa` names the actors), so a body lying on the floor
+/// never passes as ok.
+fn locomotion_verdict(loco: &[J], result: &mut J) -> R<()> {
+    let rank = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "fail" => 2,
+        "warn" => 1,
+        _ => 0,
+    };
+    let mut worst = 0;
+    let mut named = vec![];
+    for row in loco {
+        let qa = &row["qa"];
+        let status = qa["status"].s().unwrap_or("ok");
+        if rank(status) == 0 {
+            continue;
+        }
+        worst = worst.max(rank(status));
+        let actor = match &row["actor"] {
+            J::Str(a) => a.clone(),
+            other => other.dump(),
+        };
+        let mut what = vec![];
+        for f in qa["faults"]["rows"].items().unwrap_or(&[]) {
+            let c = f.items()?;
+            let span = match (&c[3], &c[4]) {
+                (a, J::Null) => format!("{}s", a.dump()),
+                (a, b) => format!("{}-{}s", a.dump(), b.dump()),
+            };
+            what.push(format!(
+                "{} {} at {span} (move {}: {} vs bound {})",
+                c[0].s().unwrap_or(""),
+                c[1].s().unwrap_or(""),
+                c[2].dump(),
+                c[5].dump(),
+                c[6].dump()
+            ));
+        }
+        result["warnings"].push(st(&format!(
+            "actor '{actor}' locomotion posture {status}: {}; see locomotion_report qa",
+            what.join("; ")
+        )))?;
+        named.push(obj([("actor", st(&actor)), ("status", st(status))]));
+    }
+    let fq = &mut result["framing_qa"];
+    if worst > 0 && *fq != J::Null {
+        let cur = fq["status"].s().unwrap_or("ok").to_string();
+        if rank(&cur) < worst {
+            let lower = if worst == 2 { "fail" } else { "warn" };
+            fq["status"] = st(&if cur.chars().all(|c| c.is_ascii_uppercase()) {
+                lower.to_ascii_uppercase()
+            } else {
+                lower.to_string()
+            });
+        }
+        fq["locomotion_qa"] = arr(named);
+    }
+    Ok(())
 }
 
 /// Nearest-rank percentile of ascending, non-empty `sorted`: always an observed value, never interpolated.

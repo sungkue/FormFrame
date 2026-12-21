@@ -222,7 +222,7 @@ const TUNING: [(&str, &[f64]); 37] = [
     ("settle_zeta", &[0.4]),
     ("settle_w", &[1.2]),
     ("lunge_max", &[0.6]),
-    ("lunge_max_biped", &[1.2]),
+    ("lunge_max_biped", &[0.5]),
     ("tail_tone", &[1.8]),
     ("tail_zeta", &[0.3]),
     ("com_iters", &[2.]),

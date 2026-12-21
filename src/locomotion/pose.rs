@@ -584,13 +584,24 @@ enum Goal {
     Move(V),
 }
 
-/// Two-bone IK of every limb with a goal; a girdle whose limbs fall short is lowered until the
-/// farthest goal is within reach, plus `drop`, and its limbs solved once more (2.3.5 step 6, reach).
-fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V], drop: f64) {
+/// Two-bone IK of every limb with a goal; a girdle whose planted limbs fall short is lowered until
+/// the farthest planted goal is within reach, plus `drop`, and its limbs solved once more (2.3.5
+/// step 6, reach). A swinging foot's path point that the leg cannot reach leaves that leg
+/// stretched toward it: lowering the body for a foot in the air drops the pelvis toward the floor
+/// (a long lunge's swing) without anything to stand on.
+fn plant(
+    m: &Model,
+    body: &LocoBody,
+    pose: &mut [Tr],
+    goals: &[Goal],
+    poles: &[V],
+    planted: &[bool],
+    drop: f64,
+) {
     for retry in [false, true] {
         let w = m.world(pose);
         let mut short = [0f64; 2];
-        for ((l, g), &pole) in body.limbs.iter().zip(goals).zip(poles) {
+        for (((l, g), &pole), &on) in body.limbs.iter().zip(goals).zip(poles).zip(planted) {
             let end = l.bones[2];
             let goal = match *g {
                 Goal::Free => continue,
@@ -606,7 +617,7 @@ fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V
                 Girdle::Front => 1,
             };
             let deficit = ik(m, pose, l.bones, goal, pole, true);
-            if deficit > 1e-9 {
+            if on && deficit > 1e-9 {
                 // Lowering by the 3D deficit leaves a goal off to the side short: drop the hip until
                 // the goal sits at the chain's full length (a fold-limit miss asks for no drop; a goal
                 // farther aside than the chain keeps the deficit drop).
@@ -907,7 +918,7 @@ pub(crate) fn synthesize(
         // Each COM step re-plants from the unplanted pose: plant only lowers, so a girdle lowered
         // for an earlier root position would otherwise stay lower than the final one needs.
         let base = pose.clone();
-        plant(m, body, &mut pose, &goals, &poles, drop);
+        plant(m, body, &mut pose, &goals, &poles, &on, drop);
         if !act_move {
             let (r, mut shift) = (body.root, V::default());
             for _ in 0..k.com_iters {
@@ -916,7 +927,7 @@ pub(crate) fn synthesize(
                 pose = base.clone();
                 let w = m.world(&pose);
                 set_world(m, &mut pose, &w, r, w[r].1 + shift, w[r].decomp().q);
-                plant(m, body, &mut pose, &goals, &poles, drop);
+                plant(m, body, &mut pose, &goals, &poles, &on, drop);
             }
         }
         poses.push(pose);

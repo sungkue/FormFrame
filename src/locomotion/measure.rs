@@ -115,6 +115,7 @@ pub(crate) fn report(
     put(&mut out, "limits", &LIMIT_COLS, p.limits.clone());
     put(&mut out, "slide", &SLIDE_COLS, slide);
     put(&mut out, "reach", &REACH_COLS, reach);
+    out["qa"] = posture_qa(m, body, p, &worlds, &out["slide"], fps);
     if !req.compact {
         let com: Vec<V> = worlds
             .iter()
@@ -238,6 +239,100 @@ fn pose_cols(
     t["cols"] = J::Arr(cols);
     t["rows"] = J::Arr(rows);
     t
+}
+
+const QA_COLS: [&str; 7] = ["what", "status", "i", "t0", "t1", "value", "bound"];
+
+/// The posture verdict on the output poses, always measured (no request field turns it on), with
+/// the bounds `score` uses from the bundled thresholds profile: `fall` spans (root tilt past
+/// fall_tilt_deg while the hips are lower than fall_pelvis_drop_ratio of their rest height: the
+/// body lies down; fail) and planted-foot `foot_slide_cm` (warn / fail bounds). `{status, faults}`
+/// with faults {cols: what, status, i (move), t0, t1, value, bound} only when there is one.
+fn posture_qa(m: &Model, body: &LocoBody, p: &Planned, worlds: &[World], slide: &J, fps: f64) -> J {
+    let bound = |m: &str, k: &str, d: f64| {
+        let rule = crate::quality::bundled_rule(m);
+        match k {
+            "" => rule.f().unwrap_or(d),
+            k => rule[k].f().unwrap_or(d),
+        }
+    };
+    let (tilt_max, drop_max) = (
+        bound("fall_tilt_deg", "", 60.),
+        bound("fall_pelvis_drop_ratio", "", 0.35),
+    );
+    let (slide_warn, slide_fail) = (
+        bound("foot_slide_cm", "warn", 1.),
+        bound("foot_slide_cm", "fail", 4.),
+    );
+    if worlds.is_empty() {
+        return obj([("status", st("ok"))]);
+    }
+    let root_q = m.world(&m.rest)[body.root].decomp().q;
+    // per frame: (root tilt deg, pelvis drop ratio = mean hip joint drop / its rest height)
+    let per: Vec<(f64, f64)> = worlds
+        .iter()
+        .map(|w| {
+            let up = (w[body.root].decomp().q * root_q.inv()).rot(V::Y);
+            let tilt = up.1.clamp(-1., 1.).acos().to_degrees();
+            let n = body.limbs.len().max(1) as f64;
+            let drop = body
+                .limbs
+                .iter()
+                .map(|l| (l.hip_h - (w[l.bones[0]].1.1 - body.ground_y)) / l.hip_h.max(1e-9))
+                .sum::<f64>()
+                / n;
+            (tilt, drop)
+        })
+        .collect();
+    let mv = |f: usize| p.samples.get(f).map_or(J::Null, |s| num(s.mv));
+    let at = |f: usize| r(f as f64 / fps, 2);
+    let mut rows = vec![];
+    let mut worst = "ok";
+    for (a, b) in runs(per.iter().map(|&(t, d)| t > tilt_max && d > drop_max)) {
+        let tilt = peak((a..=b).map(|f| per[f].0));
+        rows.push(arr([
+            st("fall"),
+            st("fail"),
+            mv(a),
+            at(a),
+            at(b),
+            r(tilt, 1),
+            r(tilt_max, 1),
+        ]));
+        worst = "fail";
+    }
+    for row in slide["rows"].items().unwrap_or(&[]) {
+        let (Some(td), Some(cm)) = (
+            row.items().ok().and_then(|c| c.get(1)?.f().ok()),
+            row.items().ok().and_then(|c| c.get(2)?.f().ok()),
+        ) else {
+            continue;
+        };
+        if cm <= slide_warn {
+            continue;
+        }
+        let (status, bound) = if cm > slide_fail {
+            ("fail", slide_fail)
+        } else {
+            ("warn", slide_warn)
+        };
+        let f = (td * fps).round().max(0.) as usize;
+        rows.push(arr([
+            st("foot_slide_cm"),
+            st(status),
+            mv(f.min(worlds.len() - 1)),
+            r(td, 2),
+            J::Null,
+            r(cm, 1),
+            r(bound, 1),
+        ]));
+        if status == "fail" || worst == "ok" {
+            worst = if worst == "fail" { "fail" } else { status };
+        }
+    }
+    let mut out = obj([("status", st(worst))]);
+    put(&mut out, "faults", &QA_COLS, rows);
+    out
 }
 
 /// `x` to 2 significant digits, at most 3 decimals.

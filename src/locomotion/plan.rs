@@ -68,6 +68,14 @@ fn smooth(x: f64) -> f64 {
     let x = x.clamp(0., 1.);
     x * x * (3. - 2. * x)
 }
+/// Quintic ease 0 -> 1 with zero speed and acceleration at both ends: a path whose lean follows
+/// its acceleration starts and stops leaning gradually. Peak acceleration 10/sqrt(3) per unit
+/// distance and unit time squared.
+fn smoother(x: f64) -> f64 {
+    let x = x.clamp(0., 1.);
+    x * x * x * (x * (6. * x - 15.) + 10.)
+}
+const SMOOTHER_PEAK_ACC: f64 = 5.773_502_691_896_258;
 fn lerp(a: f64, b: f64, w: f64) -> f64 {
     a + (b - a) * w
 }
@@ -425,8 +433,9 @@ impl Pose {
 enum Mode<'m> {
     Gait,
     Still,
-    /// (limb, liftoff, touchdown), seconds from the segment start.
-    Events(Vec<(usize, f64, f64)>),
+    /// (limb, liftoff, touchdown, landing point), seconds from the segment start; no landing point
+    /// lands under the hip (neutral point) at touchdown.
+    Events(Vec<(usize, f64, f64, Option<P>)>),
     Act(&'m ActClip),
 }
 struct Frm {
@@ -602,7 +611,7 @@ impl<'c, 'a> Sim<'c, 'a> {
             let q = ev((t - t0).clamp(0., dur));
             add(q.pos, rot(q.yaw, c.b.limbs[i].neutral))
         };
-        let events: &[(usize, f64, f64)] = match &mode {
+        let events: &[(usize, f64, f64, Option<P>)] = match &mode {
             Mode::Events(e) => e,
             _ => &[],
         };
@@ -658,14 +667,14 @@ impl<'c, 'a> Sim<'c, 'a> {
                     _ => {}
                 }
             }
-            for (e, &(i, lo, td)) in events.iter().enumerate() {
+            for (e, &(i, lo, td, at)) in events.iter().enumerate() {
                 if done[e] == 0 && t0 + lo <= tk + 1e-9 {
                     done[e] = 1;
                     self.lift(i, t0 + lo, Ft::Air);
                 }
                 if done[e] == 1 && t0 + td <= tk + 1e-9 {
                     done[e] = 2;
-                    self.touch(i, t0 + td, foot(i, t0 + td));
+                    self.touch(i, t0 + td, at.unwrap_or_else(|| foot(i, t0 + td)));
                 }
             }
             if let Mode::Act(a) = &mode {
@@ -697,12 +706,12 @@ impl<'c, 'a> Sim<'c, 'a> {
             k += 1;
         }
         // Events of a segment shorter than a frame, and free act limbs at the act's end.
-        for (e, &(i, lo, td)) in events.iter().enumerate() {
+        for (e, &(i, lo, td, at)) in events.iter().enumerate() {
             if done[e] == 0 {
                 self.lift(i, t0 + lo, Ft::Air);
             }
             if done[e] < 2 {
-                self.touch(i, t0 + td, foot(i, t0 + td));
+                self.touch(i, t0 + td, at.unwrap_or_else(|| foot(i, t0 + td)));
             }
         }
         if matches!(mode, Mode::Act(_)) {
@@ -1420,7 +1429,7 @@ impl Ctx<'_> {
         let mut evs = vec![];
         for k in order {
             let sw = (1. - gw.beta[k]) * period;
-            evs.push((k, t, t + sw));
+            evs.push((k, t, t + sw, None));
             t += sw;
         }
         if !evs.is_empty() {
@@ -1461,6 +1470,95 @@ impl Ctx<'_> {
         let dist = norm(sub(sim.last.pos, p));
         sim.mark(i, t0, t0 + dur, dist, None, act_src(&mv.act));
         Ok(())
+    }
+
+    /// A biped lunge's contacts. A leg still in the air (a turn ends on the gait clock), else the
+    /// planted leg furthest behind, steps onto the spot under the hip where the body ends, landing
+    /// once the hip can reach it; the other leg stays planted as the rear leg while the hip can
+    /// reach it: within tuning lunge_max_biped mean leg lengths (a deeper split drops the pelvis
+    /// past a fall). A longer lunge lifts the rear foot there and steps it up behind the body (a
+    /// limits row).
+    #[allow(clippy::type_complexity)]
+    fn biped_lunge(
+        &self,
+        sim: &mut Sim,
+        ev: &dyn Fn(f64) -> Pose,
+        dur: f64,
+        (pre, tw, tp): (f64, f64, f64),
+        (p0, dr, fin, y1): (P, f64, f64, f64),
+        (t0, ts): (f64, f64),
+    ) -> R<Vec<(usize, f64, f64, Option<P>)>> {
+        let n = self.b.limbs.len();
+        // A leg still swinging from the move before (a turn ends on the gait clock) is already
+        // stepping: it is the lead. Otherwise the planted leg furthest behind steps.
+        let behind = |k: usize| match sim.ft[k] {
+            Ft::Down(s) => dot(sub(xz(sim.steps[s].at), p0), dir(dr)),
+            _ => f64::MIN,
+        };
+        let Some(lead) = (0..n).min_by(|&a, &b| behind(a).total_cmp(&behind(b))) else {
+            return Ok(vec![]);
+        };
+        let len = mean(&self.b.limbs.iter().map(|l| l.len).collect::<Vec<_>>());
+        let reach = self.tn("lunge_max_biped")? * len;
+        let end = add(p0, mul(dir(dr), fin));
+        let spot = |k: usize| add(end, rot(y1, self.b.limbs[k].neutral));
+        let push_end = pre + tw + tp;
+        let steps = 240;
+        let grid: Vec<f64> = (0..=steps)
+            .map(|j| pre + tw + tp * j as f64 / steps as f64)
+            .collect();
+        // hip (neutral point) of limb k to a foot at `at`
+        let gap = |k: usize, at: P, t: f64| {
+            let q = ev(t);
+            norm(sub(add(q.pos, rot(q.yaw, self.b.limbs[k].neutral)), at))
+        };
+        // The front foot lands on its spot once the hip is within reach of it.
+        let front = spot(lead);
+        let t_front = grid
+            .iter()
+            .copied()
+            .find(|&t| gap(lead, front, t) <= reach)
+            .unwrap_or(push_end);
+        let t_lead = (pre + tw + LEAD_LAND_FRAC * tp).max(t_front);
+        let mut evs = vec![];
+        let mut rows = vec![];
+        for k in (0..n).filter(|&k| k != lead) {
+            let Ft::Down(s) = sim.ft[k] else {
+                continue;
+            };
+            let at = xz(sim.steps[s].at);
+            // hip to the planted rear foot, on a fine grid over the push
+            let worst = grid
+                .iter()
+                .map(|&t| gap(k, at, t))
+                .fold(gap(k, at, dur), f64::max);
+            if worst <= reach {
+                continue;
+            }
+            // lifts as the hip leaves its reach (a very long lunge flies before the front lands)
+            let t_l = grid
+                .iter()
+                .copied()
+                .find(|&t| gap(k, at, t) > reach)
+                .unwrap_or(push_end);
+            let t_d = (t_l + ts).max(push_end).min(dur);
+            // lands behind the hip by half the reach: the split stays a lunge, within reach
+            let land = sub(spot(k), mul(dir(dr), 0.5 * reach));
+            evs.push((k, t_l, t_d, Some(land)));
+            rows.push((t_l, t_d, worst));
+        }
+        evs.insert(0, (lead, pre + tw, t_lead, Some(front)));
+        for (a, b, worst) in rows {
+            sim.limit(
+                "lunge",
+                "tuning.lunge_max_biped",
+                t0 + a,
+                t0 + b,
+                reach * self.u,
+                worst * self.u,
+            );
+        }
+        Ok(evs)
     }
 
     /// Lunge / pounce in units of t* = sqrt(h/g): wind-up (COM back and down), push, ballistic
@@ -1507,6 +1605,22 @@ impl Ctx<'_> {
         } else {
             (0., 0.)
         };
+        // A lunge's push carries the body dist + b on a quintic ease whose peak acceleration is
+        // SMOOTHER_PEAK_ACC (dist + b) / tp^2: a longer lunge pushes longer, so the push stays
+        // within friction (limits.friction g) and the lean that balances it stays upright.
+        let mut push_row = None;
+        let tp = if pounce {
+            tp
+        } else {
+            let a = self.gps[WALK].lim.mu * g;
+            let need = (SMOOTHER_PEAK_ACC * (dist + b) / a.max(1e-9)).sqrt();
+            if need > tp {
+                push_row = Some((a, SMOOTHER_PEAK_ACC * (dist + b) / (tp * tp)));
+                need
+            } else {
+                tp
+            }
+        };
         let th = self.tn("takeoff_deg")?.to_radians();
         // The push ramps speed as s^4 at the most, so it covers at least speed*push_time/5: the
         // takeoff point sits that far ahead of (and above) the wind-up pose and the flight covers
@@ -1541,20 +1655,23 @@ impl Ctx<'_> {
         let pre = hit.map_or(0., |x| (x - land).max(0.));
         let a0 = hit.map_or(0., |x| pre + land - x);
         let dur = (pre + land + tabs + tset).max(clip.map_or(0., |a| a0 + a.duration));
-        if !pounce {
-            let (key, max) = if self.b.kind == BodyKind::Biped {
-                (
-                    "lunge_max_biped",
-                    self.tn("lunge_max_biped")?
-                        * mean(&self.b.limbs.iter().map(|l| l.len).collect::<Vec<_>>()),
-                )
-            } else {
-                ("lunge_max", self.tn("lunge_max")? * self.b.girdle_dist)
-            };
+        if let Some((a, used)) = push_row {
+            sim.limit(
+                "lunge_push",
+                "limits.friction",
+                t0 + pre + tw,
+                t0 + pre + tw + tp,
+                a * u,
+                used * u,
+            );
+        }
+        // Quadrupeds keep the old rule; a biped's planted rear foot is handled with the contacts.
+        if !pounce && self.b.kind != BodyKind::Biped {
+            let max = self.tn("lunge_max")? * self.b.girdle_dist;
             if dist > max {
                 sim.limit(
                     "lunge",
-                    &format!("tuning.{key}"),
+                    "tuning.lunge_max",
                     t0 + pre + tw,
                     t0 + pre + land,
                     max * u,
@@ -1579,8 +1696,7 @@ impl Ctx<'_> {
             if x <= 0. {
                 (0., 0.)
             } else if x < tw {
-                let s = smooth(x / tw);
-                (-b * s, -dn * s)
+                (-b * smoother(x / tw), -dn * smooth(x / tw))
             } else if x < tw + tp {
                 let s = (x - tw) / tp;
                 if pounce {
@@ -1589,7 +1705,7 @@ impl Ctx<'_> {
                         push(-dn, dn + y_to, vy * tp, s),
                     )
                 } else {
-                    (-b + (dist + b) * smooth(s), -dn * (1. - smooth(s)))
+                    (-b + (dist + b) * smoother(s), -dn * (1. - smooth(s)))
                 }
             } else if x < land {
                 let s = x - tw - tp;
@@ -1629,7 +1745,7 @@ impl Ctx<'_> {
         };
         let n = self.b.limbs.len();
         let front = |k: usize| self.b.limbs[k].girdle == Girdle::Front;
-        let evs: Vec<(usize, f64, f64)> = if pounce {
+        let evs: Vec<(usize, f64, f64, Option<P>)> = if pounce {
             let hind_land = self.tn("hind_land_frac")? * tabs;
             (0..n)
                 .map(|k| {
@@ -1642,32 +1758,26 @@ impl Ctx<'_> {
                             } else {
                                 hind_land
                             },
+                        None,
                     )
                 })
                 .collect()
-        } else {
-            let lead: Vec<usize> = if self.n_g[1] > 0 {
-                (0..n).filter(|&k| front(k)).collect()
-            } else {
-                // biped: the planted leg furthest behind along the lunge steps
-                let behind = |k: usize| match sim.ft[k] {
-                    Ft::Down(s) => dot(sub(xz(sim.steps[s].at), p0), dir(dr)),
-                    _ => f64::MAX,
-                };
-                (0..n)
-                    .min_by(|&a, &b| behind(a).total_cmp(&behind(b)))
-                    .into_iter()
-                    .collect()
-            };
-            lead.into_iter()
-                .map(|k| (k, pre + tw, pre + tw + tp))
+        } else if self.n_g[1] > 0 {
+            (0..n)
+                .filter(|&k| front(k))
+                .map(|k| (k, pre + tw, pre + tw + tp, None))
                 .collect()
+        } else {
+            self.biped_lunge(sim, &ev, dur, (pre, tw, tp), (p0, dr, fin, y1), (t0, ts))?
         };
         sim.run(dur, Mode::Events(evs), &ev);
         sim.mark(i, t0, t0 + dur, dist, None, act_src(&mv.act));
         Ok(())
     }
 }
+
+/// Fraction of a biped lunge's push after which the front foot lands (the body then rolls over it).
+const LEAD_LAND_FRAC: f64 = 0.6;
 
 fn act_src(a: &Option<ActSrc>) -> String {
     match a {
@@ -1965,9 +2075,23 @@ impl Ctx<'_> {
             .map(|k| {
                 let (f, q, d) = (&fr[k], &fr[k].q, dy[k]);
                 let cdd = if k > 0 && k + 1 < nf {
+                    // Where a prescribed COM (lunge, act) meets a ZMP-solved one the path has a
+                    // kink: its central difference is a one-frame spike, not an acceleration the
+                    // body carries, so the difference stays on this frame's own side.
+                    let side = |j: usize| fr[j].q.fixed;
+                    let same = |j: usize| side(j) == side(k);
+                    let m = if same(k - 1) && same(k + 1) {
+                        k
+                    } else if k >= 2 && same(k - 1) && same(k - 2) {
+                        k - 1
+                    } else if k + 2 < nf && same(k + 1) && same(k + 2) {
+                        k + 1
+                    } else {
+                        k
+                    };
                     [
-                        (cx[k + 1] - 2. * cx[k] + cx[k - 1]) * fps * fps,
-                        (cz[k + 1] - 2. * cz[k] + cz[k - 1]) * fps * fps,
+                        (cx[m + 1] - 2. * cx[m] + cx[m - 1]) * fps * fps,
+                        (cz[m + 1] - 2. * cz[m] + cz[m - 1]) * fps * fps,
                     ]
                 } else {
                     [0.; 2]
@@ -2424,6 +2548,83 @@ mod tests {
                 .collect();
             let out = hull_out(xz(s.com), &pts);
             assert!(out <= pad, "t {:.2}: COM {out:.4} outside the support", s.t);
+        }
+    }
+
+    /// gait_shot's lunge, on a biped whose legs are short for it: the push stays within friction
+    /// (its peak acceleration is at most mu g), every planted foot stays within the lunge reach of
+    /// its hip (tuning lunge_max_biped leg lengths), the rear foot steps up when the lunge is
+    /// longer than that, and the body still ends on the goal.
+    #[test]
+    fn a_long_biped_lunge_keeps_its_feet_in_reach_and_its_push_within_friction() {
+        let b = body(false);
+        let reach = 0.5 * b.limbs[0].len;
+        for d in [0.3, 0.6, 1.0, 1.5, 3.0] {
+            let spec = format!(r#"{{"moves":[{{"do":"lunge","by":[0,{d}]}},{{"do":"stop"}}]}}"#);
+            let p = run(false, &spec).unwrap();
+            let s = &p.samples;
+            for k in 1..s.len() - 1 {
+                if s[k].mv != 0 || s[k - 1].mv != 0 || s[k + 1].mv != 0 {
+                    continue;
+                }
+                let a = (s[k + 1].com.2 - 2. * s[k].com.2 + s[k - 1].com.2) * 3600.;
+                assert!(a.abs() <= 0.8 * 9.81 * 1.02, "d {d} t {} a {a}", s[k].t);
+            }
+            for st in &p.steps {
+                let l = &b.limbs[st.limb];
+                for q in s.iter().filter(|q| q.t >= st.td && q.t <= st.lo) {
+                    let hip = add(xz(q.center), rot(q.yaw, l.neutral));
+                    let gap = norm(sub(hip, xz(st.at)));
+                    assert!(
+                        gap <= reach + 0.01,
+                        "d {d} limb {} t {} gap {gap}",
+                        l.key,
+                        q.t
+                    );
+                }
+            }
+            let rear = p
+                .limits
+                .iter()
+                .filter(|x| x.items().unwrap()[0] == st("lunge"))
+                .count();
+            assert_eq!(
+                rear > 0,
+                d > reach,
+                "d {d}: rear step only beyond the reach"
+            );
+            let end = s.last().unwrap().center;
+            assert!(
+                (end.2 - d).abs() < 1e-6 && end.0.abs() < 1e-6,
+                "d {d} end {end:?}"
+            );
+        }
+    }
+
+    /// Where the lunge's prescribed COM meets the stop's ZMP-solved one, the lean follows the
+    /// acceleration of each side: no single-frame bank or pitch spike at the junction (it was 44
+    /// degrees for one frame).
+    #[test]
+    fn a_fixed_to_solved_com_junction_leaves_no_lean_spike() {
+        for spec in [
+            r#"{"moves":[{"do":"lunge","by":[0,0.6]},{"do":"stop"}]}"#,
+            r#"{"moves":[{"do":"walk","to":[0,1]},{"do":"turn","turn_deg":90},{"do":"lunge","by":[0,0.6]},{"do":"stop"}]}"#,
+        ] {
+            let p = run(false, spec).unwrap();
+            // a one-frame excursion shows as a large second difference (the junction spike gave
+            // about 88 degrees); a ramp or the brief upright moment between wind-up and push
+            // (about 10) does not
+            for w in p.samples.windows(3) {
+                let spike = |f: fn(&Sample) -> f64| {
+                    (2. * f(&w[1]) - f(&w[0]) - f(&w[2])).abs().to_degrees()
+                };
+                let (db, dp) = (spike(|x| x.bank), spike(|x| x.pitch));
+                assert!(
+                    db < 15. && dp < 15.,
+                    "{spec}: t {} bank {db} pitch {dp}",
+                    w[1].t
+                );
+            }
         }
     }
 

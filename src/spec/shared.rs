@@ -3675,9 +3675,9 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Biped lunge distance per mean leg chain length before a limits row.",
+                                "Biped lunge: how far the planted rear foot may trail the hip, in mean leg chain lengths (deeper drops the pelvis past a fall). A longer lunge lifts the rear foot there and steps it up behind the body (a limits row).",
                             ),
-                            default: Some(ConstVal::Num(1.2)),
+                            default: Some(ConstVal::Num(0.5)),
                             ..SchemaSpec::EMPTY
                         },
                     },
@@ -3991,7 +3991,7 @@ pub const FACET_LOCOMOTION_GAIT: SchemaSpec = SchemaSpec {
 pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
-        "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, limits, slide, reach.",
+        "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, limits, slide, reach, qa.",
     ),
     properties: &[
         FieldSpec {
@@ -4074,6 +4074,16 @@ pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
                     "One row per move: peak |COM acceleration| horizontal and vertical (m/s^2, posed COM), planned jerk (m/s^3), body yaw rate and acceleration (deg/s, deg/s^2; rig forward carried by the root), vertical angular momentum about the COM sum m[(r - c) x (v - v_c)]_y + m k^2 w_y and its rate (kg m^2/s, kg m^2/s^2). Columns: i, a_h, a_v, jerk_plan, yaw_dps, yaw_acc_dps2, Lz, dLz.",
                 ),
                 ref_name: Some("result_mg_table"),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "qa",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Posture verdict, always measured on the output poses with the score bounds of the bundled thresholds profile: {status ok|warn|fail, faults}. faults (only when there is one) {cols: what, status, i, t0, t1, value, bound}: fall = frames where the root tilts past fall_tilt_deg while the hips sit lower than fall_pelvis_drop_ratio of their rest height (value = peak tilt deg; fail), foot_slide_cm = a planted contact's slide past the warn / fail bound (t0 = stance start). A shot also adds a warning per actor that is not ok and makes a requested framing_qa no better (framing_qa.locomotion_qa).",
+                ),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -6525,6 +6535,20 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "locomotion_qa",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some(
+                    "shot only, when an actor's locomotion_report qa is not ok: [{actor, status}]; status is then no better than the worst of them.",
+                ),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::One("object"),
+                    ..SchemaSpec::EMPTY
+                }),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "marks",
             schema: SchemaSpec {
                 ref_name: Some("marks_report"),
@@ -6557,7 +6581,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             name: "status",
             schema: SchemaSpec {
                 description: Some(
-                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), or a line_of_action_violations entry with line_of_action_rule; warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
+                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa fail; warn: an out_of_frame_spans entry (landmark outside framing_margin) or (shot) a locomotion_qa warn; ok: none.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("ok"),
