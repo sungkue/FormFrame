@@ -511,11 +511,12 @@ mod unix {
                 .into_boxed_str(),
             )
         });
+        // elsewhere `system::init` reports that the cap is not enforced
         #[cfg(not(target_os = "linux"))]
-        let warning = Some(&*Box::leak(
-            format!("cpu cap {pct}% not applied: this OS has no process CPU-rate cap. Continuing with worker limits only.")
-                .into_boxed_str(),
-        ));
+        let warning = {
+            let _ = pct;
+            None
+        };
         Ok((threads, warning))
     }
     fn usage(who: i32) -> RUsage {

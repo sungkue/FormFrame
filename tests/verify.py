@@ -2158,7 +2158,15 @@ def wave15_perf_and_scale(folder):
         return json.loads(run.stdout)
     try:
         ready = server.stderr.readline()
-        assert b"workers=8 render_limit=8 cpu_cap_pct=Some(80)" in ready, ready
+        # The CPU rate cap is a Windows job object or a Linux cgroup quota (where the cgroup tree is
+        # writable). Elsewhere --cpu-pct is reported as not enforced.
+        def cgroup_writable():
+            v2 = "/sys/fs/cgroup/cgroup.controllers"
+            root = "/sys/fs/cgroup" if os.path.exists(v2) else "/sys/fs/cgroup/cpu"
+            return os.path.isdir(root) and os.access(root, os.W_OK)
+        enforced = sys.platform == "win32" or (sys.platform.startswith("linux") and cgroup_writable())
+        cap = b"Some(80)" if enforced else b"None"
+        assert b"workers=8 render_limit=8 cpu_cap_pct=" + cap in ready, ready
         if sys.platform == "win32":
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             def mask(handle):

@@ -448,6 +448,13 @@ pub(super) fn report(
         };
         let mut row = report.clone();
         row["actor"] = st(label);
+        let prefix = match ai.checked_sub(own) {
+            None => String::new(),
+            Some(k) => format!("actors.{k}."),
+        };
+        for w in crate::locomotion::collapse_warnings(report, &prefix) {
+            crate::system::input_warning(w);
+        }
         loco.push(row);
         for (field, got, used, why) in rows {
             let field = match ai.checked_sub(own) {
@@ -528,62 +535,23 @@ pub(super) fn report(
     Ok(result)
 }
 
-/// The locomotion posture verdicts (`locomotion_report[].qa`, always measured) reach the shot's
-/// result: a warning per actor that is not ok, and a `framing_qa` the request asked for is no
-/// better than the worst of them (`locomotion_qa` names the actors), so a body lying on the floor
-/// never passes as ok.
+/// A locomotion move that collapsed the hips (`locomotion_report[].collapse`, each row also a
+/// `metrics.warnings` line) fails a `framing_qa` the request asked for, and `locomotion_qa` names the
+/// actors, so a body lying on the floor never passes as ok.
 fn locomotion_verdict(loco: &[J], result: &mut J) -> R<()> {
-    let rank = |s: &str| match s.to_ascii_lowercase().as_str() {
-        "fail" => 2,
-        "warn" => 1,
-        _ => 0,
-    };
-    let mut worst = 0;
-    let mut named = vec![];
-    for row in loco {
-        let qa = &row["qa"];
-        let status = qa["status"].s().unwrap_or("ok");
-        if rank(status) == 0 {
-            continue;
-        }
-        worst = worst.max(rank(status));
-        let actor = match &row["actor"] {
-            J::Str(a) => a.clone(),
-            other => other.dump(),
-        };
-        let mut what = vec![];
-        for f in qa["faults"]["rows"].items().unwrap_or(&[]) {
-            let c = f.items()?;
-            let span = match (&c[3], &c[4]) {
-                (a, J::Null) => format!("{}s", a.dump()),
-                (a, b) => format!("{}-{}s", a.dump(), b.dump()),
-            };
-            what.push(format!(
-                "{} {} at {span} (move {}: {} vs bound {})",
-                c[0].s().unwrap_or(""),
-                c[1].s().unwrap_or(""),
-                c[2].dump(),
-                c[5].dump(),
-                c[6].dump()
-            ));
-        }
-        result["warnings"].push(st(&format!(
-            "actor '{actor}' locomotion posture {status}: {}; see locomotion_report qa",
-            what.join("; ")
-        )))?;
-        named.push(obj([("actor", st(&actor)), ("status", st(status))]));
-    }
+    let named: Vec<J> = loco
+        .iter()
+        .filter(|row| row["collapse"]["rows"].items().is_ok_and(|r| !r.is_empty()))
+        .map(|row| obj([("actor", row["actor"].clone()), ("status", st("fail"))]))
+        .collect();
     let fq = &mut result["framing_qa"];
-    if worst > 0 && *fq != J::Null {
+    if !named.is_empty() && *fq != J::Null {
         let cur = fq["status"].s().unwrap_or("ok").to_string();
-        if rank(&cur) < worst {
-            let lower = if worst == 2 { "fail" } else { "warn" };
-            fq["status"] = st(&if cur.chars().all(|c| c.is_ascii_uppercase()) {
-                lower.to_ascii_uppercase()
-            } else {
-                lower.to_string()
-            });
-        }
+        fq["status"] = st(if cur.chars().all(|c| c.is_ascii_uppercase()) {
+            "FAIL"
+        } else {
+            "fail"
+        });
         fq["locomotion_qa"] = arr(named);
     }
     Ok(())

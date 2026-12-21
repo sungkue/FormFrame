@@ -786,7 +786,7 @@ fn shot_actor_locomotion_sets_the_length_and_reports_compact_rows() {
     assert_eq!(rep.get("actor").as_str(), "tiger");
     for k in rep.as_obj().keys() {
         assert!(
-            ["actor", "moves", "limits", "slide", "reach", "qa"].contains(&k.as_str()),
+            ["actor", "moves", "limits", "slide", "reach"].contains(&k.as_str()),
             "compact has {k}"
         );
     }
@@ -881,15 +881,28 @@ fn a_walk_off_keeps_the_steady_gait_height_through_the_last_frame() {
 }
 
 /// gait_shot's moves (walk, turn 90, lunge 1.5 m, stop) on a box humanoid whose 0.82 m legs are
-/// short for that lunge: the body stays up (no fall frames, lean below the fall tilt, hips above
-/// the fall drop), planted feet do not slide, and the always-on posture verdict says ok. The same
-/// lunge forced past friction and reach (tuning and limits the request may set) lies the body down,
-/// and then the verdict fails, a warning names it and the requested framing_qa is no longer ok.
+/// short for that lunge: the body stays up (lean below the fall tilt, no collapse row), planted feet
+/// do not slide, and the requested framing_qa stays ok. The same lunge forced past friction and reach
+/// (tuning and limits the request may set) collapses the hips, and then the report's collapse table
+/// and metrics.warnings name the move and the requested framing_qa fails. A plain walk never collapses.
 #[test]
-fn a_long_lunge_stays_upright_and_a_forced_collapse_fails_the_posture_check() {
+fn a_long_lunge_stays_upright_and_a_forced_collapse_is_reported() {
     let tmp = TempDir::new("w3p_lunge");
     let d = tmp.path();
     let model = human(d);
+    // the report's collapse table names the move
+    let collapsed = |rep: &Val| {
+        let t = rep.get("collapse");
+        rows(t)
+            .iter()
+            .any(|row| cell(t, row, "do").as_str() == "lunge")
+    };
+    let plain = walk(d, &model, "go", r#"{"moves":[{"do":"walk","dist_m":2}]}"#);
+    assert!(
+        rows(plain.get("result").get("locomotion").get("collapse")).is_empty(),
+        "{:?}",
+        plain.get("metrics")
+    );
     let job = |extra: &str, out: &str| {
         format!(
             r#"{{"op":"shot","actors":[{{"model":"{model}","label":"boss","locomotion":{{"moves":[{{"do":"walk","to":[0,3]}},{{"do":"turn","turn_deg":90}},{{"by":[0,1.5],"do":"lunge"}},{{"do":"stop"}}],"report":"compact"{extra}}}}}],
@@ -899,15 +912,11 @@ fn a_long_lunge_stays_upright_and_a_forced_collapse_fails_the_posture_check() {
     let r = ok(d, &job("", "upright"));
     let res = r.get("result");
     let rep = &res.get("locomotion_report").as_arr()[0];
-    assert_eq!(
-        rep.get("qa").get("status").as_str(),
-        "ok",
-        "{:?}",
-        rep.get("qa")
-    );
+    assert!(!collapsed(rep), "{:?}", rep.get("collapse"));
     let lunge = row_i(rep.get("moves"), 2);
     let moves = rep.get("moves");
     assert!(cell(moves, lunge, "tilt_max_deg").as_f64() < 60.);
+    assert!(cell(moves, lunge, "hip_drop").as_f64() < 0.5);
     for row in rows(rep.get("slide")) {
         assert!(row.as_arr()[2].as_f64() < 1., "slide {row:?}");
     }
@@ -922,18 +931,22 @@ fn a_long_lunge_stays_upright_and_a_forced_collapse_fails_the_posture_check() {
     let forced = r#","tuning":{"lunge_max_biped":5},"limits":{"friction":50}"#;
     let r = ok(d, &job(forced, "forced"));
     let res = r.get("result");
-    let qa = res.get("locomotion_report").as_arr()[0].get("qa");
-    assert_eq!(qa.get("status").as_str(), "fail");
-    assert!(
-        rows(qa.get("faults"))
-            .iter()
-            .any(|x| x.as_arr()[0].as_str() == "fall")
-    );
+    let rep = &res.get("locomotion_report").as_arr()[0];
+    assert!(collapsed(rep), "{:?}", rep.get("moves"));
     assert_eq!(res.get("framing_qa").get("status").as_str(), "fail");
+    assert_eq!(
+        res.get("framing_qa").get("locomotion_qa").as_arr()[0]
+            .get("actor")
+            .as_str(),
+        "boss"
+    );
     assert!(
-        res.get("warnings")
+        r.get("metrics")
+            .get("warnings")
             .as_arr()
             .iter()
-            .any(|w| w.as_str().contains("locomotion posture fail"))
+            .any(|w| w.as_str().contains("collapses toward the ground")),
+        "{:?}",
+        r.get("metrics").get("warnings")
     );
 }

@@ -3991,7 +3991,7 @@ pub const FACET_LOCOMOTION_GAIT: SchemaSpec = SchemaSpec {
 pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
-        "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, limits, slide, reach, qa.",
+        "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, collapse, limits, slide, reach.",
     ),
     properties: &[
         FieldSpec {
@@ -4035,6 +4035,17 @@ pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "collapse",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Moves (not act) whose hips dropped more than 0.5 hip heights below rest: the planted IK pulled the body toward the ground. Each row is also listed in metrics.warnings. Columns: i, do, at_s, hip_drop (hip heights), tilt_max_deg.",
+                ),
+                ref_name: Some("result_mg_table"),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "derived",
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
@@ -4074,16 +4085,6 @@ pub const FACET_LOCOMOTION_REPORT: SchemaSpec = SchemaSpec {
                     "One row per move: peak |COM acceleration| horizontal and vertical (m/s^2, posed COM), planned jerk (m/s^3), body yaw rate and acceleration (deg/s, deg/s^2; rig forward carried by the root), vertical angular momentum about the COM sum m[(r - c) x (v - v_c)]_y + m k^2 w_y and its rate (kg m^2/s, kg m^2/s^2). Columns: i, a_h, a_v, jerk_plan, yaw_dps, yaw_acc_dps2, Lz, dLz.",
                 ),
                 ref_name: Some("result_mg_table"),
-                ..SchemaSpec::EMPTY
-            },
-        },
-        FieldSpec {
-            name: "qa",
-            schema: SchemaSpec {
-                ty: TypeSpec::One("object"),
-                description: Some(
-                    "Posture verdict, always measured on the output poses with the score bounds of the bundled thresholds profile: {status ok|warn|fail, faults}. faults (only when there is one) {cols: what, status, i, t0, t1, value, bound}: fall = frames where the root tilts past fall_tilt_deg while the hips sit lower than fall_pelvis_drop_ratio of their rest height (value = peak tilt deg; fail), foot_slide_cm = a planted contact's slide past the warn / fail bound (t0 = stance start). A shot also adds a warning per actor that is not ok and makes a requested framing_qa no better (framing_qa.locomotion_qa).",
-                ),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -6539,7 +6540,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
                 description: Some(
-                    "shot only, when an actor's locomotion_report qa is not ok: [{actor, status}]; status is then no better than the worst of them.",
+                    "shot only, the actors whose locomotion_report has collapse rows: [{actor, status: fail}]; status is then fail.",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("object"),
@@ -6581,7 +6582,7 @@ pub const FACET_RESULT_FRAMING_QA: SchemaSpec = SchemaSpec {
             name: "status",
             schema: SchemaSpec {
                 description: Some(
-                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa fail; warn: an out_of_frame_spans entry (landmark outside framing_margin) or (shot) a locomotion_qa warn; ok: none.",
+                    "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry (a locomotion move that collapsed the hips); warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("ok"),

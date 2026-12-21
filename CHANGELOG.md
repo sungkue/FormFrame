@@ -4,17 +4,17 @@ All notable changes to **FormFrame** are documented in this file.
 
 ## [Unreleased] - 2026-12-21
 
-### Fixed — Lunge collapse, posture verdict, Linux CPU cap, Linux text
+### Fixed — Lunge collapse, collapse in framing_qa, Linux CPU cap, Linux text
 - **Fixed:** a biped `lunge` no longer lies the body on the floor (gait_shot: pelvis 0.09 m, tilt 84°, foot slide 104 cm on a 0.92 m-leg humanoid). The push now lasts long enough for its peak acceleration to stay within `limits.friction` g (a `lunge_push` limits row says when it was lengthened) on a quintic ease, the front foot lands on its spot once the hip can reach it, and the planted rear foot steps up behind the body when the hip would leave its reach (`lunge` limits row). **Behavior change:** `tuning.lunge_max_biped` is now that rear-foot reach in mean leg lengths, default 0.5 (was 1.2, which no leg can reach while planted).
 - **Fixed:** a one-frame bank/pitch spike (about 44°) where a prescribed COM (lunge, act) meets a ZMP-solved one: the lean now takes the acceleration from the frame's own side of the junction.
-- **Added:** `locomotion_report[].qa`, always measured: `fall` (root tilt past `fall_tilt_deg` with the hips lower than `fall_pelvis_drop_ratio`, the same bounds as `score`) and planted `foot_slide_cm` past the bundled warn/fail bounds. A `shot` adds a warning per actor that is not ok and a requested `framing_qa` is no better than it (`framing_qa.locomotion_qa`).
-- **Fixed:** `--cpu-pct` on Linux was ignored (`cpu_cap_pct=None`). The process now joins its own cgroup (v2, else v1 `cpu`) with a CFS quota of that share of its CPUs; encoders it starts inherit it. Without a writable cgroup the run continues on worker limits and `metrics.warnings` says why. The default 80% cap stays Windows-only; elsewhere only an explicit `--cpu-pct` caps.
+- **Changed:** a `shot` whose `locomotion_report` has `collapse` rows (#98) now also fails a requested `framing_qa`; `framing_qa.locomotion_qa` names the actors.
+- **Fixed:** `--cpu-pct` on Linux now caps CPU time when it can: the process joins its own cgroup (v2, else v1 `cpu`) with a CFS quota of that share of its CPUs, and encoders it starts inherit it (`cpu_cap_pct=Some(pct)`). Without a writable cgroup the run keeps worker limits and `metrics.warnings` says why; on macOS the not-enforced warning from #96 stays. The default 80% cap stays Windows-only.
 - **Fixed:** Linux placeholder text boxes inked their interior at 56/64 coverage, so white text came out as 223 and never counted in the probe's `clipped`; the interior is now fully covered.
 
 ## [Unreleased] - 2026-12-11
 
 ### Changed — Built-in modeler replaces Forma
-- **Breaking:** removed `op: "forma"`, the `formframe forma` command, `FORMFRAME_FORMA_BIN`, and the bundled `tools/forma/forma.exe` (GPL-3.0). Procedural modeling is now the built-in `make-model` op (`.mm` scripts; see [docs/ai/make-model.md](docs/ai/make-model.md)).
+- **Breaking:** removed `op: "forma"`, the `formframe forma` command, `FORMFRAME_FORMA_BIN`, and the bundled `tools/forma/forma.exe` (GPL-3.0). Procedural modeling is now the built-in `make-model` op (`.mm` scripts; see `formframe make-model help` and `formframe make-model spec`).
 - **Breaking:** removed `retopo` `mode: "voxel"`; the schema rejects it and points to `skin_aware` or `make-model`. `instant_meshes` keeps the external Instant Meshes remesh; its post-processing is now built in (`smooth_iters` and the other `skin_aware` fields have no effect there and are listed in `adjusted`, `unwrap_uv` defaults to off).
 - **Breaking (library):** `OpMeta.needs_forma_hash` is renamed `needs_tool_hash`.
 - **Fixed:** batch cache now hashes the `make-model` `script_file` text, so editing a `.mm` file reruns the step instead of reusing the stale GLB.
@@ -26,7 +26,7 @@ All notable changes to **FormFrame** are documented in this file.
 ### Changed — Renderer and documentation
 - **Behavior change:** default `renderer` is now `auto`: probe the GPU first and fall back to CPU without error when unsupported; `shot` reports the reason in `renderer_fallback`. For bit determinism use `--renderer cpu` or `"renderer":"cpu"`. Explicit `gpu` and `custom_shader` still require a working GPU.
 - **Fixed:** concurrent `shot` renders (batch `max_parallel`, daemon `--renders`) shared the single GL worker and failed with `GPU worker has no active shot` (or rendered with another shot's setup). A process-wide GPU lease now serializes GPU shots; concurrent `auto` shots fall back to CPU with `renderer_fallback: "GPU busy with another shot"`.
-- Updated the schema `renderer` default and description, documented 41 operations including `shell`, and synchronized top-level guides. Added the [GPU guide](docs/ai/gpu.md).
+- Updated the schema `renderer` default and description, documented 41 operations including `shell`, and synchronized top-level guides. Added a GPU guide to the paid Playbook add-in (not in this repository); `formframe guide` covers renderer setup.
 
 ### Added — Core Engine Feature Upgrades
 - **Reach IK, Prop Locking & Grip Poses (`clip-edit`)**:

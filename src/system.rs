@@ -172,9 +172,18 @@ pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
     cpu_pct.or(default).filter(|pct| *pct < 100)
 }
 
+/// `--cpu-pct` is a Windows job-object rate cap or, on Linux, a cgroup CPU quota. Where neither
+/// took effect it only sizes the worker pool.
+const CPU_PCT_NOT_ENFORCED: &str = "--cpu-pct is enforced only on Windows and on Linux where a cgroup CPU quota can be set; here it sizes the worker pool but does not cap CPU time. Use --threads to limit parallelism.";
+fn cpu_pct_warning(cpu_pct: Option<usize>, enforced: bool) -> Option<&'static str> {
+    (!enforced && cpu_pct.is_some_and(|pct| pct < 100)).then_some(CPU_PCT_NOT_ENFORCED)
+}
+
 static LIMIT_WARNING: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<usize>) -> R<()> {
     let (count, warning) = resource::init(threads, pin, effective_cpu_cap(cpu_pct))?;
+    let enforced = cfg!(windows) || resource::job_cpu_cap().is_some();
+    let warning = warning.or_else(|| cpu_pct_warning(cpu_pct, enforced));
     CPU_LIMIT.store(count, Ordering::Relaxed);
     MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
     if let Some(msg) = warning {
@@ -708,5 +717,14 @@ mod tests {
         assert_eq!(effective_cpu_cap(None), cfg!(windows).then_some(80));
         assert_eq!(effective_cpu_cap(Some(50)), Some(50));
         assert_eq!(effective_cpu_cap(Some(100)), None);
+    }
+
+    #[test]
+    fn cpu_pct_warns_only_where_it_is_not_enforced() {
+        assert_eq!(cpu_pct_warning(Some(80), false), Some(CPU_PCT_NOT_ENFORCED));
+        // no explicit request, no cap requested, or a cap in force (Windows job, Linux cgroup)
+        assert_eq!(cpu_pct_warning(None, false), None);
+        assert_eq!(cpu_pct_warning(Some(100), false), None);
+        assert_eq!(cpu_pct_warning(Some(80), true), None);
     }
 }

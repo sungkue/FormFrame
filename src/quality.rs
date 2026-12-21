@@ -587,12 +587,6 @@ pub(crate) fn warn_bound_in(j: &J, metric: &str) -> R<Option<f64>> {
     }
 }
 
-/// A metric's rule in the bundled thresholds profile (`profiles/thresholds.json`): `{warn, fail,
-/// direction}` or a bare number; null when the profile has no entry.
-pub(crate) fn bundled_rule(metric: &str) -> J {
-    load_thresholds(&J::Null).map_or(J::Null, |t| t[metric].clone())
-}
-
 /// The bundled `warn` bound of a `score` metric.
 pub(crate) fn warn_bound(metric: &str) -> R<f64> {
     match warn_bound_in(&J::Null, metric)? {

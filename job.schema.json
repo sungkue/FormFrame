@@ -3929,7 +3929,7 @@
       "type": "object"
     },
     "locomotion_report": {
-      "description": "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, limits, slide, reach, qa.",
+      "description": "locomotion measurements on the output poses at the output fps, before any later clip-edit stage. Tables are {cols, rows}; limits, slide and reach have rows only where something happens and are absent without rows. Precision: s 0.01, m 0.001, cm 0.1, deg 0.1; positions model units; accelerations m/s^2. report compact keeps moves, collapse, limits, slide, reach.",
       "properties": {
         "actor": {
           "description": "shot locomotion_report only: the actor label, else its index in actors.",
@@ -3951,6 +3951,11 @@
           "description": "Body plan used: plan, fwd [x, z] and fwd_src (where rig_roles found the forward axis), mass_kg, com_h_m (rest COM above ground), com_resid_cm (largest horizontal posed - planned COM gap), root, head (bone names), spine_n, neck_n, tails [bones per tail], limbs {cols: key, end, contact (contact node), girdle, hip_h_m, len_m, foot (plantigrade|digitigrade), rows}.",
           "type": "object"
         },
+        "collapse": {
+          "$ref": "#/$defs/result_mg_table",
+          "description": "Moves (not act) whose hips dropped more than 0.5 hip heights below rest: the planted IK pulled the body toward the ground. Each row is also listed in metrics.warnings. Columns: i, do, at_s, hip_drop (hip heights), tilt_max_deg.",
+          "type": "object"
+        },
         "derived": {
           "description": "Values the engine derived, under the request's own keys (copy one into the request to override it): gaits.<gait> {speed_mps, stride_m, cadence_hz, duty, phase, swing_h_m, crouch_m}, limits, cycle_clips, style (+ bob_src), follow_through [{bones [first, last], n, hz, zeta}], windup_s / settle_s per action.",
           "type": "object"
@@ -3968,10 +3973,6 @@
         "peaks": {
           "$ref": "#/$defs/result_mg_table",
           "description": "One row per move: peak |COM acceleration| horizontal and vertical (m/s^2, posed COM), planned jerk (m/s^3), body yaw rate and acceleration (deg/s, deg/s^2; rig forward carried by the root), vertical angular momentum about the COM sum m[(r - c) x (v - v_c)]_y + m k^2 w_y and its rate (kg m^2/s, kg m^2/s^2). Columns: i, a_h, a_v, jerk_plan, yaw_dps, yaw_acc_dps2, Lz, dLz.",
-          "type": "object"
-        },
-        "qa": {
-          "description": "Posture verdict, always measured on the output poses with the score bounds of the bundled thresholds profile: {status ok|warn|fail, faults}. faults (only when there is one) {cols: what, status, i, t0, t1, value, bound}: fall = frames where the root tilts past fall_tilt_deg while the hips sit lower than fall_pelvis_drop_ratio of their rest height (value = peak tilt deg; fail), foot_slide_cm = a planted contact's slide past the warn / fail bound (t0 = stance start). A shot also adds a warning per actor that is not ok and makes a requested framing_qa no better (framing_qa.locomotion_qa).",
           "type": "object"
         },
         "reach": {
@@ -23759,7 +23760,7 @@
           "type": "array"
         },
         "locomotion_qa": {
-          "description": "shot only, when an actor's locomotion_report qa is not ok: [{actor, status}]; status is then no better than the worst of them.",
+          "description": "shot only, the actors whose locomotion_report has collapse rows: [{actor, status: fail}]; status is then fail.",
           "items": {
             "type": "object"
           },
@@ -23781,7 +23782,7 @@
           "type": "array"
         },
         "status": {
-          "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa fail; warn: an out_of_frame_spans entry (landmark outside framing_margin) or (shot) a locomotion_qa warn; ok: none.",
+          "description": "fail: a mesh_penetration_spans entry (camera eye within near_clearance of the floor or a bone box), a line_of_action_violations entry with line_of_action_rule, or (shot) a locomotion_qa entry (a locomotion move that collapsed the hips); warn: an out_of_frame_spans entry (landmark outside framing_margin); ok: none.",
           "enum": [
             "ok",
             "warn",
