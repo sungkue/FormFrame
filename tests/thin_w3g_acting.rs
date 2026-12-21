@@ -1091,6 +1091,70 @@ fn walking_away_while_looking_back_keeps_the_held_prop_on_one_shoulder() {
 }
 
 #[test]
+fn a_give_brings_the_receivers_hand_and_the_prop_changes_hands_without_a_jump() {
+    // A hands a charm to B, 1.1 m away, who has no take of their own: B reaches for A's hand so the charm
+    // moves from palm to palm instead of jumping to B's hanging hand at the give.
+    let dir = scene("w3g_give_reach");
+    let mut mesh = SceneGlbBuilder::new();
+    mesh.add_box([0.; 3], [0.06; 3], &PbrMat::new("charm", [0.6; 3], 0., 0.5));
+    fs::write(dir.path().join("charm.glb"), mesh.build()).unwrap();
+    let b = r#"{"label":"B","model":"human.glb","offset":[0,0,1.1],"rot_deg":[0,180,0]}"#;
+    let charm = r#"{"label":"charm","model":"charm.glb"}"#;
+    let v = shot(
+        dir.path(),
+        "handover",
+        &[A, b, charm],
+        4.,
+        r#","script":[
+            {"who":"A","do":"hold","prop":"charm","side":"R","at":0},
+            {"id":"give","who":"A","do":"give","prop":"charm","to":"B","at":0.5}
+        ]"#,
+    );
+    let missed: Vec<&Val> = v
+        .get("adjusted")
+        .as_arr_or_empty()
+        .iter()
+        .filter(|a| a.get("why").as_str() == "target_not_reached")
+        .collect();
+    assert!(missed.is_empty(), "the hands do not meet: {missed:?}");
+    let items = rows(v.get("result").get("acting").get("items"));
+    let recv = items
+        .iter()
+        .find(|r| r["id"].as_str() == "give:receive")
+        .expect("no receiving reach");
+    assert_eq!(recv["who"].as_str(), "B");
+    assert_eq!(recv["verb"].as_str(), "reach");
+    let traj = read(dir.path(), "handover.traj.json");
+    let pos: Vec<[f64; 3]> = traj
+        .get("frames")
+        .as_arr()
+        .iter()
+        .map(|f| {
+            let p = f.get("actors").get("charm").get("pos").as_arr();
+            [p[0].as_f64(), p[1].as_f64(), p[2].as_f64()]
+        })
+        .collect();
+    let worst = pos
+        .windows(2)
+        .map(|w| {
+            ((w[1][0] - w[0][0]).powi(2)
+                + (w[1][1] - w[0][1]).powi(2)
+                + (w[1][2] - w[0][2]).powi(2))
+            .sqrt()
+        })
+        .fold(0., f64::max);
+    // a hand moves well under 0.1 m a frame at 24 fps; the old snap moved the charm ~0.4 m at once
+    assert!(worst < 0.1, "the charm jumps {worst} m in one frame");
+    // B ends up with it: nearer B than A at the end
+    let last = pos.last().unwrap();
+    assert!(
+        last[2] > 0.55,
+        "the charm ends at z {} (B stands at 1.1)",
+        last[2]
+    );
+}
+
+#[test]
 fn trajectory_out_follows_an_approach_and_events_out_lists_its_footfalls() {
     // A walks 2 m toward a point. The actor's placement stays where it was staged; trajectory_out's
     // root follows the walk, and events_out has one footfall per planted step with the foot's position.

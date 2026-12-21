@@ -22290,7 +22290,7 @@ pub const FACET_SHOT_SCRIPT_ITEM: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 title: Some("Actor label of the object taken/given/thrown"),
                 description: Some(
-                    "Actor label of the object taken, given, thrown or held; required by take, give, throw and hold.",
+                    "Actor label of the object taken, given, thrown or held; required by take, give, throw and hold. give: unless the receiver has its own take of the prop, the receiver reaches for the giver's hand (an added reach item <id>:receive, timed to arrive with it) and holds the prop in that hand afterwards.",
                 ),
                 ..SchemaSpec::EMPTY
             },

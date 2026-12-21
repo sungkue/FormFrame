@@ -405,6 +405,8 @@ struct Stage<'a> {
     dry: bool,
     /// `script_tuning.throw_l`: the swing points the plan and the arm share.
     throw_l: [f64; 3],
+    /// `script_tuning.give_l`: where the giving hand stops.
+    give_l: [f64; 2],
 }
 
 impl Stage<'_> {
@@ -568,17 +570,23 @@ impl Script {
             fps,
             dry: j["dry_run"] == J::Bool(true),
             throw_l: verbs::Tuning::parse(&j["script_tuning"])?.throw_l,
+            give_l: verbs::Tuning::parse(&j["script_tuning"])?.give_l,
         };
 
         let entries = parse_entries(list, &stage, &specs)?;
         let pair = find_pair(j, &stage, &entries)?;
         let mut timed: Vec<Vec<Timed>> = Vec::with_capacity(entries.len());
         let mut holding: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut receives: Vec<Option<Timed>> = Vec::with_capacity(entries.len());
         for e in &entries {
             let mut per = Vec::with_capacity(e.who.len());
             for &a in &e.who {
                 per.push(time_one(&mut stage, &entries, e, a, pair, &mut holding)?);
             }
+            receives.push(match (e.verb, per.as_slice()) {
+                (Verb::Give, [give]) => receive(&stage, &entries, e, give, &mut holding)?,
+                _ => None,
+            });
             timed.push(per);
         }
         // An actor the script gives a gaze track cannot also carry `look_at`.
@@ -705,6 +713,22 @@ impl Script {
                         k,
                         launch: t.launch,
                     });
+                    // the receiver's hand arrives with the giver's
+                    if let Some(r) = receives[k].take() {
+                        let r_start = (main_end - r.main).max(0.);
+                        targets[k].push(r.target);
+                        items[k].push(Item {
+                            id: format!("{}:receive", e.id),
+                            who: r.who,
+                            verb: Verb::Reach,
+                            start: r_start,
+                            main_end: r_start + r.main,
+                            prop: None,
+                            spec: r.spec,
+                            k,
+                            launch: None,
+                        });
+                    }
                 }
             }
             if still.len() == pending.len() {
@@ -1274,6 +1298,107 @@ fn time_one(
         launch,
         target: to,
     })
+}
+
+/// The receiver's half of a `give` (`<id>:receive`, a reach): without its own `take` of the prop,
+/// the receiver reaches for the giver's hand (the character contacts put the palms together),
+/// timed from the staged poses to arrive with it at the give's main-phase end, so the prop changes
+/// hands where both hands are instead of jumping to a hand that never came.
+/// The receiving side is the bone the give names, else the side facing the giver's hand; later
+/// items of the receiver default to that hand. None when there is nobody to receive or no arm.
+fn receive(
+    stage: &Stage,
+    entries: &[Entry],
+    e: &Entry,
+    give: &Timed,
+    holding: &mut BTreeMap<(usize, usize), usize>,
+) -> R<Option<Timed>> {
+    let (r, bone) = match give.target {
+        Some(To::Actor(r)) => (r, None),
+        Some(To::Bone(r, b)) => (r, Some(b)),
+        _ => return Ok(None),
+    };
+    let taken = |x: &Entry| x.verb == Verb::Take && x.prop == e.prop && x.who.contains(&r);
+    if r == give.who || entries.iter().any(taken) {
+        return Ok(None);
+    }
+    let gs = match give.spec["side"].s() {
+        Ok("L") => 0,
+        Ok("R") => 1,
+        _ => return Ok(None),
+    };
+    let (g, me) = (stage.pose(give.who), stage.pose(r));
+    let Some([.., g_hand]) = g.arm(gs) else {
+        return Ok(None);
+    };
+    // where the giving hand stops (verbs Hand::Give, staged poses): toward the bone it names, else
+    // the receiver's head (eye midpoint), as the give's aim reads its `to`
+    let to = target_point(give.target.unwrap_or(To::Actor(r)), Aim::Head, &|i| {
+        stage.pose(i)
+    });
+    let sh = g.shoulder(gs);
+    let [share, most] = stage.give_l;
+    let dir = (to - sh).unit();
+    let wrist = sh + dir * ((to - sh).len() * share).min(most * g.reach(gs));
+    let hand_len = |p: &Pose, s: usize| (p.arm_len(s) - p.reach(s)).max(0.);
+    let side = bone
+        .and_then(|b| (0..2).find(|&s| me.arm(s).is_some_and(|[.., h]| h == b)))
+        .unwrap_or_else(|| usize::from((wrist - me.chest()).dot(me.facing()[1]) >= 0.));
+    if me.arm(side).is_none() {
+        return Ok(None);
+    }
+    // palm on palm (each palm about half a hand past its wrist): where the reach is timed to go
+    let meet = wrist + dir * (0.5 * (hand_len(&g, gs) + hand_len(&me, side)));
+    let effort = give.spec["effort"].f()?;
+    let (rsh, reach) = (me.shoulder(side), me.reach(side));
+    let goal = rsh + (meet - rsh).unit() * (meet - rsh).len().min(reach);
+    let d = (goal - (rsh - V::Y * reach)).len();
+    let arm_l = me.limb(Drive::Arm, Some(side));
+    let p = phases(
+        1.875 * d / (0.8 + 1.6 * effort),
+        arm_l,
+        arm_l,
+        effort,
+        effort,
+        1.,
+        true,
+    );
+    if let Some(prop) = e.prop {
+        holding.insert((r, prop), side);
+    }
+    let mut spec = obj([
+        ("who", st(&stage.labels[r])),
+        ("do", st("reach")),
+        (
+            "to",
+            st(&format!(
+                "{}:hand.{}",
+                stage.labels[give.who],
+                side_name(gs)
+            )),
+        ),
+        ("side", st(side_name(side))),
+        ("effort", J::Num(effort)),
+        ("receives", st(&e.id)),
+    ]);
+    spec["limb_m"] = J::Num(arm_l);
+    spec["timing"] = obj([
+        ("antic_s", J::Num(p.antic_s)),
+        ("act_s", J::Num(p.act_s)),
+        ("hold_s", J::Num(0.)),
+        ("settle_s", J::Num(p.settle_s)),
+    ]);
+    Ok(Some(Timed {
+        who: r,
+        spec,
+        main: p.antic_s + p.act_s,
+        marks: Vec::new(),
+        delay: 0.,
+        walk: None,
+        contact: None,
+        launch: None,
+        target: Some(To::Bone(give.who, g_hand)),
+    }))
 }
 
 fn unresolved<T>(entries: &[Entry], still: &[usize], defined: &BTreeMap<String, f64>) -> R<T> {
