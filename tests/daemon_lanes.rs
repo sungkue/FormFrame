@@ -176,6 +176,34 @@ fn frames_of(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     files
 }
 
+/// Frames of the short sequence that times one heavy frame.
+const PROBE_FRAMES: usize = 60;
+/// How many times the window a light-request bound needs the heavy sequence runs for.
+const LENGTH_MARGIN: f64 = 3.;
+/// Upper limit of the heavy sequence, so a slow machine cannot make the test run for hours.
+const MAX_FRAMES: usize = 6000;
+
+/// Length of the heavy sequence: the base length of the lane, or longer when the four light
+/// requests (`light_s` each, measured alone) and the bound's margin would not fit
+/// `LENGTH_MARGIN` times in half the sequence at `frame_s` per frame.
+fn sequence_frames(on: &str, light_s: f64, frame_s: f64) -> usize {
+    let base = if on == "cpu" { 720 } else { 360 };
+    // the final check: walls + 2 frames + 0.5 s < sequence / 2
+    let window = 2. * (4. * light_s + 0.5) + 4. * frame_s;
+    let need = (LENGTH_MARGIN * window / frame_s.max(1e-4)).ceil() as usize;
+    need.clamp(base, MAX_FRAMES)
+}
+
+#[test]
+fn the_heavy_sequence_grows_on_fast_machines_and_keeps_its_base_length_on_slow_ones() {
+    // the Windows runner that failed: 720 frames in 4.16 s; lights about 0.3 s each
+    let fast = sequence_frames("cpu", 0.3, 4.16 / 720.);
+    assert!(fast as f64 * 4.16 / 720. >= 3. * (2. * 1.7), "{fast}");
+    assert_eq!(sequence_frames("cpu", 0.05, 0.05), 720);
+    assert_eq!(sequence_frames("gpu", 0.05, 0.05), 360);
+    assert_eq!(sequence_frames("cpu", 5., 1e-6), MAX_FRAMES);
+}
+
 /// Renders a sequence alone, then again while three stills and a dry run arrive; skips when the
 /// stills do not render on `on` under `FORMFRAME_RENDERER=renderer`.
 fn lights_beside_heavy(
@@ -203,8 +231,23 @@ fn lights_beside_heavy(
         eprintln!("Skipping {on} lanes (no {on} renderer active)");
         return;
     }
-    // On fast CPU runners 360 frames can end before the light requests have a measurable window.
-    let frames = if on == "cpu" { 720 } else { 360 };
+    // The sequence must outlast the light requests several times over, or the bound below cannot
+    // tell lanes from none. Its length comes from this machine's speed: a warm still and a short
+    // sequence time one light request and one frame, and the sequence then runs for at least
+    // LENGTH_MARGIN times the window the bound needs (fixed lengths ended too early on fast
+    // runners: 720 frames took 4.2 s on a Windows runner).
+    let warm = daemon.submit(&still(98));
+    assert_eq!(warm.get("error"), &Val::Null, "{warm:?}");
+    let light_s = metric(&warm, "wall_s");
+    let probe = daemon.submit(&sequence(
+        &model,
+        &work.path().join("probe"),
+        heavy_size,
+        PROBE_FRAMES,
+    ));
+    assert_eq!(probe.get("error"), &Val::Null, "{probe:?}");
+    let probe_frame_s = metric(&probe, "wall_s") / PROBE_FRAMES as f64;
+    let frames = sequence_frames(on, light_s, probe_frame_s);
     let alone = daemon.submit(&sequence(
         &model,
         &work.path().join("alone"),
