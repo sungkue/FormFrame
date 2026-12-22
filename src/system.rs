@@ -190,15 +190,17 @@ pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<us
 /// One meter's `adjusted` rows, shared with the helper threads `worker_context` starts.
 type Adjusted = Arc<Mutex<Vec<J>>>;
 
-thread_local! {static INHERITED:RefCell<Option<(ChildMeters, Adjusted)>>=const{RefCell::new(None)};}
-pub struct WorkerContext(Option<Arc<JobContext>>, Option<(ChildMeters, Adjusted)>);
+/// The parts of a job's meter that its helper threads write to: children, `adjusted` rows, GPU use.
+type Shared = (ChildMeters, Adjusted, Arc<AtomicBool>);
+thread_local! {static INHERITED:RefCell<Option<Shared>>=const{RefCell::new(None)};}
+pub struct WorkerContext(Option<Arc<JobContext>>, Option<Shared>);
 pub fn worker_context() -> WorkerContext {
     WorkerContext(
         context(),
         M.with(|m| {
             m.borrow()
                 .as_ref()
-                .map(|m| (m.children.clone(), m.adjusted.clone()))
+                .map(|m| (m.children.clone(), m.adjusted.clone(), m.gpu_active.clone()))
         })
         .or_else(|| INHERITED.with(|v| v.borrow().clone())),
     )
@@ -264,7 +266,7 @@ struct Meter {
     peak: f64,
     peak_window_s: f64,
     gpu: bool,
-    gpu_active: bool,
+    gpu_active: Arc<AtomicBool>,
     cache_events: std::collections::BTreeMap<&'static str, usize>,
     stages: std::collections::BTreeMap<&'static str, f64>,
 }
@@ -295,12 +297,14 @@ pub fn cache_event(name: &'static str) {
         }
     });
 }
+/// The job uses the GPU. Recorded from its own thread and, like `adjusted`, from its helper threads.
 pub fn mark_gpu_active() {
-    M.with(|v| {
-        if let Some(meter) = v.borrow_mut().as_mut() {
-            meter.gpu_active = true;
-        }
-    });
+    let flag = M
+        .with(|v| v.borrow().as_ref().map(|m| m.gpu_active.clone()))
+        .or_else(|| INHERITED.with(|v| v.borrow().as_ref().map(|i| i.2.clone())));
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 pub fn png_times(write_worker_s: f64, publish_s: f64) {
     M.with(|v| {
@@ -403,7 +407,7 @@ fn begin_with_warning(full: bool, warning: Option<&str>) {
             peak: 0.,
             peak_window_s: 0.,
             gpu: full,
-            gpu_active: false,
+            gpu_active: Default::default(),
             cache_events: Default::default(),
             stages: Default::default(),
         })
@@ -456,7 +460,8 @@ fn sample(m: &mut Meter, last: bool) {
         return;
     }
     record_cpu(m, resource::total_cpu(&m.children), Instant::now());
-    resource::sample(&mut m.peaks, &m.children, m.gpu, m.gpu_active);
+    let gpu_active = m.gpu_active.load(Ordering::Relaxed);
+    resource::sample(&mut m.peaks, &m.children, m.gpu, gpu_active);
 }
 pub fn tick() -> R<()> {
     check_canceled()?;
@@ -475,12 +480,22 @@ pub fn stage<T>(run: impl FnOnce() -> R<T>) -> (R<T>, J) {
     begin(true);
     let r = run();
     let rows = take_adjusted();
+    let used_gpu = M.with(|v| {
+        let meter = v.borrow();
+        meter
+            .as_ref()
+            .is_some_and(|m| m.gpu_active.load(Ordering::Relaxed))
+    });
     let metrics = end();
     match &previous {
         Some(outer) => add_rows(&mut outer.adjusted.lock().unwrap(), rows),
         None => STAGED.set(rows),
     }
     M.with(|v| *v.borrow_mut() = previous);
+    // the request around the stage used the GPU too: a batch must not report 0 for its steps
+    if used_gpu {
+        mark_gpu_active();
+    }
     (r, metrics)
 }
 pub fn end() -> J {
@@ -722,6 +737,41 @@ mod tests {
         ] {
             resource::sample(&mut peaks, &children, gpu, active);
             assert_eq!(peaks.gpu_peak.reply(), want, "gpu {gpu}, active {active}");
+        }
+    }
+
+    /// A batch runs its steps as stages, some on step threads. Its own reply is unknown when one of
+    /// them used the GPU and 0 when none did.
+    #[cfg(unix)]
+    #[test]
+    fn a_stage_that_uses_the_gpu_leaves_the_request_around_it_unmeasured() {
+        let step = |gpu: bool| {
+            let (r, metrics) = stage(|| {
+                if gpu {
+                    mark_gpu_active();
+                }
+                Ok(())
+            });
+            r.unwrap();
+            metrics["gpu_dedicated_sample_peak_bytes"].clone()
+        };
+        for on_a_thread in [false, true] {
+            for (gpu, want) in [(false, num(0)), (true, J::Null)] {
+                begin(true);
+                if on_a_thread {
+                    let ctx = worker_context();
+                    std::thread::scope(|s| {
+                        let reply = s.spawn(move || ctx.run(|| step(gpu))).join().unwrap();
+                        assert_eq!(reply, want);
+                    });
+                } else {
+                    assert_eq!(step(gpu), want);
+                }
+                // a later step without the GPU does not turn unknown back into 0
+                assert_eq!(step(false), num(0));
+                let reply = end()["gpu_dedicated_sample_peak_bytes"].clone();
+                assert_eq!(reply, want, "gpu {gpu}, thread {on_a_thread}");
+            }
         }
     }
 

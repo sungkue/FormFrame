@@ -57,10 +57,12 @@ pub(super) fn bake(
     let ctx = crate::system::context();
     let cfg = cfg.clone();
     let _lease = crate::gpu::try_lease_gpu().ok_or("GPU busy")?;
-    crate::system::mark_gpu_active();
-    crate::gpu::with_compute(move |gl| {
+    // a machine without a GPU ends here, and the bake then runs on the CPU
+    let baked = crate::gpu::with_compute(move |gl| {
         crate::system::with_context(ctx, || integrate(gl, cfg, key, budget))
-    })?
+    })?;
+    crate::system::mark_gpu_active();
+    baked
 }
 
 fn integrate(

@@ -2190,6 +2190,40 @@ mod tests {
         ));
     }
 
+    /// `renderer: auto` tries the compute solver first. Without a GPU the bake runs on the CPU, so
+    /// the job used none: 0, not the unknown of a GPU without a memory counter.
+    #[cfg(unix)]
+    #[test]
+    fn volumetric_bake_without_a_gpu_reports_no_gpu_use() -> R<()> {
+        let j = crate::json::parse(
+            br#"{"vfx_fluid_2d":[{"vel_n":17,"gas_n":33,"volumetric":true,"vents":[{"from":[0,0.3,0],"to":[1,0.3,0],"t0":0,"t1":0.1}]}]}"#,
+        )?;
+        let mut cfg = FluidSystem::parse(&j, &|_, _| Ok(None))?.remove(0);
+        cfg.compute_allowed = true;
+        let clock = Clock::new(&J::Null)?;
+        crate::system::begin(true);
+        let result = FluidSystem::simulate(
+            vec![cfg],
+            0,
+            1,
+            30.,
+            &clock,
+            &mut (64 << 20),
+            |_, _, _, _| V::default(),
+            None,
+        );
+        let metrics = crate::system::end();
+        result?;
+        let peak = &metrics["gpu_dedicated_sample_peak_bytes"];
+        if crate::gpu::probe().is_err() {
+            assert_eq!(metrics["cache_events"]["fluid_compute_fallback"], num(1));
+            assert_eq!(peak, &num(0), "{}", metrics.dump());
+        } else if metrics["cache_events"]["fluid_compute"] != J::Null {
+            assert_eq!(peak, &J::Null, "{}", metrics.dump());
+        }
+        Ok(())
+    }
+
     #[test]
     fn fluid_resume_matches_full_grid_for_attached_motion_and_late_edits() -> R<()> {
         check_resume(false)?;
