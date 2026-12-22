@@ -48,7 +48,6 @@ pub struct BackendCaps {
     pub supports_combustion: bool,
     pub supports_screen_shaders: bool,
     pub supports_point_light_glow: bool,
-    pub static_scene_only: bool,
     pub max_local_lights: Option<usize>,
     pub max_shadow_layers: Option<usize>,
 }
@@ -65,7 +64,6 @@ pub const CPU_CAPS: BackendCaps = BackendCaps {
     supports_combustion: false,
     supports_screen_shaders: false,
     supports_point_light_glow: false,
-    static_scene_only: false,
     max_local_lights: None,
     max_shadow_layers: None,
 };
@@ -82,7 +80,6 @@ pub const OPENGL_CAPS: BackendCaps = BackendCaps {
     supports_combustion: true,
     supports_screen_shaders: true,
     supports_point_light_glow: true,
-    static_scene_only: false,
     max_local_lights: Some(MAX_LOCAL_LIGHTS),
     max_shadow_layers: Some(MAX_SHADOW_LAYERS),
 };
@@ -100,7 +97,6 @@ pub const PATH_HDR_CAPS: BackendCaps = BackendCaps {
     supports_combustion: false,
     supports_screen_shaders: false,
     supports_point_light_glow: false,
-    static_scene_only: true,
     max_local_lights: Some(0),
     max_shadow_layers: Some(0),
 };
@@ -357,7 +353,6 @@ mod tests {
         assert_eq!(gl.max_shadow_layers, Some(MAX_SHADOW_LAYERS));
 
         let path = path_id.caps();
-        assert!(path.static_scene_only);
         assert!(path.supports_hdri);
         assert_eq!(path.max_local_lights, Some(0));
         assert_eq!(path.max_shadow_layers, Some(0));
