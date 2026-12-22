@@ -474,7 +474,8 @@ fn templates_and_domain_guidance_do_not_prescribe_checks() {
 /// The guide is all that an agent without a checkout has, so its first jobs and template names must work.
 #[test]
 fn the_guide_start_works_in_an_empty_folder() {
-    let guide = include_str!("../docs/GUIDE.md");
+    // a Windows checkout has CRLF line ends
+    let guide = include_str!("../docs/GUIDE.md").replace("\r\n", "\n");
     let dir = std::env::temp_dir().join(format!("formframe_guide_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -86,7 +86,7 @@ fn body(topic: &Topic) -> String {
     let mut text = section(topic.doc, topic.heading)
         .unwrap_or_default()
         .trim_end()
-        .to_owned();
+        .replace("\r\n", "\n");
     for t in TOPICS {
         let to = format!(": formframe guide {}]", t.key);
         text = text.replace(&format!("]({})", t.link), &to);
