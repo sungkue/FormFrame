@@ -120,9 +120,9 @@ After a render the same table adds pixel measurements: `cov` is the subject's sh
 
 When the user asks for a photoreal render, handle setup yourself. Do not ask them to identify their hardware, choose a backend, run build commands or select presets. Static or clip-animated GLB scenes and camera motion are supported.
 
-Photoreal needs Windows with NVIDIA RTX or a Mac with Apple Silicon. It is not available on Linux: tell the user and offer a normal render (`--photoreal off`).
-
 ### Fast path
+
+Photoreal needs Windows with NVIDIA RTX or a Mac with Apple Silicon. It is not available on Linux: tell the user and offer a normal render (`--photoreal off`).
 
 1. Run `formframe path --runtime` once. In a Windows checkout try `.\bin\formframe.exe` if the command is missing. Use the same executable for both calls below. Avoid scanning build trees or inspecting the same model twice.
 2. Save `{"model":"scene.glb"}` as shot.json. For a night request use `{"model":"scene.glb","lighting":"night"}`. Omit camera, ev and path_materials initially. Use descriptive material names on the actual light surfaces. An adjacent env.hdr supplies the environment.

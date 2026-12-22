@@ -245,4 +245,13 @@ fn photoreal_docs_name_the_supported_systems() {
             "{rel}: photoreal has no CPU fallback"
         );
     }
+    // `formframe guide TOPIC` prints one section, so each of the two has to say it itself
+    for topic in ["photoreal", "photoreal-setup"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_formframe"))
+            .args(["guide", topic])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("Linux"), "guide {topic}: {text}");
+    }
 }
