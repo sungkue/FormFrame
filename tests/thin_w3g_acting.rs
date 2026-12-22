@@ -1035,3 +1035,41 @@ fn contact_scope_reports_disabled_and_ignored_actors_without_failing() {
             .any(|n| n.as_str() == "Blanket_Top")
     );
 }
+
+#[test]
+fn bake_out_keeps_the_approach_and_the_placement_in_a_glb_clip() {
+    let dir = scene("w3g_bake_out");
+    let a = r#"{"label":"A","model":"human.glb","offset":[1,0,0]}"#;
+    let v = shot(
+        dir.path(),
+        "bake",
+        &[a],
+        3.,
+        r#","script":[{"who":"A","do":"approach","to":[1,0,3.5],"stop":1,"at":0.2}],
+          "bake_out":{"A":"a_shot.glb"}"#,
+    );
+    let baked = rows(v.get("result").get("bake_out"));
+    assert_eq!(baked[0]["actor"].as_str(), "A");
+    assert_eq!(baked[0]["clip"].as_str(), "shot");
+    assert_eq!(baked[0]["frames"].as_f64(), 3. * FPS + 1.);
+    let m = formframe::Model::load(&dir.path().join("a_shot.glb")).unwrap();
+    let clip = m.clip("shot").unwrap();
+    let centre = |t: f64| {
+        let w = clip.world(&m, t);
+        let n = w.len() as f64;
+        let s = w
+            .iter()
+            .fold([0.; 3], |s, x| [s[0] + x.1.0, s[1] + x.1.1, s[2] + x.1.2]);
+        [s[0] / n, s[1] / n, s[2] / n]
+    };
+    let (c0, c1) = (centre(0.), centre(3.));
+    // the actor offset is in the clip: the body starts around x = 1
+    near(c0[0], 1., 0.3, "baked start x");
+    // the approach is in the clip: the body walks to 1 m short of z = 3.5 (pelvis from about 0)
+    let moved = c1[2] - c0[2];
+    assert!(
+        (2.0..=3.0).contains(&moved),
+        "baked travel along z: {moved} m"
+    );
+    near(c1[0], 1., 0.3, "baked end x");
+}

@@ -1527,12 +1527,28 @@ pub fn export_animation(
 pub(crate) fn export_animation_timed(
     m: &Model,
     clip: &str,
-    (fps, times): (f64, Option<&[f32]>),
+    timing: (f64, Option<&[f32]>),
     poses: &[Vec<Tr>],
     cubic: bool,
     dst: &Path,
     options: AnimationOptions<'_>,
 ) -> R<(usize, usize)> {
+    let (before, after, f) = export_animation_staged(m, clip, timing, poses, cubic, dst, options)?;
+    f.finish()?;
+    Ok((before, after))
+}
+
+/// `export_animation_timed` without publishing: the verified GLB stays at the returned output's
+/// staging path until the caller finishes it (dropping it removes the file).
+pub(crate) fn export_animation_staged(
+    m: &Model,
+    clip: &str,
+    (fps, times): (f64, Option<&[f32]>),
+    poses: &[Vec<Tr>],
+    cubic: bool,
+    dst: &Path,
+    options: AnimationOptions<'_>,
+) -> R<(usize, usize, crate::Output)> {
     validate_pose_integrity(m, poses)?;
     let AnimationOptions {
         qa,
@@ -1821,8 +1837,7 @@ pub(crate) fn export_animation_timed(
         }
         crate::tick()?
     }
-    f.finish()?;
-    Ok((before, after))
+    Ok((before, after, f))
 }
 
 fn write_glb_inner(mut doc: J, bin: &[u8], extra: &[u8], mut f: crate::Output) -> R<crate::Output> {

@@ -414,6 +414,67 @@ impl World {
             world_result["state_out"] = st(&file.path.to_string_lossy());
             world_outputs.push(file.into_sealed());
         }
+        if let Ok(bake) = j["bake_out"].obj() {
+            let clip = "shot";
+            let mut rows = vec![];
+            for (label, path) in bake {
+                let Some(ai) = labels.iter().position(|l| l == label) else {
+                    return crate::fail(&format!(
+                        "bake_out.{label}: no actor has that label; labels: {}",
+                        labels.join(", ")
+                    ));
+                };
+                let a = &actors[ai];
+                if a.sequence.is_some() {
+                    return crate::fail(&format!(
+                        "bake_out.{label}: a mesh_sequence actor has no joints to bake"
+                    ));
+                }
+                let path = path.s().map_err(|e| format!("bake_out.{label}: {e}"))?;
+                let m = a.model.as_ref();
+                // the pose the renderer draws, its placement folded into the top-level nodes
+                let poses: Vec<Vec<crate::math::Tr>> = (start..=end)
+                    .map(|f| {
+                        let (w, place) = super::actor_pose_at(a, f, start, fps, clock);
+                        let mut local = crate::acting::verbs::locals(m, &w);
+                        for (i, tr) in local.iter_mut().enumerate() {
+                            if m.parent[i].is_none() {
+                                *tr = place.mul(w[i]).decomp();
+                            }
+                        }
+                        local
+                    })
+                    .collect();
+                let (_, keys, file) = crate::model::export_animation_staged(
+                    m,
+                    clip,
+                    (fps, None),
+                    &poses,
+                    false,
+                    Path::new(path),
+                    crate::model::AnimationOptions {
+                        keep_static_bones: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| format!("bake_out.{label}: {e}"))?;
+                rows.push(arr([
+                    st(label),
+                    st(path),
+                    st(clip),
+                    num(poses.len()),
+                    num(keys),
+                ]));
+                world_outputs.push(file.seal()?);
+            }
+            world_result["bake_out"] = obj([
+                (
+                    "cols",
+                    arr(["actor", "glb", "clip", "frames", "keys"].map(st)),
+                ),
+                ("rows", arr(rows)),
+            ]);
+        }
         Ok(WorldOutputs {
             result: world_result,
             files: world_outputs,

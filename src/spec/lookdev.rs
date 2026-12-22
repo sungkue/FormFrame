@@ -160,6 +160,21 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "bake_out",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Actor label -> new GLB path: the model with a clip named shot of the rendered pose on every output frame, placement folded into its top-level nodes. Not with --dry-run. result.bake_out lists actor, glb, clip, frames and keys.",
+                ),
+                additional_properties: AddlProps::Schema(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    min_length: Some(1),
+                    ..SchemaSpec::EMPTY
+                }),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "beats",
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
@@ -18655,6 +18670,16 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
                     "Uncovered pixels: extension:<shot field> (e.g. cosmos), atmosphere (physical sky), background:<transparent|vacuum|color|gradient|sky|image>, or default (grey gradient). See film_background.",
+                ),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "bake_out",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Baked clips: cols actor, glb, clip, frames (poses keyed), keys (keyframes written).",
                 ),
                 ..SchemaSpec::EMPTY
             },
