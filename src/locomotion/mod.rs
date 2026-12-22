@@ -127,6 +127,26 @@ pub(crate) struct LocoBody {
     pub hind_share: f64,
     pub mass: crate::dynamics::mass::MassModel,
 }
+/// Room a biped's feet keep from each other, as a fraction of their rest spacing.
+const FOOT_ROOM: f64 = 0.9;
+impl LocoBody {
+    /// The side of the other foot biped limb `i` belongs on (+1 = body right), how far to that side
+    /// it stays, and how far fore and aft of the other foot the two can meet. The joints of a foot
+    /// span about half of its shoe, so the last is twice their length plus half the rest spacing.
+    fn foot_room(&self, i: usize) -> Option<(f64, f64, f64)> {
+        if self.kind != BodyKind::Biped || self.limbs.len() != 2 {
+            return None;
+        }
+        let (l, o) = (&self.limbs[i], &self.limbs[1 - i]);
+        let own = l.neutral[0] - o.neutral[0];
+        let joints = (l.contact - l.heel).dot(self.forward).abs();
+        Some((
+            own.signum(),
+            FOOT_ROOM * own.abs(),
+            2.2 * joints + 0.5 * own.abs(),
+        ))
+    }
+}
 pub(crate) struct Cycle {
     pub clip: String,
     pub period: f64,
@@ -195,7 +215,7 @@ pub(crate) struct Built {
 
 /// `tuning` keys and the values used when the request leaves them out (w3p§2.3.8, two-element keys
 /// are [quadruped, biped] / [yaw, pitch]).
-const TUNING: [(&str, &[f64]); 37] = [
+const TUNING: [(&str, &[f64]); 38] = [
     ("support_frac", &[0.25]),
     ("plantigrade_frac", &[0.12]),
     ("stand_speed_frac", &[0.05]),
@@ -222,6 +242,7 @@ const TUNING: [(&str, &[f64]); 37] = [
     ("settle_t", &[3.]),
     ("settle_zeta", &[0.4]),
     ("settle_w", &[1.2]),
+    ("lunge_depth", &[0.28]),
     ("lunge_max", &[0.6]),
     ("lunge_max_biped", &[1.2]),
     ("tail_tone", &[1.8]),

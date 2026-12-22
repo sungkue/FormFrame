@@ -584,13 +584,51 @@ enum Goal {
     Move(V),
 }
 
+/// The farthest a girdle is lowered for a foot, in hip heights: a foot that needs more is out of
+/// reach, and the `reach` and `slide` tables report it.
+const MAX_LOWER: f64 = 0.27;
+/// The lowest a foot may pull a hip in all, below its rest height, in hip heights.
+const MAX_DEPTH: f64 = 0.42;
+/// The farthest a swing goes round the other foot, in rooms the feet keep (`LocoBody::foot_room`):
+/// a turn within a foot's length crosses the legs however the foot swings.
+const MAX_DETOUR: f64 = 3.;
+
+/// How much of its shortfall a swinging foot may ask of the girdle at swing fraction `u`: all of it
+/// at liftoff and touchdown, where the planted foot asks for the same, none in the air between.
+fn swing_hold(u: f64) -> f64 {
+    let ramp = |x: f64| mj(x.clamp(0., 1.));
+    (1. - ramp(u / 0.5)).max(ramp((u - 0.6) / 0.4))
+}
+
+/// How far a hip `off` away from its goal has to sink for a leg of length `len` to reach it, at
+/// most `max`. A goal farther aside than the leg is long is not reached from any height, so the
+/// lowering fades out beyond that.
+fn sink(off: V, len: f64, max: f64) -> f64 {
+    let flat = off.0.hypot(off.2);
+    if flat < len {
+        (-off.1 - (len * len - flat * flat).sqrt()).min(max)
+    } else {
+        (-off.1).clamp(0., max) * (1. - mj(((flat / len - 1.) / 0.3).clamp(0., 1.)))
+    }
+}
+
 /// Two-bone IK of every limb with a goal; a girdle whose limbs fall short is lowered until the
-/// farthest goal is within reach, plus `drop`, and its limbs solved once more (2.3.5 step 6, reach).
-fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V], drop: f64) {
+/// farthest goal is within reach (`sink`, times the limb's `hold`), plus `drop`, and its limbs
+/// solved once more (2.3.5 step 6, reach).
+#[allow(clippy::too_many_arguments)]
+fn plant(
+    m: &Model,
+    body: &LocoBody,
+    pose: &mut [Tr],
+    goals: &[Goal],
+    poles: &[V],
+    hold: &[f64],
+    drop: f64,
+) {
     for retry in [false, true] {
         let w = m.world(pose);
         let mut short = [0f64; 2];
-        for ((l, g), &pole) in body.limbs.iter().zip(goals).zip(poles) {
+        for (((l, g), &pole), &hold) in body.limbs.iter().zip(goals).zip(poles).zip(hold) {
             let end = l.bones[2];
             let goal = match *g {
                 Goal::Free => continue,
@@ -608,29 +646,67 @@ fn plant(m: &Model, body: &LocoBody, pose: &mut [Tr], goals: &[Goal], poles: &[V
             let deficit = ik(m, pose, l.bones, goal, pole, true);
             if deficit > 1e-9 {
                 // Lowering by the 3D deficit leaves a goal off to the side short: drop the hip until
-                // the goal sits at the chain's full length (a fold-limit miss asks for no drop; a goal
-                // farther aside than the chain keeps the deficit drop).
+                // the goal sits at the chain's full length (a fold-limit miss asks for no drop).
                 let [a, b, c] = l.bones;
                 let len = (w[b].1 - w[a].1).len() + (w[c].1 - w[b].1).len();
-                let off = goal - w[a].1;
-                let flat2 = off.0 * off.0 + off.2 * off.2;
-                let need = if flat2 < len * len {
-                    -off.1 - (len * len - flat2).sqrt()
-                } else {
-                    deficit
-                };
-                short[gi] = short[gi].max(need);
+                let above = w[a].1.1 - (body.ground_y + (1. - MAX_DEPTH) * l.hip_h);
+                let most = above.clamp(0., MAX_LOWER * l.hip_h);
+                let need = sink(goal - w[a].1, len, most);
+                short[gi] = short[gi].max(need * hold);
             }
         }
         if retry || short.iter().all(|&d| d <= 1e-9) {
             return;
         }
+        // Both shortfalls were measured on this pose. The chest hangs from the pelvis and has
+        // already come down with it, so it is lowered only by what is still missing.
         for (gi, d) in short.into_iter().enumerate().filter(|(_, d)| *d > 1e-9) {
             let b = body.girdle_bones[gi].unwrap_or(body.root);
-            let w = m.world(pose);
-            set_world(m, pose, &w, b, w[b].1 - V::Y * (d + drop), w[b].decomp().q);
+            let at = m.world(pose);
+            let y = at[b].1.1.min(w[b].1.1 - (d + drop));
+            set_world(
+                m,
+                pose,
+                &at,
+                b,
+                V(at[b].1.0, y, at[b].1.2),
+                at[b].decomp().q,
+            );
         }
     }
+}
+
+/// Largest sideways offset (at mid-swing) that takes limb `li`'s swing from stance `a` to `b` round
+/// the other foot of a biped, where the straight line would pass through or across it; zero when it
+/// is clear.
+fn detour(
+    body: &LocoBody,
+    li: usize,
+    (a, b): (&Stance, &Stance),
+    others: &[Stance],
+    yaw0: f64,
+) -> V {
+    let Some((side, need, len)) = body.foot_room(li) else {
+        return V::default();
+    };
+    let (mut push, mut out) = (0f64, V::default());
+    for j in 1..20 {
+        let u = j as f64 / 20.;
+        let t = a.lo + u * (b.start - a.lo);
+        let Some(o) = others.iter().rfind(|o| o.start <= t).filter(|o| t <= o.lo) else {
+            continue;
+        };
+        let q = axis(V::Y, (o.yaw - yaw0).to_degrees());
+        let right = q.rot(body.lateral) * side;
+        let d = a.at.lerp(b.at, mj(u)) - o.at;
+        if d.dot(q.rot(body.forward)).abs() < len {
+            let miss = (need - d.dot(right)) / (PI * u).sin().max(0.3);
+            if miss > push {
+                (push, out) = (miss, right);
+            }
+        }
+    }
+    out * push.min(MAX_DETOUR * need)
 }
 
 type PosesAndContacts = (Vec<Vec<Tr>>, Vec<Vec<bool>>);
@@ -848,6 +924,16 @@ pub(crate) fn synthesize(
         .map(|l| (rest[l.bones[2]].1, rest[l.bones[2]].decomp().q))
         .collect();
     let drop = 0.002 / mpu;
+    // How far aside each limb's swing after stance i goes round the other foot.
+    let detours: Vec<Vec<V>> = (0..body.limbs.len())
+        .map(|li| {
+            let v = &stances[li];
+            let others = stances.get(1 - li.min(1)).map_or(&[][..], |o| &o[..]);
+            v.windows(2)
+                .map(|ab| detour(body, li, (&ab[0], &ab[1]), others, yaw0))
+                .collect()
+        })
+        .collect();
 
     // Pass 2: plant, then match the planned COM (not in `act` moves, whose clip owns the body).
     let mut poses = Vec::with_capacity(n);
@@ -859,6 +945,7 @@ pub(crate) fn synthesize(
         let free_swing = act_move || matches!(srcs[f], Src::Act(_));
         let mut goals = Vec::with_capacity(body.limbs.len());
         let mut on = Vec::with_capacity(body.limbs.len());
+        let mut hold = vec![1.; body.limbs.len()];
         for (li, ((l, v), &(end_rest, end_q))) in
             body.limbs.iter().zip(&stances).zip(&ends).enumerate()
         {
@@ -879,18 +966,20 @@ pub(crate) fn synthesize(
                         let (c0, ..) = foot_at(l, body.lateral, end_rest, a.at, a.yaw - yaw0, r0);
                         let (c1, ..) = foot_at(l, body.lateral, end_rest, b.at, b.yaw - yaw0, r1);
                         let u = ((s.t - a.lo) / (b.start - a.lo).max(1e-9)).clamp(0., 1.);
+                        hold[li] = swing_hold(u);
+                        let round = detours[li][i] * (PI * u).sin();
                         if is_cycle(srcs[f]) {
                             let (c_lo, c_td) = (
                                 base_pts[frame_of(a.lo)][li].0,
                                 base_pts[frame_of(b.start)][li].0,
                             );
-                            Goal::Move(base_pts[f][li].1 + (c0 - c_lo).lerp(c1 - c_td, u))
+                            Goal::Move(base_pts[f][li].1 + (c0 - c_lo).lerp(c1 - c_td, u) + round)
                         } else {
                             let e = mj(u);
                             let yaw = a.yaw - yaw0 + wrap(b.yaw - a.yaw) * e;
                             let q = foot_q(body.lateral, yaw, r0 + (r1 - r0) * e);
                             let lift = info[p.samples[frame_of(b.start)].mv].swing * (PI * u).sin();
-                            let c = c0.lerp(c1, e) + V::Y * lift;
+                            let c = c0.lerp(c1, e) + V::Y * lift + round;
                             Goal::Plant(c + q.rot(end_rest - l.contact), q * end_q)
                         }
                     }
@@ -907,7 +996,7 @@ pub(crate) fn synthesize(
         // Each COM step re-plants from the unplanted pose: plant only lowers, so a girdle lowered
         // for an earlier root position would otherwise stay lower than the final one needs.
         let base = pose.clone();
-        plant(m, body, &mut pose, &goals, &poles, drop);
+        plant(m, body, &mut pose, &goals, &poles, &hold, drop);
         if !act_move {
             let (r, mut shift) = (body.root, V::default());
             for _ in 0..k.com_iters {
@@ -916,7 +1005,7 @@ pub(crate) fn synthesize(
                 pose = base.clone();
                 let w = m.world(&pose);
                 set_world(m, &mut pose, &w, r, w[r].1 + shift, w[r].decomp().q);
-                plant(m, body, &mut pose, &goals, &poles, drop);
+                plant(m, body, &mut pose, &goals, &poles, &hold, drop);
             }
         }
         poses.push(pose);
@@ -984,6 +1073,19 @@ mod tests {
         assert!(close(median(vec![3., 1., 2.]), 2.) && close(median(vec![4., 1., 3., 2.]), 2.5));
         // a contact that never moves fore and aft has no stepping
         assert!(stepping(&[vec![0.; 10], vec![0.; 10]], period).is_none());
+    }
+
+    #[test]
+    fn a_hip_sinks_only_for_a_foot_that_sinking_can_reach() {
+        // 0.9 m above the ground, 0.8 m leg: 0.3 m aside needs 0.9 - sqrt(0.64 - 0.09)
+        let need = |flat: f64| sink(V(flat, -0.9, 0.), 0.8, 0.25);
+        assert!(close(need(0.3), 0.9 - 0.55f64.sqrt()));
+        // capped, and fading out for a foot farther aside than the leg is long
+        assert!(close(need(0.75), 0.25) && close(need(0.8), 0.25));
+        assert!(need(0.9) < 0.25 && close(need(1.2), 0.));
+        // a swinging foot holds the hips at liftoff and touchdown only
+        assert!(close(swing_hold(0.), 1.) && close(swing_hold(1.), 1.));
+        assert!(close(swing_hold(0.55), 0.));
     }
 
     #[test]

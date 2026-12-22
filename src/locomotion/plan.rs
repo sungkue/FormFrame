@@ -30,6 +30,22 @@ const SWING: [f64; 4] = [0.08, 0.12, 0.2, 0.2];
 const CROUCH: [f64; 4] = [0.03, 0.06, 0.06, 0.1];
 /// Time step of the internal speed profile (s).
 const DT: f64 = 1. / 480.;
+/// Half the foot spread a biped lunge ends in, and the farthest a planted foot may trail its hip
+/// while the hips are at rest height, in leg lengths (the hips then sink 0.13 leg lengths).
+const LUNGE_SPLIT: f64 = 0.5;
+/// Fraction of a lunge's push before which its front foot does not land.
+const LUNGE_LAND: f64 = 0.6;
+/// A sidestep's stepping rate at most, over the gait's own at its default speed.
+const SIDE_CADENCE: f64 = 1.3;
+/// Share of the lean a leap keeps while it brakes.
+const BRAKE_LEAN: f64 = 0.35;
+/// The most a girdle rises or sinks on the spring of a trot, run or gallop, in COM heights.
+const MAX_SPRING: f64 = 0.1;
+/// How far a gallop's feet may land from under the hips to speed up or brake, in leg lengths.
+const GALLOP_REACH: f64 = 0.3;
+/// A limb's scheduled swing: (limb, liftoff, touchdown, landing point), seconds from the segment
+/// start; without a landing point it lands under the hip.
+type Swing = (usize, f64, f64, Option<P>);
 
 fn add(a: P, b: P) -> P {
     [a[0] + b[0], a[1] + b[1]]
@@ -68,6 +84,13 @@ fn smooth(x: f64) -> f64 {
     let x = x.clamp(0., 1.);
     x * x * (3. - 2. * x)
 }
+/// Quintic ease 0 -> 1 with zero speed and acceleration at both ends.
+fn smoother(x: f64) -> f64 {
+    let x = x.clamp(0., 1.);
+    x * x * x * (x * (6. * x - 15.) + 10.)
+}
+/// Peak acceleration of `smoother` per unit distance and unit time squared: 10 / sqrt(3).
+const SMOOTHER_PEAK_ACC: f64 = 5.773_502_691_896_258;
 fn lerp(a: f64, b: f64, w: f64) -> f64 {
     a + (b - a) * w
 }
@@ -333,7 +356,12 @@ impl<'a> Ctx<'a> {
                 offs[i] = x.f().map_err(|e| format!("{path}.phase.{key}: {e}"))?;
             }
         }
-        let lim = self.limits(v, f_ref * (v / v_ref).powf(0.4), fr)?;
+        let lim = self.limits(
+            v,
+            f_ref * (v / v_ref).powf(0.4),
+            fr,
+            matches!(gt, Gait::Gallop),
+        )?;
         Ok(Gp {
             v,
             o: offs,
@@ -347,7 +375,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn limits(&self, v: f64, f: f64, fr: f64) -> R<Lim> {
+    fn limits(&self, v: f64, f: f64, fr: f64, gallop: bool) -> R<Lim> {
         let (g, h, u) = (self.g, self.h, self.u);
         let l = &self.req.limits;
         let num = |k: &str| -> R<Option<f64>> {
@@ -363,7 +391,13 @@ impl<'a> Ctx<'a> {
         // ZMP bound g*d/h_com, d = COM ground point to the support edge mid-step: half the contact
         // spread + stride/4.
         let d = self.span / 2. + v / f / 4.;
-        let acc0 = (v * f).min(mu * g).min(g * d / self.hc);
+        let mut acc0 = (v * f).min(mu * g).min(g * d / self.hc);
+        if gallop {
+            // One girdle at a time carries a gallop, so to speed up or brake its feet land that
+            // far behind or ahead of the hips; past this the leg no longer reaches.
+            let leg = self.b.limbs.iter().map(|l| l.len).fold(f64::MAX, f64::min);
+            acc0 = acc0.min(g * GALLOP_REACH * leg / self.hc);
+        }
         let acc = num("accel_mps2")?.map_or(acc0, |x| x / u);
         let yaw = num("yaw_rate_dps")?.map_or(0.6 * (g / h).sqrt(), f64::to_radians);
         Ok(Lim {
@@ -401,6 +435,8 @@ struct Pose {
     act_t: Option<f64>,
     dy: f64,
     crouch: f64,
+    /// Share of the travel that goes sideways (0 along the facing, 1 square to it).
+    side: f64,
     /// COM prescribed (act, lunge, pounce) instead of solved from the support.
     fixed: bool,
     spine: Option<Vec<f64>>,
@@ -417,6 +453,7 @@ impl Pose {
             act_t: None,
             dy: 0.,
             crouch: 0.,
+            side: 0.,
             fixed: false,
             spine: None,
         }
@@ -425,8 +462,7 @@ impl Pose {
 enum Mode<'m> {
     Gait,
     Still,
-    /// (limb, liftoff, touchdown), seconds from the segment start.
-    Events(Vec<(usize, f64, f64)>),
+    Events(Vec<Swing>),
     Act(&'m ActClip),
 }
 struct Frm {
@@ -462,6 +498,10 @@ struct Sim<'c, 'a> {
     limits: Vec<J>,
     adjusted: Vec<(String, J, J, &'static str)>,
     used: BTreeSet<usize>,
+    /// How far a lunge left the hips lowered. Standing keeps it; the next other segment rises out
+    /// of it over `rise` = (start, seconds).
+    low: f64,
+    rise: Option<(f64, f64)>,
 }
 
 impl<'c, 'a> Sim<'c, 'a> {
@@ -498,7 +538,34 @@ impl<'c, 'a> Sim<'c, 'a> {
             limits: vec![],
             adjusted: vec![],
             used: BTreeSet::new(),
+            low: 0.,
+            rise: None,
         }
+    }
+    fn low_at(&self, t: f64) -> f64 {
+        self.low
+            * self
+                .rise
+                .map_or(1., |(t0, d)| 1. - smooth((t - t0) / d.max(1e-9)))
+    }
+    /// A biped's landing point moved off the other foot when it would stand on it or across it.
+    fn clear_of_other(&self, i: usize, at: P, yaw: f64) -> P {
+        let Some((side, need, len)) = self.c.b.foot_room(i) else {
+            return at;
+        };
+        // planted, or in the air on its way from there
+        let Some(o) = self.steps.iter().rfind(|s| s.limb == 1 - i) else {
+            return at;
+        };
+        let d = unrot(yaw, sub(at, xz(o.at)));
+        // feet turned against each other need more: a toe or heel swings across the gap
+        let k = ((o.td * self.c.fps) as usize).min(self.fr.len().saturating_sub(1));
+        let turned = self.fr.get(k).map_or(0., |f| (yaw - f.q.yaw).sin().abs());
+        let miss = need + 0.25 * len * turned - side * d[0];
+        if d[1].abs() >= len || miss <= 0. {
+            return at;
+        }
+        add(at, rot(yaw, [side * miss, 0.]))
     }
     fn mark(&mut self, i: usize, t0: f64, t1: f64, dist: f64, gait: Option<usize>, src: String) {
         let m = &mut self.info[i];
@@ -564,14 +631,34 @@ impl<'c, 'a> Sim<'c, 'a> {
             return gw.cad(gw.v);
         }
         let (a, b, _) = self.mix.unwrap_or((q.gait, q.gait, 0.));
-        lerp(
+        let f = lerp(
             self.c.gps[a].cad(q.speed),
             self.c.gps[b].cad(q.speed),
             self.w(),
-        )
+        );
+        // Going sideways the feet close instead of passing: shorter steps, at a higher rate.
+        match self.c.side_stride(q.gait) {
+            Some(lam) if q.side > 0. => {
+                let gp = &self.c.gps[q.gait];
+                f.max((q.speed * q.side / lam).min(2. * gp.cad(gp.v)))
+            }
+            _ => f,
+        }
     }
     /// Start phase after standing: fewest limbs in swing, those nearest their liftoff.
-    fn pick_phi(&self) -> f64 {
+    /// Out of a lunge the trailing foot comes along at once, before the body leaves it behind.
+    fn pick_phi(&self, q: &Pose, next: P) -> f64 {
+        if self.low != 0. {
+            let ahead = |i: usize| match self.ft[i] {
+                Ft::Down(s) => dot(sub(xz(self.steps[s].at), q.pos), sub(next, q.pos)),
+                _ => f64::MAX,
+            };
+            let last = (0..self.ft.len()).min_by(|&x, &y| ahead(x).total_cmp(&ahead(y)));
+            if let Some(i) = last {
+                let (o, b) = self.ob(i);
+                return o + b - 0.05;
+            }
+        }
         let score = |p: f64| {
             let (mut n, mut s) = (0, 0.);
             for i in 0..self.ft.len() {
@@ -602,7 +689,8 @@ impl<'c, 'a> Sim<'c, 'a> {
             let q = ev((t - t0).clamp(0., dur));
             add(q.pos, rot(q.yaw, c.b.limbs[i].neutral))
         };
-        let events: &[(usize, f64, f64)] = match &mode {
+        let still = matches!(mode, Mode::Still);
+        let events: &[Swing] = match &mode {
             Mode::Events(e) => e,
             _ => &[],
         };
@@ -610,13 +698,19 @@ impl<'c, 'a> Sim<'c, 'a> {
         let mut k = self.fr.len();
         while (k as f64) * dt < t0 + dur - 1e-9 {
             let (tk, tp) = (k as f64 * dt, (k as f64 - 1.) * dt);
-            let q = ev(tk - t0);
+            let mut q = ev(tk - t0);
             let swinging = self.ft.contains(&Ft::Clock);
             let gait_mode = matches!(mode, Mode::Gait);
             if gait_mode {
                 self.blend_to(q.gait);
             }
             let moving = gait_mode && (q.turning || q.speed >= c.stand_v);
+            // Out of a lunge the hips rise once the feet step, not over feet still spread.
+            if self.low != 0. && self.rise.is_none() && (moving || !gait_mode && !still) {
+                let gw = &c.gps[WALK];
+                self.rise = Some((tk.max(t0), 1. / gw.cad(gw.v)));
+            }
+            q.dy -= self.low_at(tk);
             let f = if moving {
                 self.cad(&q)
             } else if swinging {
@@ -628,7 +722,7 @@ impl<'c, 'a> Sim<'c, 'a> {
                 if let Some((_, b, _)) = self.mix {
                     self.mix = Some((b, b, self.phi));
                 }
-                self.phi = self.phi.floor() + 1. + self.pick_phi();
+                self.phi = self.phi.floor() + 1. + self.pick_phi(&q, ev(tk - t0 + 0.2).pos);
             }
             let (phi0, phi1) = (self.phi, self.phi + f * dt);
             self.phi = phi1;
@@ -653,19 +747,20 @@ impl<'c, 'a> Sim<'c, 'a> {
                             (tp + ((phi1 - u1 - phi0) / (phi1 - phi0)).clamp(0., 1.) * dt).max(0.);
                         // Raibert neutral point: under the hip at mid-stance
                         let at = foot(i, td + 0.5 * beta / f);
+                        let at = self.clear_of_other(i, at, ev((td - t0).clamp(0., dur)).yaw);
                         self.touch(i, td, at);
                     }
                     _ => {}
                 }
             }
-            for (e, &(i, lo, td)) in events.iter().enumerate() {
+            for (e, &(i, lo, td, at)) in events.iter().enumerate() {
                 if done[e] == 0 && t0 + lo <= tk + 1e-9 {
                     done[e] = 1;
                     self.lift(i, t0 + lo, Ft::Air);
                 }
                 if done[e] == 1 && t0 + td <= tk + 1e-9 {
                     done[e] = 2;
-                    self.touch(i, t0 + td, foot(i, t0 + td));
+                    self.touch(i, t0 + td, at.unwrap_or_else(|| foot(i, t0 + td)));
                 }
             }
             if let Mode::Act(a) = &mode {
@@ -697,12 +792,12 @@ impl<'c, 'a> Sim<'c, 'a> {
             k += 1;
         }
         // Events of a segment shorter than a frame, and free act limbs at the act's end.
-        for (e, &(i, lo, td)) in events.iter().enumerate() {
+        for (e, &(i, lo, td, at)) in events.iter().enumerate() {
             if done[e] == 0 {
                 self.lift(i, t0 + lo, Ft::Air);
             }
             if done[e] < 2 {
-                self.touch(i, t0 + td, foot(i, t0 + td));
+                self.touch(i, t0 + td, at.unwrap_or_else(|| foot(i, t0 + td)));
             }
         }
         if matches!(mode, Mode::Act(_)) {
@@ -714,6 +809,9 @@ impl<'c, 'a> Sim<'c, 'a> {
         }
         self.t = t0 + dur;
         self.last = ev(dur);
+        if self.rise.is_some_and(|(a, d)| self.t >= a + d) {
+            (self.low, self.rise) = (0., None);
+        }
     }
 }
 
@@ -1133,6 +1231,18 @@ impl Ctx<'_> {
             (path, bounds) = self.path(&legs, p0, y0, yf, last)?;
         }
         let mut caps: Vec<f64> = legs.iter().map(|l| l.v).collect();
+        let sides = self.side_shares(&legs, &path, &bounds, yf);
+        let mut side_cap = vec![None; legs.len()];
+        for (l, leg) in legs.iter().enumerate() {
+            let gp = &self.gps[leg.gait];
+            if let Some(lam) = self.side_stride(leg.gait)
+                && leg.s.is_none()
+                && caps[l] * sides[l] > lam * SIDE_CADENCE * gp.cad(gp.v)
+            {
+                caps[l] = lam * SIDE_CADENCE * gp.cad(gp.v) / sides[l];
+                side_cap[l] = Some(caps[l]);
+            }
+        }
         let mut ka = 1.;
         for _ in 0..3 {
             for l in 0..legs.len() {
@@ -1275,6 +1385,7 @@ impl Ctx<'_> {
                 yaw: tgt(l, t, held) + dec,
                 speed: v,
                 gait: legs[l].gait,
+                side: sides[l],
                 crouch: gp.crouch * (v / caps[l].max(1e-9)).min(1.),
                 spine,
                 ..Pose::still(pos, 0., legs[l].i)
@@ -1318,6 +1429,15 @@ impl Ctx<'_> {
                         vc * u,
                     );
                 }
+            }
+            if let Some(v) = side_cap[l] {
+                sim.adjusted.push((
+                    format!("locomotion.moves.{}.speed_mps", leg.i),
+                    rn(leg.v * u, 1000.),
+                    rn(v * u, 1000.),
+                    "sidestep_limit",
+                ));
+                continue;
             }
             let Some(given) = self.req.moves[leg.i].speed else {
                 continue;
@@ -1422,8 +1542,12 @@ impl Ctx<'_> {
         let mut evs = vec![];
         for k in order {
             let sw = (1. - gw.beta[k]) * period;
-            evs.push((k, t, t + sw));
+            evs.push((k, t, t + sw, None));
             t += sw;
+        }
+        if sim.low != 0. && sim.rise.is_none() {
+            t = t.max(0.5 * period);
+            sim.rise = Some((t0, t));
         }
         if !evs.is_empty() {
             sim.used.insert(WALK);
@@ -1465,10 +1589,173 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The stride a biped may cover sideways: the trailing foot closes up to the other instead of
+    /// passing it, and is still within `LUNGE_SPLIT` leg lengths of its hip when it lifts. None for
+    /// other bodies.
+    fn side_stride(&self, gait: usize) -> Option<f64> {
+        let (_, need, _) = self.b.foot_room(0)?;
+        let [l, r] = [&self.b.limbs[0], &self.b.limbs[1]];
+        let own = (l.neutral[0] - r.neutral[0]).abs();
+        let reach = LUNGE_SPLIT * 0.5 * (l.len + r.len);
+        Some((reach + own - need) / (0.5 + 0.5 * mean(&self.gps[gait].beta)))
+    }
+
+    /// Per leg of a chain, the largest share of its travel that goes sideways of its facing.
+    fn side_shares(&self, legs: &[Leg], path: &Path, bounds: &[f64], yf: f64) -> Vec<f64> {
+        let (mut held, mut s0) = (yf, 0.);
+        legs.iter()
+            .zip(bounds)
+            .map(|(leg, &s1)| {
+                let face = &self.req.moves[leg.i].face;
+                let yaw = |p: P, h: f64| match face {
+                    Face::Path => h,
+                    Face::Keep => held,
+                    f => self.face_yaw(f, p, held),
+                };
+                let mut share = 0f64;
+                for k in 0..16 {
+                    let (p, h) = path.at(lerp(s0, s1, (k as f64 + 0.5) / 16.));
+                    share = share.max((h - yaw(p, h)).sin().abs());
+                }
+                let (p, h) = path.at(s1 - 1e-9);
+                held = yaw(p, h);
+                s0 = s1;
+                if share < 1e-9 { 0. } else { share }
+            })
+            .collect()
+    }
+
+    /// Swings of a lunge pushing from `a` for `tp` seconds, and how many steps it takes. The front
+    /// foot (a biped's leg already in the air, else the planted one furthest behind; a quadruped's
+    /// front pair) lands ahead of the goal by the split once its hip can reach the spot. The rear
+    /// foot stays where it is while its hip can reach it and steps up behind the goal once it
+    /// cannot; a biped going too far even for that takes evenly timed steps on the way.
+    fn lunge_swings(
+        &self,
+        sim: &Sim,
+        ev: &dyn Fn(f64) -> Pose,
+        (a, tp, dur): (f64, f64, f64),
+        (end, dr, y1): (P, f64, f64),
+        split: f64,
+    ) -> (Vec<Swing>, usize) {
+        let limbs = &self.b.limbs;
+        let foot = |k: usize| match sim.ft[k] {
+            Ft::Down(s) => Some(xz(sim.steps[s].at)),
+            _ => None,
+        };
+        let spot =
+            |k: usize, along: f64| add(add(end, mul(dir(dr), along)), rot(y1, limbs[k].neutral));
+        // A foot is in reach while the leg, a little short of straight, spans it from the lowered
+        // hip. Hips that are not lowered yet sink for a foot trailing by `least` leg lengths.
+        let least = if split > 0. { 0.35 } else { LUNGE_SPLIT };
+        let fits = |k: usize, at: P, t: f64| {
+            let (q, len) = (ev(t), limbs[k].len);
+            let up = len + (q.dy - sim.low_at(sim.t + t)).min(0.);
+            let reach = ((0.98 * len).powi(2) - up * up)
+                .max((least * len).powi(2))
+                .sqrt();
+            norm(sub(add(q.pos, rot(q.yaw, limbs[k].neutral)), at)) <= reach
+        };
+        let steps = 240;
+        let grid = |j: usize| a + tp * j as f64 / steps as f64;
+        let lands = |k: usize, at: P| {
+            (0..=steps)
+                .map(grid)
+                .find(|&t| t >= a + LUNGE_LAND * tp && fits(k, at, t))
+                .unwrap_or(a + tp)
+        };
+        let leaves = |k: usize, at: P| {
+            (0..=steps)
+                .map(grid)
+                .find(|&t| !fits(k, at, t))
+                .or((!fits(k, at, dur)).then_some(a + tp))
+        };
+        let biped = self.b.kind == BodyKind::Biped;
+        let lead: Vec<usize> = if self.n_g[1] > 0 {
+            (0..limbs.len())
+                .filter(|&k| limbs[k].girdle == Girdle::Front)
+                .collect()
+        } else {
+            // Going sideways the foot on that side leads, so the legs do not cross.
+            let sideways = (dr - y1).sin().abs() > 0.5;
+            let along = |k: usize| match foot(k) {
+                Some(_) if sideways => -dot(rot(y1, limbs[k].neutral), dir(dr)),
+                Some(p) => dot(p, dir(dr)),
+                None => f64::MIN,
+            };
+            (0..limbs.len())
+                .min_by(|&x, &y| along(x).total_cmp(&along(y)))
+                .into_iter()
+                .collect()
+        };
+        let mut out: Vec<Swing> = lead
+            .iter()
+            .map(|&k| (k, a, lands(k, spot(k, split)), Some(spot(k, split))))
+            .collect();
+        let landed = out.iter().map(|x| x.2).fold(a, f64::max);
+        let swing = (self.h / self.g).sqrt();
+        let mut count = 1;
+        for k in (0..limbs.len()).filter(|k| !lead.contains(k)) {
+            let Some(at) = foot(k) else { continue };
+            let Some(t) = leaves(k, at) else { continue };
+            if biped && t < landed - 0.05 * tp {
+                return self.lunge_walk((lead[0], k), ev, (a, tp), (end, dr), &spot, split);
+            }
+            let t = if biped { t.max(landed) } else { t };
+            let td = (t + swing).max(a + tp).min(dur.max(t));
+            out.push((k, t, td, Some(spot(k, -split))));
+            count = 2;
+        }
+        (out, count)
+    }
+
+    /// A lunge too long for one step: an odd number of alternating steps in equal times, the last
+    /// two taking the lunge stance, the others under the middle of the hips' travel over them.
+    fn lunge_walk(
+        &self,
+        (lead, rear): (usize, usize),
+        ev: &dyn Fn(f64) -> Pose,
+        (a, tp): (f64, f64),
+        (end, dr): (P, f64),
+        spot: &dyn Fn(usize, f64) -> P,
+        split: f64,
+    ) -> (Vec<Swing>, usize) {
+        // how far the hips are along the lunge, 0 at its end
+        let hip = |t: f64| dot(sub(ev(t).pos, end), dir(dr));
+        let len = 0.5 * (self.b.limbs[lead].len + self.b.limbs[rear].len);
+        let mut n = 3;
+        let span = |n: usize| {
+            (1..n)
+                .map(|k| {
+                    hip(a + tp * (k + 1) as f64 / n as f64) - hip(a + tp * k as f64 / n as f64)
+                })
+                .fold(0., f64::max)
+        };
+        while n < 15 && span(n) > 2. * 0.6 * len {
+            n += 2;
+        }
+        let t = |k: usize| a + tp * k as f64 / n as f64;
+        let evs = (1..=n)
+            .map(|k| {
+                let who = if k % 2 == 1 { lead } else { rear };
+                let along = if k == n {
+                    split
+                } else if k + 1 == n {
+                    -split
+                } else {
+                    0.5 * (hip(t(k)) + hip(t(k + 1)))
+                };
+                (who, t(k - 1), t(k), Some(spot(who, along)))
+            })
+            .collect();
+        (evs, n)
+    }
+
     /// Lunge / pounce in units of t* = sqrt(h/g): wind-up (COM back and down), push, ballistic
     /// flight at the takeoff angle (pounce: v0 = sqrt(g D / sin 2a), t_f = 2 v0 sin a / g), absorb,
     /// settle (damped, zeta, w). The body centre lands on `to`; a clip's hit is aligned to the
-    /// landing.
+    /// landing. A lunge pushes long enough to stay within the friction limit, and a biped's ends in
+    /// a lunge stance with the hips `lunge_depth` lower (a clip or keys shape their own).
     fn leap(&self, sim: &mut Sim, i: usize) -> R<()> {
         let mv = &self.req.moves[i];
         let (g, h, u) = (self.g, self.h, self.u);
@@ -1505,7 +1792,35 @@ impl Ctx<'_> {
         };
         let tp = self.tn("push_t")? * ts;
         let (b, dn) = if tw > 0. {
-            (self.tn("windup_back")? * h, self.tn("windup_down")? * h)
+            // Hips still low between the spread feet of a lunge are wound up already.
+            let ready = if sim.low != 0. { 0. } else { h };
+            (
+                self.tn("windup_back")? * ready,
+                self.tn("windup_down")? * ready,
+            )
+        } else {
+            (0., 0.)
+        };
+        let tp = if pounce {
+            tp
+        } else {
+            let mu = self.gps[WALK].lim.mu;
+            tp.max((SMOOTHER_PEAK_ACC * (dist + b) / (mu * g).max(1e-9)).sqrt())
+        };
+        if tp > 1.001 * self.tn("push_t")? * ts {
+            sim.adjusted.push((
+                "locomotion.tuning.push_t".into(),
+                J::Num(self.tn("push_t")?),
+                rn(tp / ts, 100.),
+                "friction_limit",
+            ));
+        }
+        let stance = !pounce && !keyed && self.b.kind == BodyKind::Biped;
+        let (low, split) = if stance {
+            (
+                self.tn("lunge_depth")?.max(0.) * h,
+                LUNGE_SPLIT * mean(&self.b.limbs.iter().map(|l| l.len).collect::<Vec<_>>()),
+            )
         } else {
             (0., 0.)
         };
@@ -1541,6 +1856,10 @@ impl Ctx<'_> {
         let land = tw + tp + tf;
         let hit = mv.hit_s.or(clip.and_then(|a| a.hit_s));
         let pre = hit.map_or(0., |x| (x - land).max(0.));
+        if sim.low != 0. && sim.rise.is_none() {
+            // The push trades the lowering left from the lunge before for its own.
+            sim.rise = Some((sim.t + pre + tw, tp));
+        }
         let a0 = hit.map_or(0., |x| pre + land - x);
         let dur = (pre + land + tabs + tset).max(clip.map_or(0., |a| a0 + a.duration));
         if !pounce {
@@ -1581,8 +1900,7 @@ impl Ctx<'_> {
             if x <= 0. {
                 (0., 0.)
             } else if x < tw {
-                let s = smooth(x / tw);
-                (-b * s, -dn * s)
+                (-b * smoother(x / tw), -dn * smooth(x / tw))
             } else if x < tw + tp {
                 let s = (x - tw) / tp;
                 if pounce {
@@ -1591,7 +1909,7 @@ impl Ctx<'_> {
                         push(-dn, dn + y_to, vy * tp, s),
                     )
                 } else {
-                    (-b + (dist + b) * smooth(s), -dn * (1. - smooth(s)))
+                    (-b + (dist + b) * smoother(s), -dn + (dn - low) * smooth(s))
                 }
             } else if x < land {
                 let s = x - tw - tp;
@@ -1610,7 +1928,7 @@ impl Ctx<'_> {
                     * ((wd * s).cos() + zeta * w / wd * (wd * s).sin());
                 (fin, y * (1. - smooth(s / tset.max(1e-9))))
             } else {
-                (fin, 0.)
+                (fin, -low)
             }
         };
         let ev = |t: f64| {
@@ -1631,7 +1949,7 @@ impl Ctx<'_> {
         };
         let n = self.b.limbs.len();
         let front = |k: usize| self.b.limbs[k].girdle == Girdle::Front;
-        let evs: Vec<(usize, f64, f64)> = if pounce {
+        let evs: Vec<Swing> = if pounce {
             let hind_land = self.tn("hind_land_frac")? * tabs;
             (0..n)
                 .map(|k| {
@@ -1644,28 +1962,30 @@ impl Ctx<'_> {
                             } else {
                                 hind_land
                             },
+                        None,
                     )
                 })
                 .collect()
         } else {
-            let lead: Vec<usize> = if self.n_g[1] > 0 {
-                (0..n).filter(|&k| front(k)).collect()
-            } else {
-                // biped: the planted leg furthest behind along the lunge steps
-                let behind = |k: usize| match sim.ft[k] {
-                    Ft::Down(s) => dot(sub(xz(sim.steps[s].at), p0), dir(dr)),
-                    _ => f64::MAX,
-                };
-                (0..n)
-                    .min_by(|&a, &b| behind(a).total_cmp(&behind(b)))
-                    .into_iter()
-                    .collect()
-            };
-            lead.into_iter()
-                .map(|k| (k, pre + tw, pre + tw + tp))
-                .collect()
+            let end = add(p0, mul(dir(dr), dist));
+            let (evs, steps) =
+                self.lunge_swings(sim, &ev, (pre + tw, tp, dur), (end, dr, y1), split);
+            if steps > 1 {
+                sim.adjusted.push((
+                    format!("locomotion.moves.{i}.do"),
+                    st("lunge"),
+                    st(&format!("lunge in {steps} steps")),
+                    "rear_foot_out_of_reach",
+                ));
+            }
+            evs
         };
         sim.run(dur, Mode::Events(evs), &ev);
+        // The lowering now belongs to what follows, not to the pose the plan ends on.
+        sim.last.dy = 0.;
+        if low > 0. {
+            (sim.low, sim.rise) = (low, None);
+        }
         sim.mark(i, t0, t0 + dur, dist, None, act_src(&mv.act));
         Ok(())
     }
@@ -1694,6 +2014,61 @@ fn root_at(a: &ActClip, t: f64) -> (P, f64) {
             )
         }
     }
+}
+
+/// Horizontal acceleration the trunk leans with, per frame: that of the body's path (starting,
+/// stopping, turning, a leap's push), not of the solved COM, which sways from foot to foot every
+/// step and would rock the trunk with it. At most what friction (`mu`) can give, and averaged over
+/// one step (half a `cadence` cycle; sqrt(h/g) in a leap), about the time a trunk takes to tip.
+fn lean_acc(
+    fr: &[Frm],
+    fps: f64,
+    g: f64,
+    (mu, h): (f64, f64),
+    cadence: impl Fn(&Frm) -> f64,
+) -> Vec<P> {
+    let n = fr.len();
+    let raw: Vec<P> = (0..n)
+        .map(|k| {
+            if k == 0 || k + 1 >= n {
+                return [0.; 2];
+            }
+            // Where a prescribed path meets a travelled one the speed may jump: difference on the
+            // frame's own side.
+            let same = |j: usize| fr[j].q.fixed == fr[k].q.fixed;
+            let m = if same(k - 1) && same(k + 1) {
+                k
+            } else if k >= 2 && same(k - 1) && same(k - 2) {
+                k - 1
+            } else if k + 2 < n && same(k + 1) && same(k + 2) {
+                k + 1
+            } else {
+                k
+            };
+            let (a, b, c) = (fr[m - 1].q.pos, fr[m].q.pos, fr[m + 1].q.pos);
+            let acc = mul(add(sub(a, b), sub(c, b)), fps * fps);
+            // A leap brakes over feet already set down ahead of the body, which carry it upright.
+            let braking = fr[k].q.fixed && dot(acc, sub(c, a)) < 0.;
+            let part = if braking { BRAKE_LEAN } else { 1. };
+            mul(acc, part * (mu * g / norm(acc).max(1e-12)).min(1.))
+        })
+        .collect();
+    (0..n)
+        .map(|k| {
+            let width = if fr[k].q.fixed {
+                (h / g).sqrt()
+            } else {
+                0.5 / cadence(&fr[k])
+            };
+            let hw = (0.5 * width * fps).round() as usize;
+            let s = raw[k.saturating_sub(hw)..(k + hw + 1).min(n)]
+                .iter()
+                .fold([0.; 2], |s, a| add(s, *a));
+            // the ends of the plan keep the pose they stand in
+            let end = smooth(k.min(n - 1 - k) as f64 / hw.max(1) as f64);
+            mul(s, end / (2 * hw + 1) as f64)
+        })
+        .collect()
 }
 
 enum Row {
@@ -1880,6 +2255,12 @@ impl Ctx<'_> {
                 detrend(&mut v);
                 let mut y = integrate(&v, dt);
                 detrend(&mut y);
+                // Each girdle bounces as if it carried itself; a gallop's long gaps between the
+                // steps of one girdle would drop it through its legs, which the other prevents.
+                let most = y.iter().fold(0f64, |a, x| a.max(x.abs()));
+                let cap = MAX_SPRING * self.h;
+                y.iter_mut()
+                    .for_each(|x| *x *= (cap / most.max(1e-9)).min(1.));
                 for (j, yj) in (k0..k).zip(y) {
                     let cyc = 1. / fr[j].f.max(1e-9);
                     spring[j][gg] = yj
@@ -1901,7 +2282,15 @@ impl Ctx<'_> {
                         0.
                     }
                 });
-                let mut d = [0, 1].map(|x| bob[x] + q.dy);
+                // Hips a lunge left lowered are already lower than the pendulum over their spread
+                // feet asks: take the lower of the two, not both.
+                let mut d = [0, 1].map(|x| {
+                    if q.dy < 0. && bob[x] < 0. {
+                        bob[x].min(q.dy)
+                    } else {
+                        bob[x] + q.dy
+                    }
+                });
                 if self.n_g[0] == 0 {
                     d[0] = d[1];
                 }
@@ -1963,18 +2352,18 @@ impl Ctx<'_> {
         let (cx, cz) = (solve(&rows, al, 0), solve(&rows, al, 1));
         let (bank, lean) = (self.style("bank")?, self.pitch_lean()?);
         let quad = b.kind == BodyKind::Quadruped;
+        let push = lean_acc(fr, fps, g, (self.gps[WALK].lim.mu, self.h), |f| {
+            if f.f > 0. {
+                f.f
+            } else {
+                self.gps[WALK].cad(self.gps[WALK].v)
+            }
+        });
         let samples: Vec<Sample> = (0..n_out)
             .map(|k| {
                 let (f, q, d) = (&fr[k], &fr[k].q, dy[k]);
-                let cdd = if k > 0 && k + 1 < nf {
-                    [
-                        (cx[k + 1] - 2. * cx[k] + cx[k - 1]) * fps * fps,
-                        (cz[k + 1] - 2. * cz[k] + cz[k - 1]) * fps * fps,
-                    ]
-                } else {
-                    [0.; 2]
-                };
                 // Lean so gravity plus the inertial force passes through the support.
+                let cdd = push[k];
                 let (lat, lon) = (dot(cdd, rot(q.yaw, [1., 0.])), dot(cdd, dir(q.yaw)));
                 let girdle_pitch = if quad {
                     ((d[1] - d[0]) / b.girdle_dist.max(1e-9)).atan()
@@ -2291,6 +2680,67 @@ mod tests {
             .unwrap();
             let end = p.samples.len() as f64 / 60.;
             assert!(end < 10., "{d} m walk planned over {end} s");
+        }
+    }
+
+    #[test]
+    fn a_lunge_stays_within_friction_and_keeps_every_planted_foot_in_reach() {
+        for (quad, by) in [
+            (false, 0.3),
+            (false, 0.6),
+            (false, 1.0),
+            (false, 1.5),
+            (false, 3.0),
+            (true, 0.3),
+            (true, 0.6),
+        ] {
+            let p = run(
+                quad,
+                &format!(r#"{{"moves":[{{"do":"lunge","by":[0,{by}]}},{{"do":"hold","s":0.5}}]}}"#),
+            )
+            .unwrap();
+            let z = |k: usize| p.samples[k].center.2;
+            for k in 1..p.samples.len() - 1 {
+                // the wind-up is milder than the push, which is timed for 0.8 g
+                let acc = (z(k + 1) - 2. * z(k) + z(k - 1)) * 3600.;
+                assert!(acc.abs() < 0.8 * 9.81 * 1.02, "{by}: {acc} m/s^2 at {k}");
+            }
+            assert!((z(p.samples.len() - 1) - by).abs() < 1e-6);
+            let b = body(quad);
+            for s in &p.steps {
+                let l = &b.limbs[s.limb];
+                for x in p.samples.iter().filter(|x| x.t >= s.td && x.t < s.lo) {
+                    let hip = add(xz(x.center), rot(0., l.neutral));
+                    let far = norm(sub(xz(s.at), hip));
+                    assert!(
+                        far < 0.75 * l.len,
+                        "{by}: {} trails {far} at {}",
+                        l.key,
+                        x.t
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sidestep_never_lands_a_foot_on_or_across_the_other() {
+        for spec in [
+            r#"{"do":"walk","by":[1.5,0],"face":"keep"}"#,
+            r#"{"do":"walk","by":[-1.5,0],"face":"keep"}"#,
+            r#"{"do":"run","by":[3,0],"face":"keep"}"#,
+        ] {
+            let p = run(false, &format!(r#"{{"moves":[{spec},{{"do":"stop"}}]}}"#)).unwrap();
+            for (i, s) in p.steps.iter().enumerate() {
+                for o in p.steps[..i].iter().filter(|o| o.limb != s.limb) {
+                    if o.lo > s.td && s.lo > o.td {
+                        // left is +x here; rest spacing 0.2
+                        let left = if s.limb == 0 { 1. } else { -1. };
+                        let gap = (s.at.0 - o.at.0) * left;
+                        assert!(gap > 0.17, "{spec}: feet {gap} m apart at {} s", s.td);
+                    }
+                }
+            }
         }
     }
 

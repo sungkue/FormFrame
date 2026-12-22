@@ -2966,7 +2966,7 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Speed-up limit (m/s^2). Default v_gait / T_stride, <= mu g and <= g d / h_com (d = COM ground point to support edge).",
+                                "Speed-up limit (m/s^2). Default v_gait / T_stride, <= mu g and <= g d / h_com (d = COM ground point to support edge; 0.3 leg lengths in a gallop).",
                             ),
                             exclusive_minimum: Some(0.0),
                             ..SchemaSpec::EMPTY
@@ -3106,7 +3106,7 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                             schema: SchemaSpec {
                                 title: Some("Move kind: gait travel, turn, stop, hold, action"),
                                 description: Some(
-                                    "walk/trot/run/gallop travel in that gait (run on a quadruped = gallop; trot and gallop need a quadruped); move picks the gait by Froude number (tuning move_walk_fr, move_gallop_fr); turn turns in place (turn_deg or face); stop brings the body to rest and squares the stance (a plan whose last move travels walks off: the feet keep stepping, a swing in the air at the end heads for its next footfall, a steps row past the end); hold keeps standing s seconds; lunge and pounce are actions toward to or by; act plays clip or keyposes over the planted stance.",
+                                    "walk/trot/run/gallop travel in that gait (run on a quadruped = gallop; trot and gallop need a quadruped); move picks the gait by Froude number (tuning move_walk_fr, move_gallop_fr); turn turns in place (turn_deg or face); stop brings the body to rest and squares the stance (a plan whose last move travels walks off: the feet keep stepping, a swing in the air at the end heads for its next footfall, a steps row past the end); hold keeps the stance s seconds; lunge and pounce are actions toward to or by (a person's lunge ends one foot ahead, hips low); act plays clip or keyposes over the planted stance.",
                                 ),
                                 enum_vals: Some(&[
                                     ConstVal::Str("walk"),
@@ -3129,7 +3129,7 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                             schema: SchemaSpec {
                                 title: Some("Facing during the move: path, keep, yaw, point"),
                                 description: Some(
-                                    "Facing during the move: path (travel default, forward along the path), keep (hold the current yaw; with to/by a sidestep or back-off), a yaw in degrees about +Y (0 = +Z), or a point [x, z] (model space) to face. Yaw ramps under limits yaw_rate_dps and yaw_accel_dps2.",
+                                    "Facing during the move: path (travel default, forward along the path), keep (hold the current yaw; with to/by a back-off or a sidestep, slower since the feet close instead of passing), a yaw in degrees about +Y (0 = +Z), or a point [x, z] (model space) to face. Yaw ramps under limits yaw_rate_dps and yaw_accel_dps2.",
                                 ),
                                 one_of: &[
                                     SchemaSpec {
@@ -3659,6 +3659,18 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                         },
                     },
                     FieldSpec {
+                        name: "lunge_depth",
+                        schema: SchemaSpec {
+                            ty: TypeSpec::One("number"),
+                            title: Some("Biped lunge: hip drop at the end, hip heights"),
+                            description: Some(
+                                "Biped lunge without clip or keyposes: how far the hips end below standing, in hip heights. hold keeps the stance; the next other move rises out of it.",
+                            ),
+                            default: Some(ConstVal::Num(0.28)),
+                            ..SchemaSpec::EMPTY
+                        },
+                    },
+                    FieldSpec {
                         name: "lunge_max",
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
@@ -3720,7 +3732,7 @@ pub const FACET_LOCOMOTION: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Push-off duration in units of t* = sqrt(h/g) (multiplier).",
+                                "Push-off duration in units of t* = sqrt(h/g) (multiplier). A lunge pushes longer when its distance needs it to stay within limits.friction (an adjusted row).",
                             ),
                             default: Some(ConstVal::Num(1.0)),
                             ..SchemaSpec::EMPTY
@@ -7578,7 +7590,7 @@ pub const FACET_SHOT_ACTOR: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),
                 description: Some(
-                    "Cinematic contact role. Ignore background or deliberately overlapping actors. Obstacle forces static bounds.",
+                    "Cinematic contact role. Ignore background or deliberately overlapping actors. Obstacle forces static bounds. A body lying or sitting on an object is carried by it, not pushed off.",
                 ),
                 enum_vals: Some(&[
                     ConstVal::Str("auto"),
