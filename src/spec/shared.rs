@@ -176,7 +176,7 @@ pub const CLI_SPEC: ConstVal = ConstVal::Obj(&[
     (
         "call",
         ConstVal::Str(
-            "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer auto|gpu|cpu (default auto)] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
+            "formframe <op>|submit [--standalone|--auto-start|--no-daemon [--cpu-pct N] [--mem-mb N] [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--pipe NAME] [--renderer auto|gpu|cpu (default auto)] [--json] JOB.json|- ; formframe [<op>] --help",
         ),
     ),
     (

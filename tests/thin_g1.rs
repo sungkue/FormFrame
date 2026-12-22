@@ -7,7 +7,12 @@ use common::{
     fixtures::build_action_gltf,
     json::{Val, parse_json},
 };
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 /// A run with its explore root inside `dir`, the CPU renderer and no daemon name from the environment.
 fn ff(dir: &Path, args: &[&str], job: &str) -> (bool, Val, String) {
@@ -153,19 +158,113 @@ fn an_entry_error_carries_no_generic_hint() {
     assert_eq!(reply.get("hint"), &Val::Null, "{reply:?}");
 }
 
+/// Every flag that sets a limit of the process, with a value no mode accepts where it takes one.
+const LIMITS: [(&str, Option<&str>); 6] = [
+    ("--cpu-pct", Some("1")),
+    ("--mem-mb", Some("1")),
+    ("--threads", Some("0")),
+    ("--renders", Some("0")),
+    ("--pin", None),
+    ("--no-pin", None),
+];
+
+/// `formframe` without a daemon setting from the environment: (succeeded, stdout).
+fn bare(dir: &Path, args: &[&str], input: &str) -> (bool, String) {
+    let mut child = Command::new(common::bin())
+        .env_remove("FORMFRAME_PIPE")
+        .env_remove("FORMFRAME_NO_DAEMON")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // a refusal may close the pipe before the input is read
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
 #[test]
 fn a_process_limit_for_a_running_daemon_is_refused_in_one_line() {
     let dir = TempDir::new("thin_g1_limit");
-    let out = Command::new(common::bin())
-        .env_remove("FORMFRAME_PIPE")
-        .current_dir(dir.path())
-        .args(["submit", "--threads", "8", "--json", "-"])
-        .output()
-        .unwrap();
-    let reply = parse_json(&String::from_utf8_lossy(&out.stdout));
-    assert!(!out.status.success());
-    assert_eq!(
-        reply.get("error").as_str(),
-        "--threads 8: a process-wide limit, read only by --standalone, --auto-start (when it starts the daemon) or formframe serve; a running daemon keeps the limits it started with"
+    for (flag, value) in LIMITS {
+        let given: Vec<&str> = std::iter::once(flag).chain(value).collect();
+        let mut args = vec!["submit"];
+        args.extend(&given);
+        args.extend(["--json", "-"]);
+        let (ok, out) = bare(dir.path(), &args, "");
+        assert!(!ok);
+        assert_eq!(
+            parse_json(&out).get("error").as_str(),
+            format!(
+                "{}: a process-wide limit, read only with --no-daemon, --standalone, --auto-start, stream or formframe serve; a running daemon keeps the limits it started with",
+                given.join(" ")
+            )
+        );
+    }
+}
+
+/// The refusal names every way to give the flag. A bad value shows that a mode reads it, without a daemon.
+#[test]
+fn the_modes_a_limit_refusal_names_are_the_ones_that_read_it() {
+    let dir = TempDir::new("thin_g1_limit_modes");
+    let (_, refused) = bare(dir.path(), &["submit", "--threads", "0", "--json", "-"], "");
+    let refused = parse_json(&refused).get("error").as_str().to_owned();
+    for (name, mode) in [
+        ("--standalone", &["submit", "--standalone"][..]),
+        ("--auto-start", &["submit", "--auto-start"]),
+        ("--no-daemon", &["submit", "--no-daemon"]),
+        ("stream", &["stream"]),
+        ("formframe serve", &["serve"]),
+    ] {
+        for (flag, value) in LIMITS {
+            let Some(value) = value else { continue };
+            let (ok, out) = bare(dir.path(), &[mode, &[flag, value, "--json"]].concat(), "");
+            let error = parse_json(&out).get("error").as_str().to_owned();
+            assert!(!ok && error.contains("must be"), "{name} {flag}: {error}");
+        }
+        assert!(refused.contains(name), "{name} missing in: {refused}");
+    }
+    let (ok, out) = bare(
+        dir.path(),
+        &["submit", "--no-daemon", "--threads", "2", "--json", "-"],
+        r#"{"op":"job-list"}"#,
     );
+    assert!(ok, "{out}");
+}
+
+/// Both usage lines tie the limits to the modes that read them: plain submit refuses each one.
+#[test]
+fn usage_ties_the_process_limits_to_the_modes_that_read_them() {
+    let dir = TempDir::new("thin_g1_limit_usage");
+    let (_, help) = bare(dir.path(), &["--help"], "");
+    let (_, json) = bare(dir.path(), &["--help", "--json"], "");
+    let submit = help
+        .lines()
+        .find(|l| l.contains("|submit ["))
+        .unwrap()
+        .to_owned();
+    let call = parse_json(&json).get("call").as_str().to_owned();
+    for usage in [submit, call] {
+        let group = "[--standalone|--auto-start|--no-daemon [";
+        let start = usage.find(group).unwrap_or_else(|| panic!("{usage}"));
+        let mut depth = 0;
+        let len = usage[start..].find(|c| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            depth == 0
+        });
+        let (outside, inside) = (
+            [&usage[..start], &usage[start + len.unwrap()..]].concat(),
+            &usage[start..start + len.unwrap()],
+        );
+        for (flag, _) in LIMITS {
+            assert!(inside.contains(flag), "{flag}: {usage}");
+            assert!(!outside.contains(flag), "{flag}: {usage}");
+        }
+    }
 }
