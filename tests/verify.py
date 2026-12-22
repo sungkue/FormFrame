@@ -790,8 +790,10 @@ def wave_six(folder,send,score,panels,pixels,body,mapping,quad):
     # Bitmap tick labels have a dark backing. HUD text uses the existing GDI glyph renderer.
     bad_rgb=rgb("w6-bad.png")
     assert (36,39,43) in pixels_of(bad_rgb[:-56*256*3])
-    # Every text backend reaches full coverage, the placeholder boxes of a font-less Linux too.
-    assert (250,250,250) in pixels_of(bad_rgb[-56*256*3:])
+    # Linux draws with whatever TrueType font it finds, and thin stems may never fill a whole pixel.
+    # That its placeholder boxes reach full coverage is a unit test in src/pal/glyph.rs.
+    hud=pixels_of(bad_rgb[-56*256*3:])
+    assert (250,250,250) in hud or (sys.platform.startswith("linux") and max(map(min,hud))>=200),max(map(min,hud))
     assert (245,65,65) in pixels_of(bad_rgb) and (60,220,95) in pixels_of(bad_rgb)
     assert (245,65,65) not in pixels_of(rgb("w6-base.png"))
     # Use the known visible marker trajectory of the cubic fixture for a pixel-level heat check.
