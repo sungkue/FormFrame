@@ -56,6 +56,10 @@ jobs:
           New-Item -ItemType Directory -Force dist/bundle | Out-Null
           Copy-Item "target/release/${{ matrix.bin_name }}" dist/bundle/
           Copy-Item LICENSE, LICENSE-COMMERCIAL.md, THIRD_PARTY_NOTICES.md dist/bundle/
+          # THIRD_PARTY_NOTICES.md links these two; keep them at the linked paths
+          New-Item -ItemType Directory -Force dist/bundle/src/mjcore, dist/bundle/src/modeler/surfaces | Out-Null
+          Copy-Item src/mjcore/LICENSE-MarkovJunior dist/bundle/src/mjcore/
+          Copy-Item src/modeler/surfaces/SOURCES.md dist/bundle/src/modeler/surfaces/
           Compress-Archive -Path dist/bundle/* -DestinationPath "dist/${{ matrix.archive }}"
 
       - name: Package release archive (Unix)
@@ -64,6 +68,10 @@ jobs:
           mkdir -p dist/bundle
           cp "target/release/${{ matrix.bin_name }}" dist/bundle/
           cp LICENSE LICENSE-COMMERCIAL.md THIRD_PARTY_NOTICES.md dist/bundle/
+          # THIRD_PARTY_NOTICES.md links these two; keep them at the linked paths
+          mkdir -p dist/bundle/src/mjcore dist/bundle/src/modeler/surfaces
+          cp src/mjcore/LICENSE-MarkovJunior dist/bundle/src/mjcore/
+          cp src/modeler/surfaces/SOURCES.md dist/bundle/src/modeler/surfaces/
           tar -C dist/bundle -czf "dist/${{ matrix.archive }}" .
 
       - name: Upload workflow artifact

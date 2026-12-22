@@ -185,3 +185,33 @@ fn drift_gate_catches_mutations_and_sync_restores() {
     }
     check_docs_sync(root).expect("final check_docs_sync");
 }
+
+/// The binary embeds MarkovJunior-derived code and CC-BY leaf outlines. THIRD_PARTY_NOTICES.md
+/// links their full notices, so every release archive carries both files at the linked paths.
+#[test]
+fn release_archives_carry_the_linked_third_party_notices() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap();
+    let notices = read("THIRD_PARTY_NOTICES.md");
+    let workflow = read(".github/workflows/release.yml");
+    let steps: Vec<_> = workflow
+        .split("- name: ")
+        .filter(|s| s.starts_with("Package release archive"))
+        .collect();
+    assert_eq!(steps.len(), 2, "Windows and Unix packaging steps");
+    for file in [
+        "src/mjcore/LICENSE-MarkovJunior",
+        "src/modeler/surfaces/SOURCES.md",
+    ] {
+        assert!(root.join(file).is_file(), "{file}");
+        assert!(notices.contains(&format!("]({file})")), "{file}");
+        let (dir, _) = file.rsplit_once('/').unwrap();
+        for step in &steps {
+            assert!(
+                step.lines()
+                    .any(|l| l.contains(file) && l.contains(&format!("dist/bundle/{dir}"))),
+                "{file} is not copied to dist/bundle/{dir}:\n{step}"
+            );
+        }
+    }
+}
