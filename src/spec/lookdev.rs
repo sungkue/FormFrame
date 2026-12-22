@@ -5298,7 +5298,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
                 description: Some(
-                    "Wetting of explicitly tagged exterior materials. Geometry orientation, surface irregularity and ground proximity vary water film.",
+                    "Wetting of explicitly tagged exterior materials. Surface orientation, noise and opaque geometry overhead (not terrain) vary the water film.",
                 ),
                 minimum: Some(0.0),
                 maximum: Some(1.0),

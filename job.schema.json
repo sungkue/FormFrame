@@ -19784,7 +19784,7 @@
           "type": "string"
         },
         "surface_rain": {
-          "description": "Wetting of explicitly tagged exterior materials. Geometry orientation, surface irregularity and ground proximity vary water film.",
+          "description": "Wetting of explicitly tagged exterior materials. Surface orientation, noise and opaque geometry overhead (not terrain) vary the water film.",
           "maximum": 1,
           "minimum": 0,
           "type": "number"

@@ -2341,7 +2341,7 @@ mod tests {
 
     #[test]
     fn rain_soaks_porous_looks_and_films_smooth_ones() {
-        // mean (base, roughness) relative to the dry surface, above the splash zone
+        // mean (base, roughness) relative to the dry surface
         let wet = |f: &Finish, normal: V| {
             let dry = Surface::clay();
             let (mut base, mut rough) = (0., 0.);
@@ -2411,6 +2411,46 @@ mod tests {
         assert!(
             Finish::rain("formframe:bark", 0.).is_none()
                 && Finish::rain("formframe:foliage", 1.).is_none()
+        );
+    }
+
+    /// What `surface_rain` says varies the film does, and nearness to the ground does not.
+    #[test]
+    fn rain_film_depends_on_orientation_and_cover_not_on_height() {
+        let tile = Finish::rain("formframe:tile", 0.8).unwrap();
+        // mean roughness over a wide patch whose points start `h` metres up
+        let rough = |f: &Finish, normal: V, h: f64| {
+            let n = 4000;
+            (0..n)
+                .map(|i| {
+                    let (mut s, mut n) = (Surface::clay(), normal);
+                    let i = f64::from(i);
+                    let p = V(i * 0.137, h + (i % 20.) * 0.11, i * 0.093);
+                    f.apply(&mut s, p, &mut n);
+                    s.rough
+                })
+                .sum::<f64>()
+                / f64::from(n)
+        };
+        let dry = rough(&Finish::default(), V::Y, 0.);
+        let (low, high) = (rough(&tile, V::Y, 0.), rough(&tile, V::Y, 30.));
+        assert!((low - high).abs() < 0.02 * dry, "{low} {high} dry {dry}");
+        let side = rough(&tile, V(1., 0., 0.), 0.);
+        assert!(side - low > 0.1 * dry, "{side} {low}");
+        assert_eq!(rough(&tile.sheltered(0.), V::Y, 0.), dry);
+        let text = crate::spec::find_op("shot")
+            .and_then(|op| {
+                op.schema
+                    .properties
+                    .iter()
+                    .find(|f| f.name == "surface_rain")
+            })
+            .and_then(|f| f.schema.description)
+            .unwrap();
+        assert!(!text.contains("ground"), "{text}");
+        assert!(
+            text.contains("orientation") && text.contains("overhead"),
+            "{text}"
         );
     }
 
