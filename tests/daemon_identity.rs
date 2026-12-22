@@ -12,18 +12,17 @@ use std::{
 
 /// One isolated endpoint per test, independent of client path, temp folder and pipe alias.
 fn cmd(exe: &Path, temp: &Path) -> Command {
+    let endpoint = match temp.file_name().unwrap().to_str() {
+        Some("client-tmp" | "daemon-tmp") => 1,
+        Some("engine-tmp") => 4,
+        _ => 0,
+    };
     let mut c = Command::new(exe);
     c.env_remove("FORMFRAME_PIPE")
+        .env_remove("FORMFRAME_NO_DAEMON")
         .env(
             "FORMFRAME_TEST_NAMESPACE",
-            format!(
-                "{:016x}{:016x}",
-                std::process::id(),
-                u64::from(
-                    temp.file_name().unwrap() == "client-tmp"
-                        || temp.file_name().unwrap() == "daemon-tmp"
-                )
-            ),
+            format!("{:016x}{endpoint:016x}", std::process::id()),
         )
         .env_remove("FORMFRAME_AUTOTUNE_DIR")
         .env_remove("FORMFRAME_AUTOTUNE")
@@ -398,4 +397,61 @@ fn no_daemon_flag_and_env_run_in_process_without_spawning_daemon() {
         String::from_utf8_lossy(&bad.stderr)
     );
     assert!(combined.contains("--no-daemon"), "{combined}");
+}
+
+/// A package update or a rebuild removes or replaces the file a running daemon was started from.
+/// The daemon keeps answering batches, and its receipts name the engine it runs: an unreplaced
+/// daemon of the same build reuses the product.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_executable_is_gone_runs_batches_and_names_its_own_engine() {
+    for replaced in [false, true] {
+        let (a, b, work) = (
+            TempDir::new("engine_a"),
+            TempDir::new("engine_b"),
+            TempDir::new("engine_work"),
+        );
+        let (exe_a, exe_b) = (copy_exe(a.path()), copy_exe(b.path()));
+        let tmp = work.path().join("engine-tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let job = work.path().join("batch.json");
+        fs::write(
+            &job,
+            r#"{"op":"batch","root_dir":"out","actions":[{"name":"cue","version":"v1","steps":[{"id":"hit","op":"sound","duration_s":0.25,"layers":[{"id":"cue","preset":"impact"}]}]}]}"#,
+        )
+        .unwrap();
+        let step = || {
+            let out = cmd(&exe_b, &tmp)
+                .args(["submit", "--json"])
+                .arg(&job)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "replaced={replaced}: {text}");
+            let reply = parse_json(&text);
+            let actions = reply.get("result").get("actions").as_arr();
+            (
+                reply.get("metrics").get("server_pid").as_f64() as u32,
+                actions[0].get("steps").as_arr()[0]
+                    .get("status")
+                    .as_str()
+                    .to_owned(),
+            )
+        };
+
+        let daemon = serve(&exe_a, &tmp, &[]);
+        if replaced {
+            let next = a.path().join("next");
+            let mut bytes = fs::read(&exe_a).unwrap();
+            bytes.push(0);
+            fs::write(&next, bytes).unwrap();
+            fs::rename(&next, &exe_a).unwrap();
+        } else {
+            fs::remove_file(&exe_a).unwrap();
+        }
+        assert_eq!(step(), (daemon.0.id(), "executed".to_owned()));
+        drop(daemon);
+        let intact = serve(&exe_b, &tmp, &[]);
+        assert_eq!(step(), (intact.0.id(), "cached".to_owned()));
+    }
 }

@@ -1041,6 +1041,8 @@ pub fn serve(
     ready_event: Option<u32>,
     suffix: Option<&str>,
 ) -> R<()> {
+    // A failure repeats, with its message, in the batch that needs the image.
+    let _ = crate::batch::engine_image();
     let name = pipe_name(suffix)?;
     let mut listener = ipc::Listener::bind(&name)?;
     let sync_warn_s = std::env::var("FORMFRAME_SYNC_WARN_S")

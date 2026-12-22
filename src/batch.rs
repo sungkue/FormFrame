@@ -79,6 +79,31 @@ fn substitute(j: &mut J, done: &Done, dry: bool) -> R<()> {
 pub(crate) fn digest(job: &J) -> R<String> {
     digest_as(job, job)
 }
+/// The running executable, opened once. The handle keeps the image a daemon runs readable after an
+/// update removes or replaces the file. Linux names that image directly; elsewhere the path is only
+/// certain at start, so `server::serve` calls this before it accepts work.
+pub(crate) fn engine_image() -> R<&'static Mutex<fs::File>> {
+    static IMAGE: std::sync::OnceLock<Mutex<fs::File>> = std::sync::OnceLock::new();
+    if let Some(image) = IMAGE.get() {
+        return Ok(image);
+    }
+    let running = cfg!(target_os = "linux")
+        .then(|| fs::File::open("/proc/self/exe").ok())
+        .flatten();
+    let file = match running {
+        Some(file) => file,
+        None => fs::File::open(std::env::current_exe()?)?,
+    };
+    Ok(IMAGE.get_or_init(|| Mutex::new(file)))
+}
+/// The handle has one read position, also after a hash that was canceled halfway: start at 0.
+fn engine_digest() -> R<String> {
+    use std::io::Seek;
+    let mut image = engine_image()?.lock().unwrap();
+    image.rewind()?;
+    let len = image.metadata()?.len();
+    sha256::stream_digest(&*image, len)
+}
 // A previous version may use different batch-owned paths. Always hash the current
 // request's actual files even when comparing to the earlier JSON description.
 fn digest_as(job: &J, description: &J) -> R<String> {
@@ -88,7 +113,7 @@ fn digest_as(job: &J, description: &J) -> R<String> {
     {
         let mut engine = ENGINE.lock().unwrap();
         if engine.is_none() {
-            *engine = Some(hash_file(&std::env::current_exe()?)?);
+            *engine = Some(engine_digest()?);
         }
         hash.add(engine.as_ref().unwrap().as_bytes())?;
     }
@@ -1393,6 +1418,14 @@ fn step_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One handle serves every attempt, so a second read must not continue where the first stopped.
+    #[test]
+    fn engine_digest_covers_the_whole_image_every_time() -> R<()> {
+        let whole = hash_file(&std::env::current_exe()?)?;
+        assert_eq!(engine_digest()?, whole);
+        assert_eq!(engine_digest()?, whole);
+        Ok(())
+    }
     #[test]
     fn action_order_and_unique_folders() -> R<()> {
         let rt = crate::server::Runtime::new(2, 1);
