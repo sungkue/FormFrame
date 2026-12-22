@@ -333,9 +333,10 @@ pub(crate) enum EncodingProfile {
 impl EncodingProfile {
     pub(crate) fn from_job(j: &J) -> Self {
         if j["encoding_profile"].s().ok() == Some("legacy") {
-            if j["dry_run"] != J::Bool(true) {
+            // `edit` has no top-level audio and never passes -shortest
+            if j["audio"] != J::Null && j["dry_run"] != J::Bool(true) {
                 crate::system::input_warning(
-                    "encoding_profile 'legacy' uses non-deterministic encoder flags (-shortest / zerolatency); prefer 'quality' for reproducible video output".into(),
+                    "encoding_profile 'legacy' ends the audio with FFmpeg -shortest, so its length can vary between runs; 'quality' sets an exact length".into(),
                 );
             }
             Self::Legacy

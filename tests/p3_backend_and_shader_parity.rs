@@ -2,7 +2,7 @@
 //! - GLSL shader & tonemap source-level parity constants
 //! - `shell` backend execution metadata (`renderer_used`, `renderer`, optional `renderer_fallback`)
 //! - `shot` CPU routing metadata (`renderer`, `renderer_fallback`)
-//! - `encoding_profile: "legacy"` non-determinism warning (omitted on dry-run)
+//! - `encoding_profile: "legacy"` warning about `-shortest` (audio only, omitted on dry-run)
 
 mod common;
 
@@ -187,7 +187,7 @@ fn shot_diag_pass_routes_to_cpu_with_fallback_metadata() {
 }
 
 #[test]
-fn encoding_profile_legacy_warns_only_on_real_video_run() {
+fn encoding_profile_legacy_warns_only_where_the_audio_end_can_vary() {
     let has_ffmpeg = Command::new("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
@@ -201,35 +201,40 @@ fn encoding_profile_legacy_warns_only_on_real_video_run() {
 
     let tmp = TempDir::new("p3_legacy_warn");
     build_action_gltf(tmp.path(), "actor", [0.7, 0.5, 0.4, 1.0], 1.0);
-    let model = tmp.path().join("actor.gltf");
-    let out = tmp.path().join("clip.mp4");
-
-    let dry_job = format!(
-        r#"{{"op":"shot","model":{},"renderer":"cpu","format":"mp4","encoding_profile":"legacy","dry_run":true,"width":64,"height":64,"fps":12,"start_frame":0,"end_frame":1,"output":{}}}"#,
-        json_quote(&model.to_string_lossy()),
-        json_quote(&out.to_string_lossy()),
+    let path = |name: &str| json_quote(&tmp.path().join(name).to_string_lossy());
+    let (code, stdout, stderr) = run_submit(
+        &format!(
+            r#"{{"op":"sound","duration_s":0.25,"layers":[{{"id":"cue","preset":"impact"}}],"output":{}}}"#,
+            path("cue.wav")
+        ),
+        &[],
     );
-    let (dc, dstdout, dstderr) = run_submit(&dry_job, &[]);
-    assert_eq!(dc, 0, "dry legacy shot failed: {dstdout}\n{dstderr}");
-    let dry_val = parse_json(&dstdout);
+    assert_eq!(code, 0, "sound failed: {stdout}\n{stderr}");
+    let warnings = |clip: &str, extra: &str, args: &[&str]| {
+        let job = format!(
+            r#"{{"op":"shot","model":{},"renderer":"cpu","width":64,"height":64,"fps":12,"start_frame":0,"end_frame":1,"output":{}{extra}}}"#,
+            path("actor.gltf"),
+            path(clip),
+        );
+        let (code, stdout, stderr) = run_submit(&job, args);
+        assert_eq!(code, 0, "legacy shot failed: {stdout}\n{stderr}");
+        parse_json(&stdout).get("metrics").get("warnings").clone()
+    };
+
+    let legacy = r#","encoding_profile":"legacy""#;
+    let audio = format!(r#"{legacy},"audio":{}"#, path("cue.wav"));
+    // -shortest is the only legacy flag whose result can vary, and only audio uses it
+    let warned = warnings("audio.mp4", &audio, &[]);
+    let rows = warned.as_arr_or_empty();
+    assert!(
+        rows.len() == 1 && rows[0].as_str().contains("-shortest"),
+        "{warned:?}"
+    );
+    assert_eq!(warnings("silent.mp4", legacy, &[]), Val::Null);
     assert_eq!(
-        *dry_val.get("metrics").get("warnings"),
-        Val::Null,
-        "dry_run must not emit legacy encoding warning: {dry_val:?}"
+        warnings("dry.mp4", &format!(r#"{audio},"dry_run":true"#), &[]),
+        Val::Null
     );
-
-    let real_job = format!(
-        r#"{{"op":"shot","model":{},"renderer":"cpu","format":"mp4","encoding_profile":"legacy","width":64,"height":64,"fps":12,"start_frame":0,"end_frame":1,"output":{}}}"#,
-        json_quote(&model.to_string_lossy()),
-        json_quote(&out.to_string_lossy()),
-    );
-    let (rc, rstdout, rstderr) = run_submit(&real_job, &[]);
-    assert_eq!(rc, 0, "legacy shot failed: {rstdout}\n{rstderr}");
-    let real_val = parse_json(&rstdout);
-    let warnings = real_val.get("metrics").get("warnings");
-    let warned = warnings
-        .as_arr_or_empty()
-        .iter()
-        .any(|w| w.as_str().contains("non-deterministic"));
-    assert!(warned, "expected legacy encoding warning in {real_val:?}");
+    // the setting --prefer speed picks for a silent clip
+    assert_eq!(warnings("speed.mp4", "", &["--prefer", "speed"]), Val::Null);
 }
