@@ -7,7 +7,6 @@
 1. **조회**　사용할 실행본에서 `formframe tool search fsi_2way --json`으로 정식 경로를 찾는다. 일반판에는 이 확장의 등록 경로가 없다. 전체 응답의 `more`에서 다음 조회를 확인한다. 경로만 빠르게 볼 때는 `formframe tool search fsi_2way --compact --json`을 쓴다.
 2. **등록**　`formframe tool controls --op shot --json`의 `addins.terra_fsi.registered`는 작업이나 필드 하나만 등록돼도 참이다. 각 경로를 따로 확인한다. 단순 조회에서 실행 권한은 미확인이다.
 3. **실행 조건**　Pro의 독립 계산은 `formframe tool describe --op terra-fsi --with-result --json`, `shot.terra_fsi` 입력은 `formframe tool describe --op shot --fields terra_fsi --json`으로 확인한다. `--op`을 바꿔 `score.terra_fsi`의 물리 품질 검사와 `framing-qa.terra_fsi`의 입력 등록도 확인한다. 후자의 등록만으로 물리 계산을 단정할 수 없다. 모델·프레임 범위·솔버·장치 조건을 대조한다. 한 샷에서 `direct.physics`와 `terra_fsi`를 함께 쓸 수 없다.
-   Pro 행의 `crates/pro-terra-fsi/...` 경로는 유료 Pro 소스라 공개 저장소에는 없다.
 4. **측정과 비용**　Pro 샷의 [물리 사건](#물리)은 `result.terra_fsi.physical_events`에서 확인한다. 사전 실행의 샷 미리보기에는 이 렌더 요약이 없다. 렌더 패스가 있을 때 `result.cost.render.work`는 렌더 작업량 추정치다. 실제 실행은 `result.renderer`와 [처리·대기 시간](#운영비용)을 대조한다. `metrics.wall_s`에는 물리 계산 외의 처리와 대기도 포함된다.
 
 **젖은 컵이 기울어 물이 쏟아진다면**　[손과 컵의 거리·접촉·마찰](#물리)을 먼저 확인한다. `direct.physics`를 켠 샷에서 최상위 `applied:true`를 생략하면 접촉 횟수와 적용 마찰계수는 **미측정**이다. 일반판 `shot.vfx_fluid_2d`는 단방향 효과라 물이 컵에 가하는 반력 계산은 **미지원**이다. Pro의 `water.swe`는 2차원 천수 모델이므로 컵 안의 3차원 자유표면이나 손에 전달된 힘을 입증하지 못한다. 날씨를 설정한 Pro 렌더의 `result.terra_fsi.surface_roughness_scale`은 표면 거칠기 배율이다. 반사는 실제 화면에서 확인하고, 물막으로 마찰이 달라졌는지는 별도 근거가 있을 때만 판정한다.
@@ -30,12 +29,12 @@
 {"get":0}
 ```
 
-- 실행 응답의 `retained:true`를 확인한다. 같은 프로세스에서 다음 작업 묶음을 보내기 전에 0부터 시작하는 `get` 행 번호로 조회한다. 보존 한도는 설정된 메모리 예산과 64 MiB 중 작은 값이다. 보존 실패·오류가 나면 이전 결과를 이번 값으로 쓰지 않는다.
+- 실행 응답의 `retained:true`를 확인한다. 같은 프로세스에서 다음 작업 묶음을 보내기 전에 0부터 시작하는 `get` 행 번호로 조회한다. 보존 한도는 클라이언트 작업 메모리 예산이며, 저장한 입력과 펼친 `defaults`도 같은 예산을 쓴다. 보존 실패·오류가 나면 이전 결과를 이번 값으로 쓰지 않는다.
 - `pick` 경로는 `result` 아래에서 시작한다. 배열은 숫자 인덱스로 지정한다. 응답은 점을 포함한 경로를 그대로 키로 쓴다. 일반 경로를 우선하고, 없으면 점이 들어간 가장 긴 ID를 찾는다. 표의 `[]`와 `<label>`은 설명용이다. 실제 요청에는 숫자와 이름을 넣는다. 축약 응답에서 `metrics.warnings`는 행 최상위 `warnings`가 된다. `renderer`는 명시해 선택하거나 `pick` 없는 `get`으로 전체 `metrics`와 함께 확인한다.
 - 프레임 0의 `box`는 `cov=0`, `vis=0`, `occ=[[0,"box","wall",1]]`이다. 화면 안의 모든 검사 표본에 벽이 기록됐다. `far`의 화면 행은 `null`이지만 월드 위치는 [1000,0,0] m이고 `span.far.off`가 [0,0] 구간을 가리킨다. 실제 렌더에서 사전 실행 경로인 `preview.frames_report`는 `missing`에 들어간다. 세 결과를 구분한다.
 - 이미 생성한 UI 측정 파일에는 `formframe tool facts ui.json --json`으로 표를 확인한 뒤 `formframe tool facts ui.json exposure 0:0 ui.layers.0.group.layers.0 --json`처럼 존재하는 표·양끝 포함 프레임 범위·ID만 지정한다. 일반 작업 응답과 물리 사건 파일은 이 형식을 쓰지 않는다.
 
-아래의 작업별 경로는 `result` 기준이다. 최상위 응답·저장 파일·CLI 도구는 따로 표시했다. 소스 경로 중 `crates/`는 FormFrame-Pro 저장소 기준이다. Pro 경로는 해당 확장과 기능이 활성화된 빌드에만 적용된다.
+아래의 작업별 경로는 `result` 기준이다. 최상위 응답·저장 파일·CLI 도구는 따로 표시했다. 소스 경로 중 `crates/`는 유료 FormFrame-Pro 저장소 기준이며 공개 저장소에는 없다. Pro 경로는 해당 확장과 기능이 활성화된 빌드에만 적용된다.
 
 ### 공간·카메라
 
@@ -96,7 +95,7 @@ RGB가 없거나 `frames_report:false`이면 보고서가 없다. RGB 사전 실
 
 | 질문 | 생산자와 결과 경로 | 대상·단계·단위·표본 | 판정과 누락 사유 |
 |---|---|---|---|
-| 카메라와 무관하게 관절이 움직였는가? | 저장을 수반한 모션 편집의 `motion_diff.bones[].arc_m`, `motion_diff.bones[].peak_vel_mps`, `motion_diff.sample_stride_frames` · `src/server.rs`, `src/motion_diff.rs` | 저장한 클립에서 보고된 뼈별 표본 간 이동 거리의 합(m), 최고 속도(m/s), 표본 간격(프레임). | **실측** 클립의 관절 위치 표본에서 계산한다. 표본 사이의 최고 속도와 화면 내 카메라 이동량은 **미측정**이다. |
+| 카메라와 무관하게 관절이 움직였는가? | 저장을 수반한 모션 편집의 `motion_diff.bones[].arc_m`, `motion_diff.bones[].peak_vel_mps` · `src/server.rs`, `src/motion_diff.rs` | 저장한 클립에서 보고된 뼈별 표본 간 이동 거리의 합(m), 최고 속도(m/s). 클립의 모든 프레임을 표본으로 쓴다. | **실측** 클립의 관절 위치 표본에서 계산한다. 표본 사이의 최고 속도와 화면 내 카메라 이동량은 **미측정**이다. |
 | 대사 사이에 배우도 멈췄는가? | `shot`의 `acting.lines.rows[]`에서 `who`, `start`, `end` 열. `sample`의 `rows[]`에서 `f`, `b`, `speed` 열과 `space`, `fps` · `src/acting/mod.rs`, `src/sample.rs` | 발화 계획은 출력 시간(초), 뼈의 속도는 요청 프레임과 뼈별 m/s다. 클립은 모델 좌표, 배우는 월드 좌표다. | **추정** 대본상 발화 구간. **실측** 선택한 동작 표본의 속도. 시간 기준이 다르거나 샷의 IK·물리가 반영되지 않으면 최종 자세의 정지 여부는 **미측정**이다. |
 | 행동의 목표에 손과 시선이 닿았는가? | `shot`의 `acting.items.rows[]`에서 `gaze_err_deg`, `hand_err_m` 열 · `src/acting/mod.rs` | 대상이 있는 행동별 시선 각도 오차(도)와 손목에서 행동별 목표까지의 거리(m). 시선은 주동작 종료 시점, 손은 정착 시간을 반영한 시점이다. | **실측** 연기 시간축에서 후속 물리·트리거 시선 처리를 하기 전의 자세 기준이다. 대상이 없는 항목은 **해당 없음**이다. 손목 오차만으로 물리 접촉을 판정할 수 없다. |
 | 연기 중 두 배우의 몸통이 겹치는가? | `shot`에서 `script` 또는 `stage`를 쓰고 `trajectory_out`을 지정하거나 `framing_qa`를 켜면 `result.acting.torso_overlaps`에 배우 쌍별 최대 겹침 프레임과 `capsule_depth_m`가 기록된다. | 골반에서 가슴까지를 축으로 두 넓적다리 관절 간격을 지름으로 사용한다. | **추정** 필요한 뼈가 없으면 제외한다. 겹침이 감지되지 않으면 필드를 생략한다. 접촉 보정 후 남은 겹침을 표시한다. 같은 동선을 `character_contacts=false`로 비교할 수 있다. |
@@ -157,5 +156,5 @@ RGB가 없거나 `frames_report:false`이면 보고서가 없다. RGB 사전 실
 | 어느 단계가 오래 걸렸나? | 응답 최상위 `metrics.stages_ms.model_load`, `metrics.stages_ms.bind`, `metrics.png_encode_write_worker_s`, `metrics.png_publish_s` · `src/system.rs`, `src/server.rs`, `src/shot/report.rs` | 계측 스레드에서 단계별 누적 후 반올림(ms). PNG 시퀀스는 쓰기 워커와 공개 시간(s)을 별도 기록 | **실측** 누적 1ms 미만은 생략. 계측하지 않은 단계는 **미측정**, 시퀀스 외 PNG 워커 시간은 **해당 없음**. 중첩 구간 합산 금지 |
 | CPU를 얼마나 썼나? | `metrics.cpu_avg_core_pct`, `cpu_peak_sample_core_pct`, `cpu_scope` · `src/system.rs` | 100%가 논리 코어 1개 분량. 전체 용량 대비 비율은 표시값을 논리 코어 수로 나눈다. Windows는 데몬과 요청에 등록한 자식 프로세스를 포함한다. | **실측** 같은 데몬의 동시 요청은 측정 구간이 겹친다. 합산하지 말고 성능 비교 시 한 건씩 실행한다. |
 | 메모리 최고치는 어느 범위의 값인가? | `metrics.working_set_sample_peak_bytes`, `process_lifetime_peak_bytes`, `encoder_peak_bytes` · `src/pal/resource.rs` | Windows에서 요청 구간의 데몬 작업 집합 표본 최대, 데몬 수명 최대, 등록된 자식들의 개별 최고치 중 최댓값(B) | **실측** 시점과 범위가 달라 세 값을 더하면 안 된다. 동시 요청별 독점 사용량은 **미지원**. |
-| 전용 GPU 메모리는 얼마나 썼나? | `metrics.gpu_dedicated_sample_peak_bytes` · `src/pal/resource.rs` | Windows 전용 메모리 표본 최대(B). GPU를 쓰지 않은 요청에서는 데몬에 이전 캐시가 남아도 0일 수 있다. 시작 전 `FORMFRAME_GPU_SAMPLE=1`로 유휴 시에도 카운터를 읽을 수 있다. | **실측** 표본 범위 한정. 카운터 미수집·읽기 불가는 `null`로 **미측정**. GPU 연산 사용률과 전력은 별도 측정한다. |
+| 전용 GPU 메모리는 얼마나 썼나? | `metrics.gpu_dedicated_sample_peak_bytes` · `src/pal/resource.rs` | Windows 전용 메모리 표본 최대(B). GPU를 쓰지 않은 요청에서는 데몬에 이전 캐시가 남아도 0일 수 있다. 시작 전 `FORMFRAME_GPU_SAMPLE=1`로 유휴 시에도 카운터를 읽을 수 있다. | **실측** 표본 범위 한정. 카운터 미수집·읽기 불가는 `null`로 **미측정**. macOS·Linux에는 카운터가 없어 GPU를 써도 0이므로 역시 **미측정**이다. GPU 연산 사용률과 전력은 별도 측정한다. |
 | 해상도를 줄이면 얼마나 절약되나? | `shot` → `cost.render.work`, `cost.render.unit`, `cost.render.halve`, `cost.render.frames`, `cost.atmosphere.sim_s` · `src/cost.rs`, `src/shot/report.rs` | 렌더 작업량은 SSAA를 반영한 픽셀 수×프레임 수. `halve`는 입력 하나를 절반으로 줄인 뒤의 작업량 비율. 사전 실행에서 프레임 수가 `null`이면 한 장 기준 | **추정** 작업량 비율. CPU로 렌더한 대기 효과의 `sim_s`는 병렬 프레임 누적 시간(s) **실측**. GPU 패스 시간은 **미측정**. 실제 절감률은 같은 조건의 대조 실행 필요 |

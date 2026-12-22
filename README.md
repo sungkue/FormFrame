@@ -31,7 +31,7 @@ FormFrame:  builds the scene, simulates the flight, renders the MP4
 - **The whole pipeline in one binary.** 42 commands across modeling, auto-rigging, video mocap, physics, VFX, motion graphics, sound and editing.
 - **Built for agents.** Every option is in a JSON schema the CLI can describe and search. Dry runs return recommendations, and every result carries measurements and receipts.
 - **Zero external crates.** Pure Rust and the standard library only. When no GPU is available, a deterministic CPU renderer gives bit-identical frames.
-- **Tested on every change.** About 1,950 tests run in CI on Windows, macOS and Linux.
+- **Tested on every change.** CI runs the full suite of about 1,950 tests on Windows, and the library tests plus selected integration tests on macOS and Linux.
 
 | | |
 |---|---|
@@ -70,7 +70,7 @@ Put Cargo’s bin directory on PATH. For video and audio, add FFmpeg and ffprobe
 
 ## Usage
 
-Every command takes a JSON job file: `formframe <command> JOB.json`. Paths in the file are relative to the file. Existing outputs are never overwritten.
+Every command takes a JSON job file: `formframe <command> JOB.json`. Paths in the file are relative to the file. Existing outputs are not overwritten unless you explicitly ask for it, for example with `make-model eval --overwrite`.
 
 **1. Make a model from a short script**
 
@@ -99,7 +99,7 @@ For an animated model, omit `frame` and use an `.mp4` output to render video. Ad
 formframe batch --json examples/quickstart-make-model-shot.json
 ```
 
-This makes a sword, inspects it and renders this still on the CPU in about 20 seconds:
+This makes a sword, inspects it and renders this still. It uses the GPU when one is available and takes about 20 seconds on the CPU:
 
 ![Quickstart sword](docs/demo-vfx-sword.jpg)
 
@@ -135,7 +135,7 @@ Add look and material [JSON packs](docs/ARCHITECTURE.md#extension-boundaries) th
 
 ## Free Core and paid Pro
 
-**Photoreal rendering, terrain, instancing and actor paths are included in Core.** It supports static GLB scenes with camera motion. Check [Path hardware and runtime requirements](docs/GUIDE.md) first. This comparison covers current source. Older releases may differ.
+**Photoreal rendering, terrain, instancing and actor paths are included in Core.** It supports static or clip-animated GLB scenes with camera motion. Check [Path hardware and runtime requirements](docs/GUIDE.md) first. This comparison covers current source. Older releases may differ.
 
 | Task | Free Core | Paid Pro module |
 |---|---|---|
