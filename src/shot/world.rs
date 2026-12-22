@@ -440,6 +440,7 @@ impl World {
                 let path = path.s().map_err(|e| format!("bake_out.{label}: {e}"))?;
                 let m = a.model.as_ref();
                 // the pose the renderer draws, its placement folded into the top-level nodes
+                let mut weights = vec![];
                 let poses: Vec<Vec<crate::math::Tr>> = (start..=end)
                     .map(|f| {
                         let (w, place) = super::actor_pose_at(a, f, start, fps, clock);
@@ -449,9 +450,25 @@ impl World {
                                 *tr = place.mul(w[i]).decomp();
                             }
                         }
+                        weights.push(w.morph.clone());
                         local
                     })
                     .collect();
+                // morph weights the render used (lips, blinks, source clips), frame-major per node
+                let mut morph = std::collections::BTreeMap::new();
+                let nodes: std::collections::BTreeSet<usize> =
+                    weights.iter().flat_map(|w| w.keys().copied()).collect();
+                for node in nodes {
+                    let defaults = m.morph_defaults(node)?;
+                    let values: Vec<f32> = weights
+                        .iter()
+                        .flat_map(|w| w.get(&node).unwrap_or(&defaults).clone())
+                        .map(|v| v as f32)
+                        .collect();
+                    if !defaults.is_empty() && values.len() == poses.len() * defaults.len() {
+                        morph.insert(node, values);
+                    }
+                }
                 let (_, keys, file) = crate::model::export_animation_staged(
                     m,
                     clip,
@@ -461,6 +478,7 @@ impl World {
                     Path::new(path),
                     crate::model::AnimationOptions {
                         keep_static_bones: true,
+                        morph,
                         ..Default::default()
                     },
                 )
