@@ -1566,7 +1566,7 @@ pub const OP_SCORE_SCHEMA: SchemaSpec = SchemaSpec {
 
 pub const OP_DIFF_REF_GROUP: RefGroup = RefGroup::D;
 pub const OP_DIFF_REF_DESC: &str =
-    "Compare up to 15 clips against a baseline (bone rotation, marker trails, timing)";
+    "Compare one or more clips against a baseline (bone rotation, marker trails, timing)";
 pub const OP_DIFF_REF_KEYS: &str = "`clips`, `markers`, `fps`";
 pub const OP_DIFF_AGENTS_GOAL: &str = "반복";
 pub const OP_DIFF_SCHEMA: SchemaSpec = SchemaSpec {

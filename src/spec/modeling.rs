@@ -752,7 +752,7 @@ pub const OP_MAKE_MODEL_SCHEMA: SchemaSpec = SchemaSpec {
 
 pub const OP_MESH_POLISH_REF_GROUP: RefGroup = RefGroup::A;
 pub const OP_MESH_POLISH_REF_DESC: &str = "**Pure-Rust high-poly edge polishing & micro-grooves**: planar-preserving `edge_bevel`, narrow-band BVH/morphological `sdf_fillet`, wildcard `part_rules` differential bevel hierarchy (`preserve_sharp`), procedural `grooves` (`plane_ring`/`collar_groove`/`line_groove`), area/angle-weighted normals";
-pub const OP_MESH_POLISH_REF_KEYS: &str = "`mode` (`auto`/`edge_bevel`/`sdf_fillet`), `angle_deg`, `bevel_radius`, `segments` (`1..=4`), `sdf_resolution`, `taubin_iters`, `part_rules`, `grooves`, `compact` (`--compact`)";
+pub const OP_MESH_POLISH_REF_KEYS: &str = "`mode` (`auto`/`edge_bevel`/`sdf_fillet`), `angle_deg`, `bevel_radius`, `segments` (`1..`, default `2`), `sdf_resolution`, `taubin_iters`, `part_rules`, `grooves`, `compact` (`--compact`)";
 pub const OP_MESH_POLISH_AGENTS_GOAL: &str = "형상";
 pub const OP_MESH_POLISH_SCHEMA: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),

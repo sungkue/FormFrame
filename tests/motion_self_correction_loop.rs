@@ -588,3 +588,42 @@ fn motion_sheet_renders_all_four_viewports_with_velocity_trails() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Values the reference table once ruled out: a request past each of them runs.
+#[test]
+fn sizes_and_counts_past_the_old_reference_ranges_run() {
+    let dir = common::temp_dir(
+        std::env::temp_dir().join(format!("ff_self_corr_ranges_{}", std::process::id())),
+    );
+    write_humanoid_rig_gltf(&dir, "actor.gltf");
+    let sheet = run_cli(
+        &dir,
+        r#"{"op":"motion-sheet","model":"actor.gltf","clip":"Idle","output":"sheet.png","size":1100}"#,
+    );
+    assert_eq!(sheet.get("result").get("width").as_f64(), 1100.0);
+
+    let clips = vec![r#""Idle""#; 17].join(",");
+    let diff = run_cli(
+        &dir,
+        &format!(r#"{{"op":"diff","model":"actor.gltf","clips":[{clips}]}}"#),
+    );
+    let compared = diff.get("result").get("comparisons").as_arr().len();
+    assert_eq!(compared, 16);
+
+    let mut b = common::glb::SceneGlbBuilder::new();
+    let mat = common::glb::PbrMat::new("body", [0.7; 3], 0.0, 0.5);
+    b.add_box([0.0; 3], [1.0; 3], &mat);
+    fs::write(dir.join("box.glb"), b.build()).unwrap();
+    let faces = |segments: usize| {
+        let r = run_cli(
+            &dir,
+            &format!(
+                r#"{{"op":"mesh-polish","model":"box.glb","output":"b{segments}.glb","mode":"edge_bevel","bevel_radius":0.05,"segments":{segments}}}"#
+            ),
+        );
+        r.get("result").get("faces_after").as_f64()
+    };
+    let (four, six) = (faces(4), faces(6));
+    assert!(six > four, "segments 6 is not capped at 4: {four} {six}");
+    let _ = fs::remove_dir_all(&dir);
+}

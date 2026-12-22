@@ -7060,7 +7060,7 @@ pub const OP_SHEET_SCHEMA: SchemaSpec = SchemaSpec {
 
 pub const OP_MOTION_SHEET_REF_GROUP: RefGroup = RefGroup::C;
 pub const OP_MOTION_SHEET_REF_DESC: &str = "**On-demand 2×2 CPU multi-angle trajectory sheet (`[FRONT \\| RIGHT / TOP \\| ISO]`)** with velocity-colored trails, tick dots, onion-skinning, `Y=0` grid, CoM plumb line, and red warning markers";
-pub const OP_MOTION_SHEET_REF_KEYS: &str = "`model`, `clip`, `output`, `size` (`400..=1024`, default `800`), `fps`, `start_frame`, `end_frame`, `bones`, `onion_frames`, `tick_step`, `floor_y`, `front`";
+pub const OP_MOTION_SHEET_REF_KEYS: &str = "`model`, `clip`, `output`, `size` (even, `400..`, default `800`), `fps`, `start_frame`, `end_frame`, `bones`, `onion_frames`, `tick_step`, `floor_y`, `front`";
 pub const OP_MOTION_SHEET_AGENTS_GOAL: &str = "화면";
 pub const OP_MOTION_SHEET_SCHEMA: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),

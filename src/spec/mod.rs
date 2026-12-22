@@ -1815,6 +1815,37 @@ mod tests {
         }
     }
 
+    /// A range written in the reference table, as `size` (`400..`), is the one the schema checks.
+    #[test]
+    fn reference_ranges_are_the_schema_limits() {
+        let mut seen = Vec::new();
+        for op in OPS {
+            for f in op.schema.properties {
+                let Some((_, rest)) = op.ref_key_options.split_once(&format!("`{}` (", f.name))
+                else {
+                    continue;
+                };
+                let note = rest.split(')').next().unwrap();
+                let Some((lo, hi)) = note.split('`').find_map(|t| t.split_once("..")) else {
+                    continue;
+                };
+                let at = format!("{}.{}: `{note}`", op.name, f.name);
+                let hi = hi.strip_prefix('=').map(|x| x.parse::<f64>().unwrap());
+                assert_eq!(lo.parse().ok(), f.schema.minimum, "{at}");
+                assert_eq!(hi, f.schema.maximum, "{at}");
+                seen.push(format!("{}.{}", op.name, f.name));
+            }
+        }
+        for at in ["mesh-polish.segments", "motion-sheet.size", "mesh-qa.stage"] {
+            assert!(seen.iter().any(|s| s == at), "{at} not in {seen:?}");
+        }
+        // diff compares any number of clips
+        let diff = find_op("diff").unwrap();
+        let clips = diff.schema.properties.iter().find(|f| f.name == "clips");
+        assert_eq!(clips.unwrap().schema.max_items, None);
+        assert!(!diff.ref_description.contains("up to"));
+    }
+
     #[test]
     fn is_only_required_and_const_eq_semantics() {
         let only_req = SchemaSpec {
