@@ -982,6 +982,10 @@ impl Timeline {
             !self.sources[src].clip.has_keys()
         })
     }
+    /// Whether any source of the actor plays a clip with keys (false: the rest pose is the base).
+    pub(crate) fn has_clip(&self) -> bool {
+        self.sources.iter().any(|s| s.clip.has_keys())
+    }
     /// `locomotion`: the plan report and the caller values the plan did not reach.
     pub(crate) fn locomotion(&self) -> Option<&LocomotionReport> {
         self.loco.as_ref()

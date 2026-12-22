@@ -387,6 +387,44 @@ fn a_vacuum_throw_reaches_the_catcher_at_the_predicted_contact() {
 }
 
 #[test]
+fn an_unanswered_hit_and_t_pose_arms_are_warned_until_the_script_answers_the_hit() {
+    let dir = scene("w3g_hit_react");
+    block(dir.path(), "charm", [0.06; 3]);
+    let b = r#"{"label":"B","model":"human.glb","offset":[0,0,4],"rot_deg":[0,180,0]}"#;
+    let charm = r#"{"label":"charm","model":"charm.glb","offset":[0.4,1,0]}"#;
+    let throw = r#"{"who":"A","do":"throw","prop":"charm","to":"B","aero":false,"at":0.5}"#;
+    let bare = shot(
+        dir.path(),
+        "hit_bare",
+        &[A, b, charm],
+        4.,
+        &format!(r#","script":[{throw}]"#),
+    );
+    assert_eq!(
+        rows(bare.get("result").get("acting").get("throws"))[0]["with"].as_str(),
+        "B"
+    );
+    let text = format!("{bare:?}");
+    assert!(
+        text.contains("charm hits B at") && text.contains("charm:contact"),
+        "the hit is warned with the line that answers it: {text}"
+    );
+    assert!(
+        text.contains("A plays no clip") && text.contains("T-pose"),
+        "{text}"
+    );
+    let answered = shot(
+        dir.path(),
+        "hit_recoil",
+        &[A, b, charm],
+        4.,
+        &format!(r#","script":[{throw},{{"who":"B","do":"recoil","on":"charm:contact"}}]"#),
+    );
+    let text = format!("{answered:?}");
+    assert!(!text.contains("does not react"), "{text}");
+}
+
+#[test]
 fn low_fps_throw_still_meets_the_receiver() {
     let dir = scene("w3g_fast_contact");
     block(dir.path(), "charm", [0.06; 3]);
