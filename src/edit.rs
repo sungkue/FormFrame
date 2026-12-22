@@ -987,6 +987,7 @@ pub fn execute(j: &J) -> R<J> {
         } else {
             cmd.arg("-an");
         }
+        crate::media::mark_encoder(codec);
         let res = child_output(
             cmd.arg("-c:v")
                 .args(codec)

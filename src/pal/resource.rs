@@ -597,7 +597,6 @@ fn force_gpu_sample() -> bool {
 
 /// What the GPU memory counter told the job meter (`metrics.gpu_dedicated_sample_peak_bytes`).
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum GpuPeak {
     #[default]
     Unsampled,
@@ -609,7 +608,6 @@ pub(crate) enum GpuPeak {
 }
 impl GpuPeak {
     /// A sample while the job uses the GPU; `read` is None while the counter opens or where it is missing.
-    #[cfg(any(test, windows))]
     pub(crate) fn active(self, read: Option<usize>) -> Self {
         match (self, read) {
             (Self::Bytes(b), n) => Self::Bytes(n.map_or(b, |n| n.max(b))),
@@ -654,12 +652,15 @@ pub(crate) fn sample(m: &mut Peaks, children: &ChildMeters, gpu: bool, gpu_activ
     }
     #[cfg(unix)]
     {
-        let _ = (children, gpu_active);
+        let _ = children;
         let (self_peak, child_peak) = unix::ram_bytes();
         m.ram = m.ram.max(self_peak);
         m.os_peak = m.os_peak.max(self_peak);
         m.child_ram = m.child_ram.max(child_peak);
-        if gpu {
+        if gpu && gpu_active {
+            // no counter here
+            m.gpu_peak = m.gpu_peak.active(None);
+        } else if gpu && m.gpu_peak == GpuPeak::Unsampled {
             m.gpu_peak = GpuPeak::Idle;
         }
     }

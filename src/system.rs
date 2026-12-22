@@ -707,6 +707,24 @@ mod tests {
         assert_eq!(Bytes(0).active(None).reply(), num(0));
     }
 
+    /// macOS and Linux have no counter: 0 says the job used no GPU, null that the value is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn gpu_peak_without_a_counter_is_null_once_the_job_uses_the_gpu() {
+        let mut peaks = resource::Peaks::default();
+        let children = ChildMeters::default();
+        for (gpu, active, want) in [
+            (false, false, J::Null),
+            (true, false, num(0)),
+            (true, true, J::Null),
+            // a later idle sample does not turn unknown back into 0
+            (true, false, J::Null),
+        ] {
+            resource::sample(&mut peaks, &children, gpu, active);
+            assert_eq!(peaks.gpu_peak.reply(), want, "gpu {gpu}, active {active}");
+        }
+    }
+
     #[test]
     fn default_cpu_cap_protects_desktop_and_allows_override() {
         assert_eq!(effective_cpu_cap(None), Some(80));

@@ -416,6 +416,13 @@ const CHAIN: &[(&[&str], bool)] = &[
     (MEDIA_FOUNDATION, false),
 ];
 
+/// Tells the job meter that `codec` runs on the GPU: the FFmpeg child does it, so no renderer reports it.
+pub(crate) fn mark_encoder(codec: &[&str]) {
+    if CHAIN.iter().any(|&(args, hw)| hw && args[0] == codec[0]) {
+        crate::system::mark_gpu_active();
+    }
+}
+
 /// Pure chooser: first candidate listed in `encoders_listing` whose `works` probe passes.
 fn pick_h264_encoder(
     encoders_listing: &str,

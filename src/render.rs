@@ -1219,6 +1219,7 @@ fn compare(
         .stdout(Stdio::null())
         .spawn()
         .map_err(crate::media::launch_error)?;
+    crate::media::mark_encoder(encoder);
     if let Err(e) = crate::system::encoder(&enc) {
         let _ = enc.kill();
         let _ = enc.wait();

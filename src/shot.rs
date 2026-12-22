@@ -3824,6 +3824,7 @@ impl Movie {
             queue: None,
             writer: None,
         };
+        crate::media::mark_encoder(codec);
         crate::system::track_child(&movie.child, !matches!(codec[0], "libx264" | "mpeg4"))?;
         let mut stdin = movie.child.stdin.take().ok_or("encoder stdin missing")?;
         let (queue, frames) =

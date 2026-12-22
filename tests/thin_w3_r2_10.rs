@@ -427,3 +427,88 @@ fn sound_events_come_from_a_marks_table() {
         .collect();
     assert_eq!(times, [1.5, 2.5]);
 }
+
+/// A stand-in FFmpeg that lists `h264_nvenc` and encodes it as `mpeg4`: the encoder FormFrame picks
+/// is a hardware one, whose memory macOS and Linux cannot read. That is null, not 0, also when the
+/// frames were rendered on the CPU. A CPU-only job keeps 0.
+#[cfg(unix)]
+#[test]
+fn a_hardware_encoder_leaves_gpu_memory_unmeasured() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(f) = ffmpeg() else {
+        return;
+    };
+    let tmp = TempDir::new("thin_w3_r2_10_hw");
+    let d = tmp.path();
+    let bin = d.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fake = bin.join("ffmpeg");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+case " $* " in *" -encoders "*)
+    "{0}" "$@"; echo " V....D h264_nvenc stand-in"; exit;;
+esac
+skip=
+for a; do
+    shift
+    if [ -n "$skip" ]; then skip=; continue; fi
+    case "$a" in
+        h264_nvenc) set -- "$@" mpeg4;;
+        -preset|-rc|-cq|-b:v) skip=1;;
+        *) set -- "$@" "$a";;
+    esac
+done
+exec "{0}" "$@"
+"#,
+            f.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    ff(
+        &f,
+        d,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=192x128:r=10:d=0.5",
+            "-c:v",
+            "mpeg4",
+            "in.mp4",
+        ],
+    );
+    let edit = r#"{"op":"edit","clips":[{"video":"in.mp4"}],"width":192,"height":128,"fps":10,"output":"edit-MODE.mp4"}"#;
+    let shot = r#"{"op":"shot","camera":{"pos":[0,1,4],"target":[0,0,0]},"start_frame":0,"end_frame":1,"width":192,"height":128,"output":"shot-MODE.mp4"}"#;
+    for job in [edit, shot] {
+        for (renderer, unmeasured) in [("auto", true), ("cpu", false)] {
+            let mut child = Command::new(common::bin())
+                .args(["submit", "--no-daemon", "--json", "-"])
+                .env("FORMFRAME_FFMPEG", &fake)
+                .env("FORMFRAME_RENDERER", renderer)
+                // the FFmpeg cache of this stand-in stays out of the shared one
+                .env("TMPDIR", d)
+                .current_dir(d)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(job.replace("MODE", renderer).as_bytes())
+                .unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{text}");
+            let reply = parse_json(text.lines().last().unwrap());
+            let encoder = reply.get("result").get("encoder").as_str();
+            assert_eq!(encoder == "h264_nvenc", unmeasured, "{text}");
+            let want = if unmeasured { Val::Null } else { Val::Num(0.) };
+            let peak = reply.get("metrics").get("gpu_dedicated_sample_peak_bytes");
+            assert_eq!(peak, &want, "{renderer}: {text}");
+        }
+    }
+}
