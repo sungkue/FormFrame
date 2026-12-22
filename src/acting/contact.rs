@@ -849,8 +849,28 @@ struct Sample {
     palm: [profile::Palm; 2],
     hand: [f64; 2],
     arms: [Option<(V, f64, usize)>; 2],
+    /// Height of the lower knee.
+    knee: f64,
 }
 impl Sample {
+    /// Lying: the trunk within 30 degrees of level and no knee hanging below it.
+    fn lies(self) -> bool {
+        let trunk = self.chest - self.pelvis;
+        trunk.1.abs() < 0.5 * trunk.len() && self.knee > self.pelvis.1 - self.r
+    }
+    /// Whether the box `lo..hi` carries the body instead of standing in its way: a body lying on it
+    /// (or level with its top beside it), or one sitting on it with its knees up there too. `at` is
+    /// where the pelvis was accepted last.
+    // shortcut: the box is the obstacle's bounds, so a bed whose headboard counts to the top is
+    // taken as one block; its lying body is then only covered while the pelvis is over it.
+    fn rests_on(self, at: V, lo: V, hi: V) -> bool {
+        let over = at.0 > lo.0 && at.0 < hi.0 && at.2 > lo.2 && at.2 < hi.2;
+        if self.lies() {
+            return over || self.pelvis.1 >= hi.1;
+        }
+        let top = hi.1 - self.r;
+        over && self.pelvis.1 >= top && self.knee >= top
+    }
     fn radius(self, axis: V) -> f64 {
         let d = self.front.dot(axis).clamp(-1., 1.);
         (self.r * self.r * d * d + self.lateral * self.lateral * (1. - d * d)).sqrt()
@@ -889,6 +909,15 @@ fn sample(c: &CastRef, t: f64, profile: &Profile, shell: &mut Shell, multi: bool
         }),
         hand: profile.hand.map(|v| v * scale),
         arms: std::array::from_fn(|s| Some((pose.shoulder(s), pose.reach(s), pose.arm(s)?[2]))),
+        knee: c
+            .timeline
+            .body
+            .legs
+            .iter()
+            .flatten()
+            .filter_map(|l| l.lower)
+            .map(|k| pose.bone(k).1)
+            .fold(f64::INFINITY, f64::min),
     }
 }
 fn bounds(c: &CastRef) -> Option<(V, V)> {
@@ -1127,6 +1156,8 @@ pub(crate) fn plan(
     if characters.len() == 1 && obstacles.is_empty() {
         return Ok((tracks, J::Null));
     }
+    let tops: std::collections::BTreeMap<usize, f64> =
+        obstacles.iter().map(|&(j, _, hi)| (j, hi.1)).collect();
     let mut shells: Vec<Shell> = (0..n).map(|_| Shell::default()).collect();
     let mut hits = 0usize;
     let mut prev = vec![V::default(); n];
@@ -1137,6 +1168,8 @@ pub(crate) fn plan(
     let mut last_velocity = vec![V::default(); n];
     let mut peak_reaction = 0f64;
     let mut linked = 0;
+    // per (character, obstacle): how far a lying body's pelvis joint is under the top it lies on
+    let mut sunk = std::collections::BTreeMap::<(usize, usize), (f64, f64)>::new();
     let frames = end.checked_add(1).ok_or("contact span too long")?;
     for &i in &characters {
         tracks[i]
@@ -1193,6 +1226,13 @@ pub(crate) fn plan(
                         && lo.2 < prev[i].2
                         && hi.2 > prev[i].2
                     {
+                        continue;
+                    }
+                    if a.rests_on(prev[i], lo, hi) {
+                        let depth = hi.1 - a.pelvis.1;
+                        if a.lies() && depth > sunk.get(&(i, j)).map_or(0., |s| s.0) {
+                            sunk.insert((i, j), (depth, t));
+                        }
                         continue;
                     }
                     let shift =
@@ -1293,6 +1333,12 @@ pub(crate) fn plan(
             prev[i] = last_raw[i] + step.offset;
             track.frames.push(step);
         }
+    }
+    for ((i, j), (depth, t)) in sunk {
+        crate::system::input_warning(format!(
+            "actor '{}' lies inside '{}': its pelvis joint is {depth:.2} m below the top (y {:.2}) at {t:.2} s; character_contacts does not lift a lying body, so raise its position or clip",
+            cast[i].label, cast[j].label, tops[&j]
+        ));
     }
     Ok((
         tracks,

@@ -1,4 +1,5 @@
-//! Upright actor cylinder against a static world AABB, resolved in the horizontal (XZ) plane.
+//! Upright actor cylinder against a static world AABB, resolved in the horizontal (XZ) plane. A body
+//! that lies or sits on the box is not upright beside it: the caller leaves those pairs out.
 
 use crate::math::V;
 

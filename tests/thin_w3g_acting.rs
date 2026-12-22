@@ -1073,3 +1073,66 @@ fn contact_scope_reports_disabled_and_ignored_actors_without_failing() {
             .any(|n| n.as_str() == "Blanket_Top")
     );
 }
+
+#[test]
+fn a_body_lying_on_a_bed_is_carried_by_it_and_a_standing_one_is_pushed_off() {
+    let dir = scene("w3g_lying_contact");
+    let d = dir.path();
+    // 0.5 m high, wider and longer than the sleeper
+    block(d, "bed", [1.4, 0.5, 2.0]);
+    let bed = r#"{"label":"bed","model":"bed.glb"}"#;
+    let max_shift = |r: &Val| {
+        r.get("result")
+            .get("acting")
+            .get("contacts")
+            .get("max_shift_m")
+            .as_f64()
+    };
+    let warned = |r: &Val| {
+        r.get("metrics")
+            .get("warnings")
+            .as_arr_or_empty()
+            .iter()
+            .any(|w| w.as_str().contains("lies inside"))
+    };
+    // on the back, hips 0.2 m off the middle and just above the top: the bed carries it
+    let lying = |y: f64| {
+        format!(r#"{{"label":"A","model":"human.glb","rot_deg":[-90,0,0],"offset":[0.2,{y},0.9]}}"#)
+    };
+    for (name, role) in [("auto", ""), ("obstacle", r#","contact_role":"obstacle""#)] {
+        let bed = bed.replace('}', &format!("{role}}}"));
+        let r = shot(
+            d,
+            &format!("lying_{name}"),
+            &[&lying(0.52), &bed],
+            0.5,
+            r#","character_contacts":true"#,
+        );
+        assert!(max_shift(&r) < 0.001, "{name}: pushed {}", max_shift(&r));
+        assert!(!warned(&r), "{:?}", r.get("metrics"));
+    }
+    let obstacle = bed.replace('}', r#","contact_role":"obstacle"}"#);
+    // sunk into the mattress it stays where it was put, and the reply says how deep
+    let r = shot(
+        d,
+        "lying_deep",
+        &[&lying(0.4), &obstacle],
+        0.5,
+        r#","character_contacts":true"#,
+    );
+    assert!(max_shift(&r) < 0.001, "pushed {}", max_shift(&r));
+    assert!(warned(&r), "{:?}", r.get("metrics"));
+    // standing at the edge of a block as high as the chest is still a collision
+    block(d, "counter", [1.4, 1.1, 2.0]);
+    let r = shot(
+        d,
+        "standing",
+        &[
+            r#"{"label":"A","model":"human.glb","offset":[0.72,0,0]}"#,
+            r#"{"label":"counter","model":"counter.glb"}"#,
+        ],
+        0.5,
+        r#","character_contacts":true"#,
+    );
+    assert!(max_shift(&r) > 0.05, "pushed {}", max_shift(&r));
+}
