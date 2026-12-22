@@ -218,6 +218,99 @@ impl Surface {
         best
     }
 }
+/// The connected pieces of a triangle soup, each known to be closed or open. Distances to a closed
+/// piece are signed; an open one has no inside, so nothing says how deep a point is behind it.
+pub(crate) struct Shells {
+    closed: Vec<(Surface, bool)>,
+    open: Vec<Surface>,
+}
+impl Shells {
+    pub(crate) fn build(verts: &[V], tris: &[[usize; 3]]) -> Self {
+        let (ids, count) = crate::mesh_health::welded_vertices(verts, tris);
+        let mut root: Vec<usize> = (0..count).collect();
+        fn find(root: &mut [usize], mut i: usize) -> usize {
+            while root[i] != i {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            i
+        }
+        // edge -> (uses, uses along minus uses against)
+        let mut edges = BTreeMap::<(usize, usize), (usize, i64)>::new();
+        for t in tris {
+            let t = t.map(|i| ids[i]);
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+                continue;
+            }
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let e = edges.entry((a.min(b), a.max(b))).or_default();
+                e.0 += 1;
+                e.1 += if a < b { 1 } else { -1 };
+                let (a, b) = (find(&mut root, a), find(&mut root, b));
+                root[a.max(b)] = a.min(b);
+            }
+        }
+        // piece -> (closed, wound the same way all over, triangles)
+        let mut pieces = BTreeMap::<usize, (bool, bool, Vec<Tri>)>::new();
+        for ((a, _), (uses, turn)) in edges {
+            let p = pieces
+                .entry(find(&mut root, a))
+                .or_insert((true, true, vec![]));
+            p.0 &= uses % 2 == 0;
+            p.1 &= turn == 0;
+        }
+        for t in tris {
+            // a triangle with no edge of its own (welded to a point or line) bounds nothing
+            if let Some(p) = pieces.get_mut(&find(&mut root, ids[t[0]])) {
+                p.2.push(t.map(|i| verts[i]));
+            }
+        }
+        let mut out = Shells {
+            closed: vec![],
+            open: vec![],
+        };
+        for (closed, oriented, tris) in pieces.into_values() {
+            let s = Surface::build(tris);
+            if closed {
+                out.closed.push((s, oriented));
+            } else {
+                out.open.push(s);
+            }
+        }
+        out
+    }
+    /// Distance from `p` to the nearest surface, negative by the depth inside a closed piece.
+    pub(crate) fn signed_distance(&self, p: V) -> f64 {
+        let (mut near, mut deep) = (f64::INFINITY, 0f64);
+        let shells = self.closed.iter().map(|(s, o)| (s, Some(*o)));
+        for (s, closed) in shells.chain(self.open.iter().map(|s| (s, None))) {
+            let inside = match closed {
+                Some(true) => s.contains_union(p),
+                Some(false) => s.penetration(p) > 0.,
+                None => false,
+            };
+            if !inside && s.bb.distance(p) >= near * near {
+                continue;
+            }
+            let mut best = V(f64::INFINITY, 0., 0.);
+            s.nearest(p, &mut best);
+            if inside {
+                deep = deep.max(best.len());
+            } else {
+                near = near.min(best.len());
+            }
+        }
+        if deep > 0. { -deep } else { near }
+    }
+    /// Whether the box `lo..hi` reaches into the bounds of an open piece, so part of it may be behind
+    /// that surface.
+    pub(crate) fn may_be_behind_open(&self, lo: V, hi: V) -> bool {
+        let (lo, hi) = (lo.a(), hi.a());
+        self.open
+            .iter()
+            .any(|s| (0..3).all(|i| lo[i] <= s.bb.hi[i] && hi[i] >= s.bb.lo[i]))
+    }
+}
 pub fn closed(model: &Model, ids: &[usize]) -> R<()> {
     let mut edges = BTreeMap::new();
     let key = |v: V| v.a().map(|x| if x == 0. { 0 } else { x.to_bits() });
@@ -306,6 +399,57 @@ mod tests {
         let s = Surface::build(vec![[a, c, b], [a, b, d], [a, d, c], [b, c, d]]);
         assert!((s.penetration(V(0.1, 0.2, 0.2)) - 0.1).abs() < 1e-9);
         assert_eq!(s.penetration(V(0.8, 0.8, 0.8)), 0.);
+    }
+
+    fn cube(lo: V, s: f64) -> (Vec<V>, Vec<[usize; 3]>) {
+        let v = (0..8)
+            .map(|i| lo + V((i & 1) as f64, (i >> 1 & 1) as f64, (i >> 2) as f64) * s)
+            .collect();
+        // outward faces: -z, +z, -y, +y, -x, +x
+        let quads = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let tris = quads
+            .iter()
+            .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        (v, tris)
+    }
+
+    #[test]
+    fn shells_sign_closed_pieces_and_only_measure_open_ones() {
+        // two unit cubes sharing the face y = 1, one mesh
+        let (mut v, mut t) = cube(V::default(), 1.);
+        let (v2, t2) = cube(V::Y, 1.);
+        t.extend(t2.iter().map(|t| t.map(|i| i + v.len())));
+        v.extend(v2);
+        let s = Shells::build(&v, &t);
+        assert!(s.open.is_empty());
+        assert!((s.signed_distance(V(0.5, 0.3, 0.5)) + 0.3).abs() < 1e-9);
+        assert!((s.signed_distance(V(0.4, 1.7, 0.5)) + 0.3).abs() < 1e-9);
+        assert!((s.signed_distance(V(0.5, 2.5, 0.5)) - 0.5).abs() < 1e-9);
+        // every winding: inside out, and one face flipped
+        let (v, t) = cube(V::default(), 1.);
+        let flipped: Vec<_> = t.iter().map(|&[a, b, c]| [a, c, b]).collect();
+        let mut mixed = t.clone();
+        mixed[0].swap(1, 2);
+        for t in [&flipped, &mixed] {
+            let s = Shells::build(&v, t);
+            assert!((s.signed_distance(V(0.5, 0.3, 0.4)) + 0.3).abs() < 1e-9);
+            assert!((s.signed_distance(V(0.5, -0.2, 0.4)) - 0.2).abs() < 1e-9);
+        }
+        // a cube without its top is open: the same point has a distance but no depth
+        let s = Shells::build(&v, &[&t[..6], &t[8..]].concat());
+        assert!(s.closed.is_empty());
+        let p = V(0.5, 0.3, 0.4);
+        assert!((s.signed_distance(p) - 0.3).abs() < 1e-9);
+        assert!(s.may_be_behind_open(p, p));
+        assert!(!s.may_be_behind_open(p + V::Y, p + V::Y));
     }
 
     #[test]

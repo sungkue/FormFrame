@@ -530,3 +530,176 @@ fn score_cloth_checks_settle_stretch_transition_and_seam_gap() {
     assert!(seam.get("max_gap_mm").as_f64() > 50.0, "{seam:?}");
     assert_eq!(seam.get("max_gap_frame").as_f64() as usize, 6);
 }
+
+/// A lying body as boxes: hips, chest and head in a row along Z, the head's underside at y = 0.13
+/// and the torso's at y = 0.3; one clip that keeps the pose.
+fn write_sleeper(path: &std::path::Path) {
+    let mut g = Gltf {
+        bin: Vec::new(),
+        bvs: Vec::new(),
+        accs: Vec::new(),
+    };
+    let ibm: Vec<f32> = [[0.0, -0.4, 0.0], [0.0, -0.4, -0.3], [0.0, -0.4, -0.7]]
+        .into_iter()
+        .flat_map(mat4_trans)
+        .collect();
+    let ibm = g.f32s(&ibm, "MAT4", 3, None);
+    let meshes = [
+        g.mesh([-0.15, 0.3, -0.15], [0.15, 0.5, 0.15], Some(0)),
+        g.mesh([-0.17, 0.3, 0.15], [0.17, 0.5, 0.6], Some(1)),
+        g.mesh([-0.1, 0.13, 0.65], [0.1, 0.43, 0.85], Some(2)),
+    ];
+    let ta = g.f32s(&[0.0, 0.1, 0.2], "SCALAR", 3, None);
+    let hips = g.f32s(
+        &[0.0, 0.4, 0.0, 0.0, 0.4, 0.0, 0.0, 0.4, 0.0],
+        "VEC3",
+        3,
+        None,
+    );
+    let doc = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,3,4,5]}}],
+"nodes":[{{"name":"hips","translation":[0,0.4,0],"children":[1]}},
+{{"name":"chest","translation":[0,0,0.3],"children":[2]}},
+{{"name":"head","translation":[0,0,0.4]}},
+{{"name":"s0","mesh":0,"skin":0}},{{"name":"s1","mesh":1,"skin":0}},{{"name":"s2","mesh":2,"skin":0}}],
+"meshes":[{}],"skins":[{{"joints":[0,1,2],"inverseBindMatrices":{ibm}}}],
+"animations":[{{"name":"Sleep","samplers":[{{"input":{ta},"output":{hips}}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}}]}}],
+"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]}}"#,
+        meshes.join(","),
+        g.accs.join(","),
+        g.bvs.join(","),
+        g.bin.len()
+    );
+    fs::write(path, build_glb(&doc, &g.bin)).unwrap();
+}
+
+#[test]
+fn support_checks_sign_a_closed_bed_and_leave_an_open_one_unmeasured() {
+    let tmp = TempDir::new("score_support_signed");
+    let body = tmp.path().join("sleeper.glb");
+    write_sleeper(&body);
+    // a bed whose top is at 0.4 m: the head hangs 270 mm into it, the torso 100 mm
+    let mat = PbrMat::new("bed", [0.6, 0.6, 0.6], 0.0, 0.8);
+    let bed = tmp.path().join("bed.glb");
+    let mut sb = SceneGlbBuilder::new();
+    sb.add_box([0.0, -0.1, 0.35], [2.0, 1.0, 3.0], &mat);
+    fs::write(&bed, sb.build()).unwrap();
+    // the same bed without its underside
+    let open = tmp.path().join("open.glb");
+    let quads = [
+        [
+            [-1.0, 0.4, -1.15],
+            [-1.0, 0.4, 1.85],
+            [1.0, 0.4, 1.85],
+            [1.0, 0.4, -1.15],
+        ],
+        [
+            [-1.0, -0.6, 1.85],
+            [1.0, -0.6, 1.85],
+            [1.0, 0.4, 1.85],
+            [-1.0, 0.4, 1.85],
+        ],
+        [
+            [1.0, -0.6, -1.15],
+            [-1.0, -0.6, -1.15],
+            [-1.0, 0.4, -1.15],
+            [1.0, 0.4, -1.15],
+        ],
+        [
+            [1.0, -0.6, 1.85],
+            [1.0, -0.6, -1.15],
+            [1.0, 0.4, -1.15],
+            [1.0, 0.4, 1.85],
+        ],
+        [
+            [-1.0, -0.6, -1.15],
+            [-1.0, -0.6, 1.85],
+            [-1.0, 0.4, 1.85],
+            [-1.0, 0.4, -1.15],
+        ],
+    ];
+    let mut g = Gltf {
+        bin: Vec::new(),
+        bvs: Vec::new(),
+        accs: Vec::new(),
+    };
+    let pos: Vec<f32> = quads.iter().flatten().flatten().copied().collect();
+    let idx: Vec<u16> = (0..5u16)
+        .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
+        .collect();
+    let pa = g.f32s(
+        &pos,
+        "VEC3",
+        20,
+        Some(([-1.0, -0.6, -1.15], [1.0, 0.4, 1.85])),
+    );
+    let ia = g.u16s(&idx, "SCALAR", 30);
+    let doc = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"bed","mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":{pa}}},"indices":{ia}}}]}}],"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]}}"#,
+        g.accs.join(","),
+        g.bvs.join(","),
+        g.bin.len()
+    );
+    fs::write(&open, build_glb(&doc, &g.bin)).unwrap();
+
+    let score = |checks: &str| {
+        parse_result(&run_json(&format!(
+            r#"{{"op":"score","model":"{}","clip":"Sleep","fps":10,"support_checks":[{checks}]}}"#,
+            esc_path(&body)
+        )))
+    };
+    let check = |part: &str, mode: &str, model: &std::path::Path, extra: &str| {
+        format!(
+            r#"{{"part":"{part}","mode":"{mode}"{extra},"target":{{"external":{{"model":"{}"}}}}}}"#,
+            esc_path(model)
+        )
+    };
+    let req = r#","required":true"#;
+    let out = score(
+        &[
+            check("head", "clearance", &bed, req),
+            check("chest", "clearance", &bed, r#","max_gap_mm":120"#),
+            check("chest", "contact", &bed, ""),
+            check("head", "clearance", &open, ""),
+            check("head", "contact", &open, ""),
+        ]
+        .join(","),
+    );
+    let rows = out.get("support_checks").as_arr();
+    let mm = |r: &Val, k: &str| r.get(k).as_f64();
+    // measured before the fix: PASS, min_surface_gap_mm 30 (the head's top edge), penetration 0
+    let head = &rows[0];
+    assert_eq!(head.get("status").as_str(), "FAIL", "{head:?}");
+    assert!(
+        (mm(head, "max_surface_penetration_mm") - 270.0).abs() < 0.5,
+        "{head:?}"
+    );
+    assert_eq!(head.get("clearance_failed_frames").as_str(), "0-2");
+    assert_eq!(head.get("aabb_only_false_positive_frames").as_str(), "");
+    // the chest role is the chest alone: the head below it would make this 270
+    let chest = &rows[1];
+    assert_eq!(chest.get("part").as_str(), "chest");
+    assert!(
+        (mm(chest, "max_surface_penetration_mm") - 100.0).abs() < 0.5,
+        "{chest:?}"
+    );
+    assert_eq!(chest.get("status").as_str(), "PASS", "{chest:?}");
+    assert!(
+        (mm(&rows[2], "min_gap_mm") + 100.0).abs() < 0.5,
+        "{:?}",
+        rows[2]
+    );
+    assert_eq!(rows[2].get("status").as_str(), "PASS");
+    // no underside, no inside: a distance, but neither a depth nor a verdict
+    for r in &rows[3..5] {
+        assert_eq!(r.get("status").as_str(), "UNMEASURED", "{r:?}");
+        assert_eq!(r.get("open_surface_frames").as_str(), "0-2");
+        assert_eq!(r.get("unmeasured_frames").as_str(), "0-2");
+    }
+    assert_eq!(rows[3].get("max_surface_penetration_mm"), &Val::Null);
+    assert_eq!(out.get("status").as_str(), "fail", "{out:?}");
+
+    // a required check that cannot be measured is not a pass either
+    let out = score(&check("head", "clearance", &open, req));
+    assert_eq!(out.get("status").as_str(), "fail", "{out:?}");
+}

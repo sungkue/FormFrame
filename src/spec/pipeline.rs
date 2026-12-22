@@ -1452,7 +1452,7 @@ pub const OP_SCORE_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 title: Some("Skinned-vertex contact, handoff & clearance checks"),
                 description: Some(
-                    "Check skinned limb vertices vs box, point, or external set surfaces.",
+                    "Check skinned body-part vertices vs box, point, or external set surfaces.",
                 ),
                 ty: TypeSpec::One("array"),
                 items: Some(&SchemaSpec {
@@ -3181,7 +3181,7 @@ pub const FACET_SUPPORT_CHECK: SchemaSpec = SchemaSpec {
             name: "part",
             schema: SchemaSpec {
                 description: Some(
-                    "Bone name or role (left_foot, right_foot, left_hand, right_hand, head).",
+                    "Bone name (with its whole subtree) or role: left_foot, right_foot, left_hand, right_hand, head, and the body roles. chest, spine and pelvis are that part of the torso without head and limbs.",
                 ),
                 ty: TypeSpec::One("string"),
                 ..SchemaSpec::EMPTY
@@ -3191,7 +3191,7 @@ pub const FACET_SUPPORT_CHECK: SchemaSpec = SchemaSpec {
             name: "required",
             schema: SchemaSpec {
                 description: Some(
-                    "true fails score if any checked frame fails contact or clearance.",
+                    "true fails score if any checked frame fails contact or clearance or could not be measured.",
                 ),
                 ty: TypeSpec::One("boolean"),
                 default: Some(ConstVal::Bool(false)),
@@ -3201,7 +3201,9 @@ pub const FACET_SUPPORT_CHECK: SchemaSpec = SchemaSpec {
         FieldSpec {
             name: "target",
             schema: SchemaSpec {
-                description: Some("Surface target: one of box, point, or external."),
+                description: Some(
+                    "Surface target: one of box, point, or external. Closed external meshes are solid: a part inside has a negative gap. An open mesh has no inside: frames where the part reaches into its bounds are listed in open_surface_frames with no penetration depth, and a check that depends on it is UNMEASURED.",
+                ),
                 ty: TypeSpec::One("object"),
                 additional_properties: AddlProps::Closed,
                 properties: &[

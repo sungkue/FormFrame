@@ -289,9 +289,16 @@ fn evaluate_frame_jumps(
 }
 
 enum SupportTarget {
-    Box { lo: V, hi: V },
+    Box {
+        lo: V,
+        hi: V,
+    },
     Point(V),
-    External { tris: Vec<[V; 3]>, lo: V, hi: V },
+    External {
+        shells: crate::surface::Shells,
+        lo: V,
+        hi: V,
+    },
 }
 
 struct ContactSpan {
@@ -302,7 +309,9 @@ struct ContactSpan {
     liftoff_frame: Option<usize>,
 }
 
-fn resolve_part_bone(m: &Model, s: &Setup, part: &str) -> R<usize> {
+/// The bone of `part` (an alias, a bone name or a body role) and the subtrees its patch leaves out:
+/// a torso role is that part of the torso alone, without the head, the limbs and the other parts.
+fn resolve_part_bone(m: &Model, s: &Setup, part: &str, path: &str) -> R<(usize, Vec<usize>)> {
     let role_hit = match part.to_ascii_lowercase().as_str() {
         "left_foot" | "foot.l" | "l_foot" => s.rig.legs[0].as_ref().map(|l| l.end),
         "right_foot" | "foot.r" | "r_foot" => s.rig.legs[1].as_ref().map(|l| l.end),
@@ -312,15 +321,33 @@ fn resolve_part_bone(m: &Model, s: &Setup, part: &str) -> R<usize> {
         _ => None,
     };
     if let Some(id) = role_hit {
-        return Ok(id);
+        return Ok((id, vec![]));
     }
-    m.id(part)
+    let id = s.rig.bone(m, part, path)?;
+    let mut cut = vec![];
+    if matches!(part, "chest" | "spine" | "pelvis") && s.rig.role(part) == Some(id) {
+        let rig = &s.rig;
+        cut.extend([rig.pelvis, rig.chest, rig.head]);
+        cut.push(rig.neck.first().copied());
+        cut.push(rig.tail.first().copied());
+        cut.extend(
+            rig.arms
+                .iter()
+                .chain(&rig.legs)
+                .flatten()
+                .map(|l| l.girdle.or(l.upper).or(Some(l.end))),
+        );
+        if part == "pelvis" {
+            cut.push(rig.spine.first().copied());
+        }
+    }
+    Ok((id, cut.into_iter().flatten().filter(|&i| i != id).collect()))
 }
 
-fn part_vertex_patch(m: &Model, bone: usize) -> Vec<(usize, Vec<usize>)> {
+fn part_vertex_patch(m: &Model, bone: usize, cut: &[usize]) -> Vec<(usize, Vec<usize>)> {
     let mut subtree = vec![false; m.names.len()];
     for &i in &m.order {
-        subtree[i] = i == bone || m.parent[i].is_some_and(|p| subtree[p]);
+        subtree[i] = i == bone || m.parent[i].is_some_and(|p| subtree[p]) && !cut.contains(&i);
     }
     let mut patch = Vec::new();
     for (k, mesh) in m.meshes.iter().enumerate() {
@@ -358,52 +385,6 @@ fn point_to_aabb_signed(p: V, lo: V, hi: V) -> f64 {
     }
 }
 
-fn point_to_triangle_sq(p: V, a: V, b: V, c: V) -> f64 {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = ab.dot(ap);
-    let d2 = ac.dot(ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (p - a).dot(p - a);
-    }
-    let bp = p - b;
-    let d3 = ab.dot(bp);
-    let d4 = ac.dot(bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (p - b).dot(p - b);
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        let q = a + ab * v;
-        return (p - q).dot(p - q);
-    }
-    let cp = p - c;
-    let d5 = ab.dot(cp);
-    let d6 = ac.dot(cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (p - c).dot(p - c);
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        let q = a + ac * w;
-        return (p - q).dot(p - q);
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        let q = b + (c - b) * w;
-        return (p - q).dot(p - q);
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    let q = a + ab * v + ac * w;
-    (p - q).dot(p - q)
-}
-
 fn load_external_target(
     ext: &J,
     load: &dyn Fn(&Path) -> R<std::sync::Arc<Model>>,
@@ -423,6 +404,7 @@ fn load_external_target(
                 .collect::<R<Vec<_>>>()?,
         )
     };
+    let mut all = Vec::new();
     let mut tris = Vec::new();
     let mut lo = V(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = V(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -438,14 +420,16 @@ fn load_external_target(
             lo = V(lo.0.min(v.0), lo.1.min(v.1), lo.2.min(v.2));
             hi = V(hi.0.max(v.0), hi.1.max(v.1), hi.2.max(v.2));
         }
-        for tri in &mesh.triangles {
-            tris.push([verts[tri[0]], verts[tri[1]], verts[tri[2]]]);
-        }
+        let base = all.len();
+        tris.extend(mesh.triangles.iter().map(|t| t.map(|i| i + base)));
+        all.extend(verts);
     }
     if tris.is_empty() {
         return fail("support_checks.target.external matched no triangles");
     }
-    Ok(SupportTarget::External { tris, lo, hi })
+    // one weld over every matched mesh: a body split into primitives by material stays closed
+    let shells = crate::surface::Shells::build(&all, &tris);
+    Ok(SupportTarget::External { shells, lo, hi })
 }
 
 fn parse_frame_span(
@@ -492,7 +476,8 @@ fn evaluate_support_checks(
             .s()
             .map(str::to_owned)
             .unwrap_or_else(|_| part_str.to_owned());
-        let bone_id = resolve_part_bone(m, s, part_str)?;
+        let (bone_id, cut) =
+            resolve_part_bone(m, s, part_str, &format!("support_checks[{idx}].part"))?;
         let mode = item["mode"].s().unwrap_or("contact");
         if !matches!(mode, "contact" | "clearance") {
             return fail(&format!(
@@ -529,7 +514,7 @@ fn evaluate_support_checks(
             ));
         };
 
-        let patch = part_vertex_patch(m, bone_id);
+        let patch = part_vertex_patch(m, bone_id, &cut);
         let mut min_signed_dist_mm = f64::INFINITY;
         let mut min_dist_frame = start_f;
         let mut max_gap_mm = 0.0_f64;
@@ -542,6 +527,9 @@ fn evaluate_support_checks(
         let mut unsupported_frames = Vec::new();
         let mut clearance_failed_frames = Vec::new();
         let mut aabb_only_fp_frames = Vec::new();
+        // frames an open target surface leaves the depth, and frames it leaves the verdict, unknown
+        let mut depth_unknown_frames = Vec::new();
+        let mut unmeasured_frames = Vec::new();
 
         for (f, w) in worlds.iter().enumerate().take(end_f + 1).skip(start_f) {
             let mut pts = Vec::new();
@@ -586,26 +574,11 @@ fn evaluate_support_checks(
                     .iter()
                     .map(|&p| (p - *pt).len() * to_mm)
                     .fold(f64::INFINITY, f64::min),
-                SupportTarget::External { tris, .. } => {
-                    let mut best_sq = f64::INFINITY;
-                    for &p in &pts {
-                        for &[a, b, c] in tris {
-                            let tlo_x = a.0.min(b.0).min(c.0);
-                            let tlo_y = a.1.min(b.1).min(c.1);
-                            let tlo_z = a.2.min(b.2).min(c.2);
-                            let thi_x = a.0.max(b.0).max(c.0);
-                            let thi_y = a.1.max(b.1).max(c.1);
-                            let thi_z = a.2.max(b.2).max(c.2);
-                            let bx = (tlo_x - p.0).max(0.0).max(p.0 - thi_x);
-                            let by = (tlo_y - p.1).max(0.0).max(p.1 - thi_y);
-                            let bz = (tlo_z - p.2).max(0.0).max(p.2 - thi_z);
-                            if bx * bx + by * by + bz * bz >= best_sq {
-                                continue;
-                            }
-                            best_sq = best_sq.min(point_to_triangle_sq(p, a, b, c));
-                        }
-                    }
-                    best_sq.sqrt() * to_mm
+                SupportTarget::External { shells, .. } => {
+                    pts.iter()
+                        .map(|&p| shells.signed_distance(p))
+                        .fold(f64::INFINITY, f64::min)
+                        * to_mm
                 }
             };
 
@@ -617,11 +590,20 @@ fn evaluate_support_checks(
                 max_gap_mm = signed_dist_mm;
                 peak_gap_frame = f;
             }
+            // inside a closed piece the depth is known whatever an open one next to it does
+            let depth_unknown = signed_dist_mm >= 0.
+                && matches!(&target, SupportTarget::External { shells, .. }
+                    if shells.may_be_behind_open(plo, phi));
+            if depth_unknown {
+                depth_unknown_frames.push(f);
+            }
 
             if mode == "contact" {
                 if signed_dist_mm <= tol_mm {
                     first_contact_frame.get_or_insert(f);
                     last_contact_frame = Some(f);
+                } else if depth_unknown {
+                    unmeasured_frames.push(f);
                 } else {
                     if first_contact_frame.is_some() && liftoff_frame.is_none() {
                         liftoff_frame = Some(f);
@@ -629,11 +611,12 @@ fn evaluate_support_checks(
                     unsupported_frames.push(f);
                 }
             } else {
-                if aabb_overlap_mm > 0.0 && signed_dist_mm > tol_mm {
-                    aabb_only_fp_frames.push(f);
-                }
                 if signed_dist_mm < tol_mm {
                     clearance_failed_frames.push(f);
+                } else if depth_unknown {
+                    unmeasured_frames.push(f);
+                } else if aabb_overlap_mm > 0.0 && signed_dist_mm > tol_mm {
+                    aabb_only_fp_frames.push(f);
                 }
             }
         }
@@ -671,15 +654,42 @@ fn evaluate_support_checks(
             }
             gate_issues.push(issue);
         }
+        let row_unmeasured = !row_failed && !unmeasured_frames.is_empty();
+        if row_unmeasured && required {
+            // a required check that could not be made is not a pass
+            any_failed = true;
+            gate_issues.push(GateIssue::target(
+                "support_unmeasured",
+                &label,
+                10.0,
+                unmeasured_frames.len() as f64,
+                unmeasured_frames[0],
+                unmeasured_frames.clone(),
+                focus,
+            ));
+        }
 
         let mut row = obj([
             ("label", st(&label)),
             ("part", st(&m.names[bone_id])),
             ("mode", st(mode)),
-            ("status", st(if row_failed { "FAIL" } else { "PASS" })),
+            (
+                "status",
+                st(if row_failed {
+                    "FAIL"
+                } else if row_unmeasured {
+                    "UNMEASURED"
+                } else {
+                    "PASS"
+                }),
+            ),
             ("frames", arr([num(start_f), num(end_f)])),
             ("tolerance_mm", J::Num(round3(tol_mm))),
         ]);
+        if !depth_unknown_frames.is_empty() {
+            row["open_surface_frames"] = st(&crate::gate::merge_frames(&depth_unknown_frames));
+            row["unmeasured_frames"] = st(&crate::gate::merge_frames(&unmeasured_frames));
+        }
         if mode == "contact" {
             row["first_contact_frame"] = first_contact_frame.map_or(J::Null, num);
             row["last_contact_frame"] = last_contact_frame.map_or(J::Null, num);
@@ -702,7 +712,12 @@ fn evaluate_support_checks(
             row["max_aabb_overlap_frame"] = num(max_aabb_overlap_frame);
             row["min_surface_gap_mm"] = J::Num(round3(min_signed_dist_mm));
             row["min_surface_gap_frame"] = num(min_dist_frame);
-            row["max_surface_penetration_mm"] = J::Num(round3((-min_signed_dist_mm).max(0.0)));
+            row["max_surface_penetration_mm"] =
+                if min_signed_dist_mm >= 0.0 && !depth_unknown_frames.is_empty() {
+                    J::Null
+                } else {
+                    J::Num(round3((-min_signed_dist_mm).max(0.0)))
+                };
             row["aabb_only_false_positive_frames"] =
                 st(&crate::gate::merge_frames(&aabb_only_fp_frames));
             row["clearance_failed_frames"] =
