@@ -3668,6 +3668,16 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
         }
     }
     paths.extend(sidecars(j).map(PathBuf::from));
+    if result["bake_out"] != J::Null {
+        paths.extend(
+            j["bake_out"]
+                .obj()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, v)| v.s().ok())
+                .map(PathBuf::from),
+        );
+    }
     Ok(paths)
 }
 struct Movie {

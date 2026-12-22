@@ -16922,6 +16922,14 @@
           "$ref": "#/$defs/film_background",
           "title": "Backdrop: colour, gradient, image or sky"
         },
+        "bake_out": {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "description": "Per-actor GLB of the final motion. Label -> path; clip shot, rendered pose per frame, placement in root nodes.",
+          "type": "object"
+        },
         "beats": {
           "description": "Timed clip segments for actor 0. Each plays clip over t0..t1 and moves the root from -> to.",
           "items": {

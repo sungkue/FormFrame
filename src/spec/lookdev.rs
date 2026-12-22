@@ -160,6 +160,21 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "bake_out",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("object"),
+                description: Some(
+                    "Per-actor GLB of the final motion. Label -> path; clip shot, rendered pose per frame, placement in root nodes.",
+                ),
+                additional_properties: AddlProps::Schema(&SchemaSpec {
+                    ty: TypeSpec::One("string"),
+                    min_length: Some(1),
+                    ..SchemaSpec::EMPTY
+                }),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "beats",
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),

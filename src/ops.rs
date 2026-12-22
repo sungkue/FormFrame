@@ -259,6 +259,13 @@ pub(crate) fn writes(j: &J, dir: &Path, out: &mut Vec<PathBuf>) -> R<()> {
         .into_iter()
         .chain(j["op"].s().is_ok_and(writes_cameras).then_some("cameras"))
         .filter_map(|k| j[k].s().ok())
+        .chain(
+            j["bake_out"]
+                .obj()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, v)| v.s().ok()),
+        )
         .chain(crate::batch::side_outputs(j))
     {
         if is_path(s) {
@@ -361,6 +368,16 @@ impl Base<'_> {
                     self.path(s)?
                 } else {
                     self.input(&field(k), s)?
+                }
+            }
+        }
+        // `shot.bake_out`: actor label -> output GLB
+        if let J::Obj(fields) = j
+            && let Some(J::Obj(outs)) = fields.get_mut("bake_out")
+        {
+            for v in outs.values_mut() {
+                if let Ok(s) = v.s() {
+                    *v = self.path(s)?;
                 }
             }
         }
