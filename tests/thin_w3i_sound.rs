@@ -634,3 +634,104 @@ fn edit_lists_its_audio_sources_and_meters_its_output() {
         "edit {got} LUFS, sound {want} LUFS"
     );
 }
+
+/// Peak of layer `s` in dB, `-inf` for a silent (null) one.
+fn peak(r: &Val) -> f64 {
+    match layer(r, "s", "peak_db") {
+        Val::Null => f64::NEG_INFINITY,
+        v => v.as_f64(),
+    }
+}
+
+#[test]
+fn a_resonator_on_a_followed_actor_sounds() {
+    let dir = TempDir::new("w3i_follow_modal");
+    let steel = r#"{"modal":{"shape":"plate","material":"steel","size_m":0.3}}"#;
+    let bubbles = r#""preset":"bubbles""#.to_owned();
+    let scrape = r#""preset":"scrape""#.to_owned();
+    let driven = format!(r#""source":{{"noise":"pink"}},"chain":[{steel}],"gain_db":-40"#);
+    let struck = format!(r#""source":{steel}"#);
+    let run = |v: f64, body: &str| {
+        let path = dir.path().join(format!("v{v}.json"));
+        trajectory(&path, 30., 90, |t| [1. + v * t, 0., -2.]);
+        peak(&preview(
+            dir.path(),
+            &format!(
+                r#"{{"op":"sound","duration_s":3,"shots":[{{"trajectory":"{}"}}],"layers":[{{"id":"s","follow":"car",{body}}}]}}"#,
+                esc_path(&path)
+            ),
+        ))
+    };
+    for body in [&bubbles, &scrape, &driven, &struck] {
+        let p = run(1., body);
+        assert!(p > -60., "{body} at 1 m/s: {p} dB");
+    }
+    // A resonator driven by its input does not need speed; a strike and friction do.
+    for body in [&bubbles, &driven] {
+        let p = run(0., body);
+        assert!(p > -60., "{body} at rest: {p} dB");
+    }
+    for body in [&scrape, &struck] {
+        let p = run(0., body);
+        assert!(p < -80., "{body} at rest: {p} dB");
+    }
+    // The strike has the speed the actor starts with: 12 dB for four times the speed.
+    let step = run(4., &struck) - run(1., &struck);
+    assert!((9. ..15.).contains(&step), "1 to 4 m/s: {step} dB");
+}
+
+#[test]
+fn a_scrape_gets_louder_with_speed_and_stays_under_the_limiter() {
+    let dir = TempDir::new("w3i_scrape");
+    for seed in 0..3 {
+        let mut last = f64::NEG_INFINITY;
+        for v in [0.1, 0.5, 1., 2., 3., 5., 10.] {
+            let r = preview(
+                dir.path(),
+                &format!(
+                    r#"{{"op":"sound","duration_s":2,"seed":{seed},"shots":[{{"events":[{{"name":"e","video_s":0.2,"speed_mps":{v}}}]}}],"layers":[{{"id":"s","preset":"scrape","on":{{"match":"e"}},"length_s":1}}]}}"#
+                ),
+            );
+            let p = peak(&r);
+            assert!(p <= -1., "{v} m/s: layer peak {p} dB");
+            let gr = r.get("total").get("gr_max_db").as_f64();
+            assert_eq!(gr, 0., "{v} m/s: the limiter works by {gr} dB");
+            let l = r.get("total").get("lufs_i").as_f64();
+            // The plate's lowest mode answers most near 3 m/s, so the level levels off above it.
+            assert!(
+                l > if v > 3. { last - 6. } else { last + 1. },
+                "{v} m/s: {l} LUFS after {last}"
+            );
+            last = l.max(last);
+        }
+    }
+}
+
+#[test]
+fn saturated_presets_carry_no_dc() {
+    let dir = TempDir::new("w3i_dc");
+    let run = |name: &str, body: &str| {
+        let (r, x, sr) = render(
+            dir.path(),
+            &format!("{name}.wav"),
+            &format!(r#"{{"op":"sound","duration_s":4,"layers":[{{"id":"s",{body}}}]}}"#),
+        );
+        let x = mid(&x[sr as usize..]);
+        (peak(&r), x.iter().sum::<f64>() / (2 * x.len()) as f64)
+    };
+    // 800, 3400 and 6000 rpm
+    for hz in [26.67, 113., 200.] {
+        let (p, dc) = run(
+            &format!("engine{hz}"),
+            &format!(
+                r#""preset":"engine_combustion","parts":{{"firing":{{"source":{{"osc":"pulse","duty":0.15,"hz":{hz}}}}}}}"#
+            ),
+        );
+        assert!(dc.abs() < 0.01, "engine at {hz} Hz: mean {dc}");
+        // -3.0 dB before the mean was removed
+        assert!((-6. ..=-3.).contains(&p), "engine at {hz} Hz: {p} dB");
+    }
+    let (p, dc) = run("hum", r#""preset":"electric_hum""#);
+    assert!(dc.abs() < 0.001, "hum: mean {dc}");
+    assert!((-6. ..=-3.).contains(&p), "hum: {p} dB");
+}

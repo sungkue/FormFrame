@@ -1516,6 +1516,14 @@ fn locate(
         if p.throttle {
             sig[Signal::Throttle as usize] = Some(0.);
         }
+        // The strike of a modal source and the tuning of the voice read them once, at the onset.
+        if let Some(g) = follow.and_then(|lb| sc.at_actor(None, lb, o.t)) {
+            let mut onset = *sig;
+            g.signals(&mut onset);
+            for (s, v) in sig.iter_mut().zip(onset) {
+                *s = s.and(v).or(*s);
+            }
+        }
         return Place::Follow;
     }
     let geo = match o.ev {
@@ -2611,7 +2619,7 @@ struct FxRt<'p> {
 }
 
 impl<'p> FxRt<'p> {
-    fn new(def: &'p Fx, ch: usize, sr: f64, pf0: f64, ts: f64, speed: f64) -> Self {
+    fn new(def: &'p Fx, ch: usize, sr: f64, pf0: f64, ts: f64) -> Self {
         let st = match def {
             Fx::Svf { .. } => St::Svf(vec![dsp::Svf::new(); ch], SvfMode::Lp),
             Fx::One { hp, .. } => St::One(vec![dsp::OnePole::default(); ch], *hp),
@@ -2674,7 +2682,8 @@ impl<'p> FxRt<'p> {
             Fx::Formant { .. } => St::Formant(vec![dsp::Formant::default(); ch]),
             Fx::Gain(_) => St::Gain(1.),
             Fx::Modal(m) => {
-                let modes = m.modes(speed, pf0, ts);
+                // driven by its input, not struck: the voice's speed is no amplitude here
+                let modes = m.modes(1., pf0, ts);
                 St::Modal((0..ch).map(|_| dsp::Modal::new(&modes, sr)).collect())
             }
         };
@@ -2867,7 +2876,7 @@ impl<'p> Voice<'p> {
         let speed = spec.sig[Signal::Speed as usize].unwrap_or(1.);
         let fxs = |defs: &'p [Fx], ch: usize| -> Vec<FxRt<'p>> {
             defs.iter()
-                .map(|f| FxRt::new(f, ch, sr, spec.pf0, spec.ts, speed))
+                .map(|f| FxRt::new(f, ch, sr, spec.pf0, spec.ts))
                 .collect()
         };
         let gate = spec.gate / spec.ts;

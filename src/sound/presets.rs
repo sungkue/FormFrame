@@ -38,8 +38,8 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
     (
         "scrape",
         "object sliding on metal: friction noise driving plate modes",
-        "Surface roughness (~1 mm spacing) excites at f = v / spacing: 0.1 m/s -> 100 Hz, 5 m/s -> 5 kHz, into the sliding body's plate modes; friction power ~ v, so level ~ 10 log10(v) dB; speed from the voice's event or follow.",
-        r#"{"parts":{"main":{"source":{"noise":"pink"},"chain":[{"bpf":{"hz":{"from":"speed","map":[[0.1,100],[5,5000]]},"q":0.7}},{"modal":{"shape":"plate","material":"steel","size_m":0.3}}],"gain_db":{"from":"speed","map":[[0.05,-13],[0.5,-3],[1,0],[10,10]]}}}}"#,
+        "Surface roughness (~1 mm spacing) excites at f = v / spacing: 0.1 m/s -> 100 Hz, 5 m/s -> 5 kHz, into the sliding body's plate modes; friction power ~ v, so the friction noise is 10 log10(v) dB, silent at rest, and the plate adds most near 3 m/s, where the band meets its lowest mode; -50 dB takes back the resonance gain of the steel modes. Speed from the voice's event or follow.",
+        r#"{"parts":{"main":{"source":{"noise":"pink"},"chain":[{"bpf":{"hz":{"from":"speed","map":[[0.1,100],[5,5000]]},"q":0.7}},{"modal":{"shape":"plate","material":"steel","size_m":0.3}},{"gain":{"db":-50}}],"gain_db":{"from":"speed","map":[[0,-120],[0.05,-13],[0.5,-3],[1,0],[10,10]]}}}}"#,
     ),
     (
         "debris",
@@ -92,8 +92,8 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
     (
         "engine_combustion",
         "piston engine: firing pulses through an exhaust pipe",
-        "Firing rate = rpm x cylinders / 120 (4-stroke, 4 cylinders, 800 -> 6000 rpm over throttle 0 -> 1: 26.7 -> 200 Hz); exhaust gas ~500 m/s in a ~2 m pipe resonates with an 8 ms round trip (comb); the muffler removes highs (1.2 kHz); saturation shapes the pulses; brown noise = mechanical noise.",
-        r#"{"parts":{"firing":{"source":{"osc":"pulse","duty":0.15,"hz":{"from":"throttle","map":[[0,26.67],[1,200]]}},"chain":[{"comb":{"delay_s":0.008,"feedback":0.5,"damp_hz":2000}},{"lpf":{"hz":1200}}]},"mech":{"source":{"noise":"brown"},"chain":[{"lpf":{"hz":300}}],"gain_db":-14}},"chain":[{"drive":{"db":6,"shape":"soft"}}]}"#,
+        "Firing rate = rpm x cylinders / 120 (4-stroke, 4 cylinders, 800 -> 6000 rpm over throttle 0 -> 1: 26.7 -> 200 Hz); exhaust gas ~500 m/s in a ~2 m pipe resonates with an 8 ms round trip (comb); the muffler removes highs (1.2 kHz); saturation shapes the pulses and shifts their mean, which a 3 Hz high-pass removes (no DC in radiated sound); brown noise = mechanical noise.",
+        r#"{"parts":{"firing":{"source":{"osc":"pulse","duty":0.15,"hz":{"from":"throttle","map":[[0,26.67],[1,200]]}},"chain":[{"comb":{"delay_s":0.008,"feedback":0.5,"damp_hz":2000}},{"lpf":{"hz":1200}}]},"mech":{"source":{"noise":"brown"},"chain":[{"lpf":{"hz":300}}],"gain_db":-14}},"chain":[{"drive":{"db":6,"shape":"soft"}},{"hp1":{"hz":3}},{"gain":{"db":-3}}]}"#,
     ),
     (
         "motor_whine",
@@ -104,8 +104,8 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
     (
         "electric_hum",
         "mains hum (50 Hz and harmonics)",
-        "Mains 50 Hz with 2nd and 3rd harmonics at -12 / -18 dB from nonlinear loads, lightly saturated; 60 Hz grids: pitch_st 3.16 (12 log2(60/50)).",
-        r#"{"parts":{"h1":{"source":{"osc":"sine","hz":50}},"h2":{"source":{"osc":"sine","hz":100},"gain_db":-12},"h3":{"source":{"osc":"sine","hz":150},"gain_db":-18}},"chain":[{"drive":{"db":3,"shape":"soft"}}]}"#,
+        "Mains 50 Hz with 2nd and 3rd harmonics at -12 / -18 dB from nonlinear loads, lightly saturated, mean removed by a 3 Hz high-pass; 60 Hz grids: pitch_st 3.16 (12 log2(60/50)).",
+        r#"{"parts":{"h1":{"source":{"osc":"sine","hz":50}},"h2":{"source":{"osc":"sine","hz":100},"gain_db":-12},"h3":{"source":{"osc":"sine","hz":150},"gain_db":-18}},"chain":[{"drive":{"db":3,"shape":"soft"}},{"hp1":{"hz":3}},{"gain":{"db":-0.8}}]}"#,
     ),
     (
         "fire",

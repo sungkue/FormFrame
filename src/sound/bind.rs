@@ -241,8 +241,10 @@ fn cr(p: &[V], u: f64) -> (V, V) {
     let w = u.clamp(0., last as f64);
     let i = (w.floor() as usize).min(last.saturating_sub(1));
     let f = w - i as f64;
-    let at = |k: usize| p[(i + k).saturating_sub(1).min(last)];
-    let (p0, p1, p2, p3) = (at(0), at(1), at(2), at(3));
+    let (p1, p2) = (p[i], p[(i + 1).min(last)]);
+    // Past an end the path goes on straight, so the end frames keep their full speed.
+    let p0 = if i > 0 { p[i - 1] } else { p1 * 2. - p2 };
+    let p3 = p.get(i + 2).copied().unwrap_or(p2 * 2. - p1);
     let b = p2 - p0;
     let c = p0 * 2. - p1 * 5. + p2 * 4. - p3;
     let d = (p1 - p2) * 3. + p3 - p0;
