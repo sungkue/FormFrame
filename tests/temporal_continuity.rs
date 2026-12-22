@@ -714,10 +714,10 @@ fn material_keys_drive_emission_cpu_and_gpu() {
                 }
             }
         } else {
-            eprintln!(
+            common::gpu_skip(format!(
                 "GPU unavailable ({:?}); material_keys GPU check skipped",
                 gpu.get("renderer_fallback")
-            );
+            ));
         }
     }
 }

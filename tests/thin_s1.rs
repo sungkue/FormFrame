@@ -75,7 +75,7 @@ fn gpu(dir: &Path) -> bool {
     ));
     let gpu = extract_str(&out, "renderer") == Some("gpu");
     if !gpu {
-        eprintln!("Skipping (no hardware OpenGL GPU active)");
+        common::gpu_skip("Skipping (no hardware OpenGL GPU active)");
     }
     gpu
 }

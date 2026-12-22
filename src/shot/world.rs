@@ -248,6 +248,13 @@ impl World {
                 end,
                 &mut acting,
             );
+            let c = cast(actors.as_slice(), labels.as_slice());
+            for w in crate::acting::handling::unanswered_hits(script, &c, &throws)
+                .into_iter()
+                .chain(crate::acting::rest_arm_warnings(script, &c))
+            {
+                crate::system::input_warning(w);
+            }
             if throws != J::Null {
                 acting["throws"] = throws;
             }

@@ -72,7 +72,7 @@ fn planar_antialias_leaves_dry_rough_floor_textures_alone() {
     };
     // planar_reflection fails without a GPU, so probe with a plain shot.
     if extract_str(&render("probe", 0.9, "").0, "renderer") != Some("gpu") {
-        eprintln!("Skip planar antialias GPU test on CPU fallback");
+        common::gpu_skip("Skip planar antialias GPU test on CPU fallback");
         return;
     }
     let off = r#""planar_reflection":{"y":0},"#;
@@ -137,7 +137,7 @@ fn mirror_and_hdri_affect_their_own_surfaces_and_do_not_leak_into_the_next_shot(
     let render = |name, renderer, extra: &str| render_at(name, renderer, extra, 0.);
     let (report, plain) = render("default", "auto", "");
     if extract_str(&report, "renderer") != Some("gpu") {
-        eprintln!("Skip planar and HDRI GPU test on CPU fallback");
+        common::gpu_skip("Skip planar and HDRI GPU test on CPU fallback");
         return;
     }
 

@@ -305,19 +305,24 @@ fn segments(contours: &[Vec<(f32, f32, bool)>], tol: f32) -> Vec<[(f32, f32); 2]
     let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
     for c in contours {
         let n = c.len();
+        if n == 0 {
+            continue;
+        }
         let pt = |i: usize| (c[i % n].0, c[i % n].1);
         let on = |i: usize| c[i % n].2;
-        // start on an on-curve point, or the midpoint of two off-curve ones
-        let (start, first) = match (0..n).find(|&i| on(i)) {
-            Some(i) => (pt(i), i),
-            None => (mid(pt(0), pt(1)), 1),
+        // Start on an on-curve point and walk the other n - 1 points back to it; with none on
+        // the curve, start on the implied midpoint of points 0 and 1 and walk all n points
+        // (1, 2, .., n - 1, 0) as controls before closing.
+        let (start, first, steps) = match (0..n).find(|&i| on(i)) {
+            Some(i) => (pt(i), i, n),
+            None => (mid(pt(0), pt(1)), 0, n + 1),
         };
         let mut cur = start;
         let mut ctrl: Option<(f32, f32)> = None;
-        for k in 1..=n {
+        for k in 1..=steps {
             let i = first + k;
-            let p = if k == n { start } else { pt(i) };
-            let p_on = k == n || on(i);
+            let p = if k == steps { start } else { pt(i) };
+            let p_on = k == steps || on(i);
             match (ctrl, p_on) {
                 (None, true) => {
                     out.push([cur, p]);
@@ -775,6 +780,22 @@ mod tests {
         let first = segs.first().unwrap()[0];
         let last = segs.last().unwrap()[1];
         assert!((first.0 - last.0).abs() < 1e-6 && (first.1 - last.1).abs() < 1e-6);
+        // every control shapes the ring: each of the four arcs bulges to 0.75 on its axis
+        let pts: Vec<(f32, f32)> = segs.iter().map(|s| s[0]).collect();
+        let ext = |f: &dyn Fn(&(f32, f32)) -> f32| pts.iter().map(f).fold(f32::MIN, f32::max);
+        for (name, e) in [
+            ("+x", ext(&|p| p.0)),
+            ("-x", ext(&|p| -p.0)),
+            ("+y", ext(&|p| p.1)),
+            ("-y", ext(&|p| -p.1)),
+        ] {
+            assert!((e - 0.75).abs() < 0.02, "{name} extent {e}");
+        }
+    }
+
+    #[test]
+    fn an_empty_contour_draws_nothing() {
+        assert!(segments(&[vec![]], 0.01).is_empty());
     }
 
     #[test]

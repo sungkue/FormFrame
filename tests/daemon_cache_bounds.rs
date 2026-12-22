@@ -243,7 +243,7 @@ fn gpu_resident_assets_of_new_files_do_not_outlive_a_zero_budget() {
         }
         let result = res.get("result");
         if result.get("renderer") != &Val::Str("gpu".into()) {
-            eprintln!("Skipping GPU resident cache bound (no hardware OpenGL GPU active)");
+            common::gpu_skip("Skipping GPU resident cache bound (no hardware OpenGL GPU active)");
             return;
         }
         let metrics = res.get("metrics");

@@ -53,7 +53,11 @@ fn has_gpu(dir: &Path) -> bool {
         jstr(&model),
         jstr(&out)
     ));
-    res.contains(r#""renderer":"gpu""#)
+    let gpu = res.contains(r#""renderer":"gpu""#);
+    if !gpu {
+        common::gpu_skip("GPU probe rendered on the CPU");
+    }
+    gpu
 }
 
 fn write_quad_glb(
@@ -456,7 +460,7 @@ vec4 shade_custom() {
 fn noise_glsl_compiles() {
     let dir = TempDir::new("noise_glsl");
     if !has_gpu(dir.path()) {
-        eprintln!("Skipping noise GLSL compile: no GPU context");
+        common::gpu_skip("Skipping noise GLSL compile: no GPU context");
         return;
     }
     let model = dir.path().join("quad.glb");
