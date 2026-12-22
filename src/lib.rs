@@ -31,6 +31,7 @@ mod framing;
 pub mod gate;
 pub mod gpu;
 mod grip_qa;
+mod guide;
 pub mod image;
 pub mod img_decode;
 mod inspect;

@@ -8,7 +8,7 @@
 
 - **모델링 · 정량 QA (`make-model`, `mesh-polish`, `retopo`, `bake-maps`, `mesh-qa`, `shape-diff`)**: 내장 절차적 모델링, 모서리 베벨·음각 홈, QEM 단순화, 곡률/캐비티/마모 PBR 베이킹, 폐쇄 루프 조형 진단.
 - **자동 리깅 · 모션 파이프라인 (`rig`, `retarget`, `clip-edit`, `silhouette-fit`, `score`, `undo`)**: 복셀 측지선 스키닝, 멀티뷰·실루엣 모캡, 120Hz 2차 물리, 무비디오 키포즈 합성, 트랜잭션 롤백.
-- **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스(`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`)와 2종 진단 패스(`zebra`, `curvature`)를 지원한다.
+- **자동 GPU / CPU 렌더 · VFX (`shot`, `start`, `shell`, `trails`)**: `shot`과 `shell`은 기본 `--renderer auto`로 무의존성 OpenGL 4.3/3.3+(`WGL`/`EGL`)를 우선 사용하고 불가 시 비트 결정론 CPU(`--renderer cpu`)로 자동 폴백한다. HDR PBR, AgX/ACES/Hable 톤매핑, 볼류메트릭 구름·지형·인스턴싱, 수묵 NPR 셰이더, 6종 AOV 패스(`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`)와 2종 진단 패스(`zebra`, `curvature`)를 지원한다.
 - **컷신 편집 · DAG 배치 (`edit`, `framing-qa`, `beat-detect`, `batch`)**: 멀티샷 `xfade`·다중 오디오 믹싱, 무렌더 구도 QA, 비트 검출, 상주 데몬(Named Pipe / Unix 도메인 소켓) 기반 병렬 배치를 제공한다.
 - Rust 2024 에디션을 지원하는 도구 체인으로 오프라인 빌드할 수 있다. MP4 컷신 예제를 포함한 영상·오디오 처리에는 `PATH`의 `ffmpeg`와 `ffprobe` 5.1 이상이 필요하다. 실행 파일을 직접 지정하려면 `FORMFRAME_FFMPEG`에 `ffmpeg` 경로를 설정하고 `ffprobe`를 같은 폴더에 둔다.
 
@@ -104,17 +104,17 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 
 ### CPU / GPU 렌더 품질 (`--renderer cpu|gpu|auto`)
 
-`shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO, 2×2 슈퍼샘플링과 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. `ssaa: 2`에서는 가로·세로를 각각 두 배로 키운 작업 화면이 8,388,608픽셀을 넘으면 요청을 거부한다.
+`shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO와 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. 2×2 슈퍼샘플링은 기본으로 꺼져 있으며 `ssaa: 2`로 켠다. 가로·세로를 각각 두 배로 키운 작업 화면이 작업 메모리 예산(`--mem-mb`)을 넘으면 요청을 거부한다.
 
-`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스·영상 및 `720p+`·`atmosphere`·`terrain`·`instances`·`vfx_particles` 스틸은 `FORMFRAME_GPU_WAIT_S`(기본 60초)까지 GPU를 기다린 뒤 CPU로 폴백하고(`"GPU busy for {N} s"`), 소형 일반 스틸만 즉시 CPU로 폴백한다(`"GPU busy with another shot"`). `custom_shader`, `screen_shaders` 또는 동적 `shell`을 쓰는 장면은 제한 없이 대기한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 `custom_shader`와 `screen_shaders`는 `auto`에서도 GPU가 필요하다. `shell` 폴백은 이유 문자열 없이 실제 `renderer`만 보고한다. `formframe tool describe --op shot --fields renderer --json`으로 설정을 확인한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
+`shot` 기본값 `auto`는 GPU를 먼저 탐지하고 사용할 수 없으면 CPU로 폴백한다. 화면·텍스처 크기나 로컬 광원·그림자 레이어 수가 GPU 한도를 넘을 때, `material_overrides[].optics`나 `zebra`/`curvature` 패스를 쓸 때도 CPU로 폴백한다. 다른 동시 샷이 GPU를 쓰는 중이면 시퀀스·영상 및 `720p+`·`atmosphere`·`terrain`·`instances`·`vfx_particles` 스틸은 `FORMFRAME_GPU_WAIT_S`(기본 60초)까지 GPU를 기다린 뒤 CPU로 폴백하고(`"GPU busy for {N} s"`), 소형 일반 스틸만 즉시 CPU로 폴백한다(`"GPU busy with another shot"`). GPU 전용 기능이나 동적 `shell`을 쓰는 장면은 제한 없이 대기한다. 실제 백엔드는 `renderer`, 폴백 이유는 `renderer_fallback`, GPU 장치는 `gpu_device`로 확인한다. `--renderer auto|gpu|cpu`, `FORMFRAME_RENDERER` 또는 `shot.renderer`로 선택하며 명시적 `cpu`는 VRAM 0B와 비트 결정론 경로를 제공한다. `gpu`는 사용 불가 시 오류이며 GPU 전용 기능인 `custom_shader`, `screen_shaders`, `planar_reflection`, `hdri`, `vfx_combustion`, `point_lights[].glow`는 `auto`에서도 GPU가 필요하다. `shell`도 폴백하면 `renderer`, `renderer_used`와 함께 `renderer_fallback`에 이유를 보고한다. `formframe tool describe --op shot --fields renderer --json`으로 설정을 확인한다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
-`appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 8192이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
+`appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max`를 생략하면 원본 해상도를 유지하고, 지정하면 한 변이 그 값(최대 8192)을 넘는 텍스처만 줄인다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
 ```json
 {"op":"shot","model":"hero.glb","clip":"Idle","frame":12,"output":"hero.png","width":1920,"height":1080,"quality":"high","background":{"top":[37,48,68],"bottom":[108,111,118]},"floor":true,"exposure":1.1,"fog":{"color":[105,113,128],"start":5,"end":12},"bloom":{"threshold":0.85,"intensity":0.35,"radius":6},"dof":{"aperture":2}}
 ```
 
-배경은 0–255 RGB, 상하 그라데이션(`horizon`, `horizon_y`, `clouds`, `stars`, `seed` 절차적 하늘 포함), 또는 `{"image":"backdrop.png"}`를 받는다. 이미지 배경은 중앙을 기준으로 화면을 채운다. `shot`의 PNG와 PNG 시퀀스는 `background: "transparent"`로 RGBA를 출력한다. 안개(`fog`)는 `start`/`end` 거리와 선택적 지수 `density`(0~8)를 지원하며 `focus_distance`와 함께 카메라 공간 모델 단위를 사용한다(초점 거리 생략 시 카메라 타깃에 맞춤). 블룸 반경·심도 흐림·색수차(`chromatic_aberration`, 0~5)·샤프닝(`sharpen`, 0~1)은 최종 출력 픽셀 기준이며 RGB 후처리는 다른 패스 값에 영향을 주지 않는다. `shot`/`start`/`compare`/`sheet` 모두 `look_preset`(`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`)으로 기본 필름·조명 설정을 한 줄로 지정할 수 있다(개별 필드 명시 시 프리셋을 덮어씀).
+배경은 0–255 RGB, 상하 그라데이션(`horizon`, `horizon_y`, `clouds`, `stars`, `seed` 절차적 하늘 포함), 또는 `{"image":"backdrop.png"}`를 받는다. 이미지 배경은 중앙을 기준으로 화면을 채운다. `shot`의 PNG와 PNG 시퀀스는 `background: "transparent"`로 RGBA를 출력한다. 안개(`fog`)는 `start`/`end` 거리와 선택적 지수 `density`(0~8)를 지원하며 `focus_distance`와 함께 카메라 공간 모델 단위를 사용한다(초점 거리 생략 시 카메라 타깃에 맞춤). 블룸 반경·심도 흐림·색수차(`chromatic_aberration`, 0~5)·샤프닝(`sharpen`, 0~1)은 최종 출력 픽셀 기준이며 RGB 후처리는 다른 패스 값에 영향을 주지 않는다. `shot`/`start`/`compare`/`sheet` 모두 `look_preset`(`studio_pbr`, `cinematic_agx` 등, 전체 목록 `formframe tool preset look --json`)으로 기본 필름·조명 설정을 한 줄로 지정할 수 있다(개별 필드 명시 시 프리셋을 덮어씀).
 
 블룸은 톤매핑 전에 선형 HDR 픽셀을 여러 해상도에서 퍼뜨린다. 예를 들어 `threshold: 2`는 선형 RGB의 최대 채널이 2를 넘는 부분만 선택한다. `tonemap_mode`는 `aces`·`agx`·**`hable`**을 지원하며, **`lens`**(`motion_blur`·`halation`·`distortion`·`anamorphic_streaks`/`ghosts`·`dof_anamorphic`·`grade`), **`atmosphere`**(Kasten-Young 태양 투과율 + GPU 3D 볼류메트릭 구름·구름 지면 그림자), **`terrain`**(로그폴라 산악/계곡 지형 + 지층·설선·장거리 셀프섀도우 베이크), **`instances`**(OpenGL 인스턴싱 스캐터·바람 `wind_sway`·왕관 자기그림자 `crown_shadow`), 1줄 시네마틱 프리셋 `look_preset`(`cine_golden_hour`·`cine_anamorphic`·`cine_storm`·`cine_epic_exterior`), `hero_metal`(`glint_cap`)·`foliage` 재질 프리셋을 통해 토큰과 속도를 희생하지 않고 실사 영화 수준의 외관 씬을 한 번에 렌더한다. 톤매핑 후 `exposure`와 `color_balance`의 채널별 `lift`, `gamma`, `gain`을 적용한다. 세 벡터의 중립값은 모두 `[1,1,1]`이다. `vignette`는 0~1 강도 또는 `{strength,radius,softness}` 객체다. `grain`은 `{strength,size}`로 설정하며 같은 프레임 번호와 좌표에서 같은 패턴을 만든다.
 
@@ -124,7 +124,7 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 
 `attach_actor`는 0부터 시작하며 최상위 `model`이 있으면 그 모델이 0번이다. `attach_bone`만 주면 0번 배우를 사용한다. 부착한 광원의 `pos + offset`과 `dir`은 배우 또는 본의 로컬 좌표다. `light_keys` 안의 광원 배열은 같은 종류의 기본 광원을 `id`로 찾고, ID가 없으면 배열 순서로 찾는다. `pos`, `color`, `intensity`, `range`와 방향 기반 스폿의 `dir`을 보간한다. `light_track_out`은 부착과 보간을 적용한 위치와 방향을 저장한다.
 
-`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `wet_asphalt`(줄눈 없음), `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 등 셰이더와 재질 `preset`을 지원하며(전체 목록 `formframe tool preset shader`, `tool preset material`), 비실사(NPR) 쉐이딩(`cel_ramp`, `ink_wash`, `rim_light`, `sss_wrap`)·가변 AOV 외곽선/수묵 갈필(`outline`: `mode`, `dry_brush`, `ink_noise`)·색분리 공기원근(`aerial_fog`)·화면 공간 빛내림(`god_rays`) 및 분위기 프리셋 `look_preset`(`studio_pbr`/`cinematic_agx`/`night_interior`/`daylight_exterior`/`clay_turntable`/`preview_fast` + NPR 3종 `ink_wash_drama`/`stylized_cel`/`dark_fantasy_rim`)으로 JSON 입력을 압축할 수 있다(미사용 시 렌더 오버헤드 0%, 1스레드 vs 멀티스레드 픽셀 SHA-256 완전 일치). 또한 `vfx_particles`(`smoke`/`ink_puff` 알파 침식 및 소프트 뎁스 페이드)·`ghost_trail`(스키닝 잔상)·`impact_frames`(`impact_flash`/`shockwave_warp`)와 모션/물리 이벤트 `trigger`(`on_contact`/`on_hitstop`/`bone_speed_above`), 그리고 무음 보정 없이 실루엣 대비·VFX 차폐·하이라이트 백화를 리포트하는 `result.visual_readability` 센서를 지원한다. `ssr`·`ssgi`·`ao_strength`도 함께 쓸 수 있으며 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 결정론적으로 렌더링한다.
+`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `wet_asphalt`(줄눈 없음), `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 등 셰이더와 재질 `preset`을 지원하며(전체 목록 `formframe tool preset shader`, `tool preset material`), 비실사(NPR) 쉐이딩(`cel_ramp`, `ink_wash`, `rim_light`, `sss_wrap`)·가변 AOV 외곽선/수묵 갈필(`outline`: `mode`, `dry_brush`, `ink_noise`)·색분리 공기원근(`aerial_fog`)·화면 공간 빛내림(`god_rays`) 및 분위기 프리셋 `look_preset`(NPR 3종 `ink_wash_drama`/`stylized_cel`/`dark_fantasy_rim` 포함)으로 JSON 입력을 압축할 수 있다(미사용 시 렌더 오버헤드 0%, 1스레드 vs 멀티스레드 픽셀 SHA-256 완전 일치). 또한 `vfx_particles`(`smoke`/`ink_puff` 알파 침식 및 소프트 뎁스 페이드)·`ghost_trail`(스키닝 잔상)·`impact_frames`(`impact_flash`/`shockwave_warp`)와 모션/물리 이벤트 `trigger`(`on_contact`/`on_hitstop`/`bone_speed_above`/`at_frames`), 그리고 무음 보정 없이 실루엣 대비·VFX 차폐·하이라이트 백화를 리포트하는 `result.visual_readability` 센서를 지원한다. `ssr`·`ssgi`·`ao_strength`도 함께 쓸 수 있으며 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 결정론적으로 렌더링한다.
 
 창문 유리에는 `{"match":"pane*","shader":"interior_window","bump_scale":0.5,"wear":0.3,"secondary_color":[3,1.4,0.5]}`를 사용한다. 수직 창의 시선 방향으로 가상의 벽과 커튼을 계산한다. 방 간격은 `1/bump_scale` m이고 `wear`는 커튼을 닫는 정도다. 고정 `emissive`를 지정하면 실내 발광 패턴을 덮어쓴다. 잎에는 `foliage`를 적용한다. 모델러의 JSON box가 `"bevel":"micro"`를 사용하면 가장 짧은 변의 2% 이내에서 최대 5mm까지 모서리를 깎는다. 기존 메시에는 적용되지 않는다.
 
@@ -148,6 +148,8 @@ JSON 작업 예시는 아래와 같다. 요청 파일을 `formframe submit --aut
 
 멀티뷰 모션 파이프라인에 처음 보는 캐릭터를 넣을 때는 원본 2D 관절과 카메라 JSON, 대상 모델, 원본 영상 경로, 게임이 정한 예고·히트·회복 초만 지정한다. 원본별 폴더와 버전을 사용한다. 모델의 본 목록이나 적중 원본 프레임을 미리 작성할 필요가 없다. 영상 없는 작업은 영상·장노출 단계를 생략할 수 있다.
 
+표의 `tri`·`contacts`·`bake`는 각각 `triangulate`·`contact-detect`·`retarget` 단계에 붙인 예시 id다. 배치 골격은 `formframe tool template multiview_mocap --json`으로 확인한다.
+
 | 자동으로 결정하는 값 | 결과에서 확인할 곳 |
 |---|---|
 | 관절 후보, 패널별 좌우, 관측이 안정된 원본 범위 | tri의 panel_selection, flagged, reliable_range |
@@ -168,18 +170,18 @@ auto는 이름과 좌우 표기, 대칭 팔다리의 공통 조상, 관절 위�
 - 3D 방향 오차는 `tracks`, 2D 픽셀 오차는 `views2d`와 `cameras`를 함께 주어 측정한다. `mapping`을 생략하면 자동 추론한다. `source_frames`, `retime`, `keys` 중 하나로 원본과 클립을 대응시킨다. 부위 정확도는 `100 / (1 + mean(사용 가능한 정규화 오차))`이다. 정규화 오차는 평균 픽셀 오차 / `error_threshold_px`(기본 6)와 평균 방향 오차 / `error_threshold_deg`(기본 15)다. 전체 점수는 측정된 부위 점수의 산술평균이다. `samples`는 유효한 오차가 있는 프레임 수이며 참조가 없으면 전체 프레임 수다.
 - 최대 오차는 임계값 대비 비율로 고른다. `timeline: true`는 매 프레임의 최악 부위와 측정된 최대 오차를 추가한다. `source_peak_speed_frame`과 `source_peak_speed_time_s`는 클립 시간축으로 샘플링한 원본의 최대 이동 구간 끝을 원본 프레임과 초로 표시한다. 3D 참조가 없으면 패널의 픽셀 이동량을 사용한다. `timing_delta_ms`는 두 피크의 **클립 시간축** 차이로, 양수면 클립이 늦다. `color_mode: "error"`는 오차 0, 임계값, 임계값 2배를 각각 녹색, 노랑, 빨강으로 표시한다. 참조가 없으면 시간색을 쓴다. `time_ticks: true`는 주 마커에 시간·히트·최대 오차를 표시하며 간격은 `tick_interval_s`로 정한다. 정확도가 있으면 기본 HUD가 점수가 낮은 부위부터 보여 준다.
 - AI 편집 예시로 `parts.back_left.worst_windows`에서 `from_frame: 3, to_frame: 5`를 읽었다면 같은 fps의 `clip-edit`에 `"deltas":[{"bone":"LeftCalf","from_frame":3,"to_frame":5,"rot_deg":[0,0,-8]}]`처럼 클립 프레임 범위를 복사한다. 회전축과 각도는 해당 자세를 보고 정한 뒤 같은 참조로 다시 측정한다.
-- diff는 clips의 첫 클립을 기준으로 나머지 최대 15개와 비교한다. score는 입력 접지 마스크 길이가 다르면 자동 검출하고 warnings에 이유를 기록한다.
+- diff는 clips의 첫 클립을 기준으로 나머지 클립을 각각 비교한다. 결과가 IPC 한도(8 MiB)를 넘으면 클립을 나눠 요청한다. score는 입력 접지 마스크 길이가 다르면 자동 검출하고 warnings에 이유를 기록한다.
 - **`score` · `trails` 물리 역학 & 무레퍼런스 창작 검수**: 엔진이 잘라내거나 대체하거나 무시한 필드는 모두 응답 최상위 `adjusted` 배열(`{field, got, used, why}`)에 남고, `score`는 수치 진단과 바로 실행 가능한 `suggested_patches`(`clip-edit` · `game-timing` · `retarget`)를 생성한다. 스키닝 메시 체적 및 부착 소품(`assemble`)에서 부위별 질량·관성을 자동 추정(비폐쇄 메시는 캡슐 폴백)하며 `mass_preset`(`unarmed`/`light_blade`/`heavy_weapon`/`quadruped_beast`)과 `density_overrides`를 지원한다. `hitstops`와 `impact_frames`(±`impact_margin_frames`, 기본 2프레임)는 감점에서 자동 면제되며, **레퍼런스 영상 없는 `keyposes`/절차적 액션 창작에서도** ① 타격 프레임이 아닌 구간의 각가속도 팝핑 구간(`kinematics.popping_spans` → `clip-edit.smooth_spans` · `game-timing` 패치), ② `contact-detect` 산출물 또는 `score.contacts` 대비 무게중심이 지지 다각형 밖으로 벗어나는 구간(`com_support.drift_spans` → 디딤 발을 고정한 채 상체 `balance_bone` 보정 `clip-edit.deltas` · `game-timing` 패치)을 프레임 범위와 함께 정밀하게 짚어 준다. 결과의 `arc_metrics`는 곡률/비틀림 킹크(`kink_frames`), PCA 평면성(`planarity_rms_m`), 가감속 간격비(`peak_to_median_spacing`, `uniformity_index`, `robotic_linear`)를, `dynamics`는 저크 스파이크·CoM 지지 다각형/대시 기울기·운동 사슬 피크 시차(ms)·모멘텀 대비 팔로스루 시간(`follow_through_ms`, `expected_follow_through_ms`, `follow_through_ratio`)을 보고한다. `inspect`는 본별 로컬 회전축 힌트(`twist`, `flexion`, `limb_axes`)를 출력하며, `silhouette-fit`은 `views2d` 제공 시 신뢰도 가중(`keypoint_confidence_min`) + 폐색 보강 소프트 앵커로 관절 이탈과 좌우 반전을 막는다. 기본 휴머노이드 QA 템플릿은 `profiles/humanoid-qa.json`, 임계값 기본값은 `profiles/thresholds.json`에 있다.
 
-AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으로 확인한다.
+AI용 전체 JSON 스키마(약 890 KB)와 내장 레시피는 다음 명령으로 확인한다.
 
 ~~~powershell
 .\target\release\formframe.exe tool describe --json
 ~~~
 
-배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`와 `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 NTFS를 사용한다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 1~256), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 256~65536)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 Windows가 코어를 선택한다. `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
+배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`, `results/master_modeling_demo/`, `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 파일 시스템(Windows는 NTFS)에 둔다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 1~256), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 최소 256)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 운영체제가 코어를 선택한다. Windows에서는 `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
 
-`--cpu-pct`(10~100, Windows 기본 80)는 데몬과 자식 인코더에 함께 적용한다. 100은 CPU 제한을 해제한다. 스레드 수와 메모리 예산은 데몬 시작 시 결정한다. 캐시 기본 예산은 물리 RAM의 25%다. `FORMFRAME_CACHE_TTL_S`의 기본값은 0이며 양수로 설정하면 지정한 초가 지난 미사용 모델과 GPU 자산을 회수한다.
+`--cpu-pct`(10~100, Windows 기본 80)는 데몬과 자식 인코더에 함께 적용한다. 100은 CPU 제한을 해제한다. 이 제한은 Windows에서만 강제된다. macOS·Linux에서는 기본 작업 스레드 수만 정하므로 `--threads`를 쓴다. 스레드 수와 메모리 예산은 데몬 시작 시 결정한다. 캐시 기본 예산은 물리 RAM의 25%다. `FORMFRAME_CACHE_TTL_S`의 기본값은 0이며 양수로 설정하면 지정한 초가 지난 미사용 모델과 GPU 자산을 회수한다.
 
 `png_seq`는 각 작업 스레드가 PNG를 임시 파일에 쓰고, 렌더가 끝나면 완성된 프레임을 하드 링크로 공개한다. 프레임별 디스크 동기화가 필요하면 `FORMFRAME_FSYNC=1`을 설정한다. 단일 이미지와 배치 영수증은 항상 동기화한다. 서버는 스레드 수에 따라 동시 파이프 연결 255~512개(`threads×4` 클램프), 비동기 작업 레코드 1,024~4,096개(`workers×32` 클램프)까지 확장한다. 모델·모션·물리·오디오 등은 분야별 고정 상한 없이 하나의 RAM 예산을 공유한다. [캐시 사용법](CLI.md#캐시-사용법)에서 예산과 재사용 조건을 확인할 수 있다.
 
@@ -197,7 +199,7 @@ AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으�
 '{"op":"inspect","model":"./assets/character.glb"}' | .\target\release\formframe.exe submit --standalone --json -
 ~~~
 
-상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. `formframe serve`로 데몬을 띄우면 Windows에서는 공용 로컬 파이프 `\\.\pipe\formframe-v1.shared-<id>`, macOS·Linux에서는 Unix 도메인 소켓 `/tmp/ff-<UID>/shared-<id>.sock`에 요청당 한 번 연결한다(`--pipe`는 호환용 별칭이며 공용 데몬을 그대로 사용한다). 정확한 `<id>`(패키지·스키마·에디션 해시)는 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. 요청은 8바이트 호환성 태그 뒤에 4바이트 little-endian uint32 길이 접두사와 UTF-8 JSON을 붙인다. 응답은 4바이트 little-endian uint32 길이 접두사 뒤에 UTF-8 JSON이 오며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
+상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. `formframe serve`로 데몬을 띄우면 Windows에서는 공용 로컬 파이프 `\\.\pipe\formframe-v1.shared-<id>`, macOS·Linux에서는 Unix 도메인 소켓 `/tmp/ff-<UID>/shared-<id>.sock`에 요청당 한 번 연결한다(`--pipe`는 호환용 별칭이며 공용 데몬을 그대로 사용한다). 정확한 `<id>`(패키지·스키마·에디션·프리셋 팩 해시)는 `serve`가 stderr에 쓰는 `ready <주소>` 줄에서 읽는다. 요청은 8바이트 호환성 태그 뒤에 4바이트 little-endian uint32 길이 접두사와 UTF-8 JSON을 붙인다. 응답은 4바이트 little-endian uint32 길이 접두사 뒤에 UTF-8 JSON이 오며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
 
 ## 명시적 프로파일을 쓰는 경우
 
@@ -221,7 +223,7 @@ AI용 전체 JSON 스키마(약 780 KB)와 내장 레시피는 다음 명령으�
 ## 실행 범위와 재검증
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
-- 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 선택한 인코더에 순서대로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
+- 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 선택한 인코더에 순서대로 보내고, 같은 배치의 모델을 재사용한다. Windows에서는 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 대규모 병렬 작업 시 `--mem-mb`로 작업 메모리 예산을 확장할 수 있다. 모델 크기는 이 예산으로 제한하며, 외부 버퍼와 이미지를 합친 모델 버퍼의 상한은 128 MiB다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
 - 전체 테스트에는 빌드 도구와 `ffmpeg`/`ffprobe` 5.1 이상이 필요하다. `tests/pipeline.rs`는 Python 3으로 `tests/verify.py`를 실행한다.
 
 ~~~powershell
@@ -246,7 +248,7 @@ cargo build --release --offline
 
 ### 메시 단순화, 텍스처 베이킹과 얼굴 애니메이션
 
-`mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(`1..=4`)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`make-model` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
+`mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(1 이상, 기본 2)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`make-model` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
 
 `retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `instant_meshes` 모드는 외부 Instant Meshes로 리메시하며 `tool_path`로 실행 파일을 지정할 수 있다(`unwrap_uv`는 `skin_aware`와 같은 UV 아틀라스). 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
 
@@ -284,11 +286,11 @@ cargo build --release --offline
 
 같은 데몬에 `{"op":"job-status","job_id":"…"}`를 보내면 상태와 경과 시간을, 영상 렌더 중에는 완료 프레임 수도 확인할 수 있다. `job-wait`는 `job_id` 하나 또는 `job_ids` 배열을 받아 입력 순서대로 `jobs`를 반환한다. `"any":true`는 요청한 작업 중 하나가 완료·실패·취소되는 즉시 깨우며, 기본값은 모든 작업을 기다린다. `completed_ids`는 종료된 작업 ID를 입력 순서로 담고, `all_done`은 모두 종료됐는지 나타낸다. 대기 조건을 충족하기 전에 `timeout_ms`가 지나면 `timed_out`이 참이 된다. `job-cancel`로 취소를 요청한 뒤 `job-wait`에서 `canceled`를 확인하면 해당 작업의 정리가 끝난 상태다. `job-list`는 선택한 `status`로 목록을 거른다. 데몬은 스레드 수에 따라 1,024~4,096개 작업 레코드(보관 예산 적용)를 기억하며 재시작하면 기록이 사라진다.
 
-배치의 `max_parallel`(1~256, 기본값은 스레드 수와 256 중 작은 값)로 동시 액션 수를 정한다. 각 액션은 고유한 이름·버전 조합을 사용한다. 배치는 단계의 `@id` 참조로 실행 순서를 정한다. 독립 단계는 `--threads` 범위에서 동적·병렬 실행하고 렌더 단계는 `--renders` 제한도 따른다. 응답 순서는 매니페스트와 같다. 단계에 `"only_if_pass":"@qa"`를 넣으면 앞선 QA의 `result.status`가 `pass`일 때만 실행한다. `warn`과 `fail`은 이유와 함께 `skipped`로 기록한다. `"async":true`인 단계는 별도 작업 ID를 받으며 완료 시 캐시 영수증을 쓴다. 비동기 단계의 결과를 참조하는 후속 단계에도 `"async":true`가 필요하다.
+배치의 `max_parallel`(1~256, 기본값은 스레드 수와 256 중 작은 값)로 동시 액션 수를 정한다. 각 액션은 고유한 이름·버전 조합을 사용한다. 배치는 단계의 `@id` 참조로 실행 순서를 정한다. 독립 단계는 `--threads` 범위에서 동적·병렬 실행하고 렌더 단계는 `--renders` 제한도 따른다. 응답 순서는 매니페스트와 같다. 단계에 `"only_if_pass":"@qa"`를 넣으면 앞선 QA의 `result.status`가 `pass`나 `ok`이거나 `passed`가 `true`일 때 실행한다. `warn`과 `fail`은 이유와 함께 `skipped`로 기록한다. 판정이 없는 결과를 참조하면 그대로 실행하고 `adjusted`에 `dependency_has_no_verdict`를 남긴다. `"async":true`인 단계는 별도 작업 ID를 받으며 완료 시 캐시 영수증을 쓴다. 비동기 단계의 결과를 참조하는 후속 단계에도 `"async":true`가 필요하다.
 
 ### 조명 큐, 카메라 트랙과 음악 비트
 
-`shot.light_keys`는 오름차순 프레임 키를 받는다. 각 키의 `key_dir`, `fill_dir`, `rim_dir`은 월드 좌표에서 광원 쪽을 가리킨다. 방향은 구면 보간하고, 색·강도·`ambient`·`exposure`는 구간 시작 키의 `curve`에 따라 보간한다. 각 키에서 생략한 값은 선택한 조명 프리셋을 따른다. 색은 선형 RGB이며 1이 흰색이다. HDR 플래시에는 1보다 큰 값을 쓸 수 있다.
+`shot.light_keys`는 오름차순 프레임 키를 받는다. 각 키의 `key_dir`, `fill_dir`, `rim_dir`은 월드 좌표에서 광원 쪽을 가리킨다. 방향은 구면 보간하고, 색·강도·`ambient`·`exposure`는 구간 시작 키의 `curve`에 따라 보간한다. 각 키에서 생략한 값은 앞 키의 값을 유지하고, 첫 키에서는 선택한 조명 프리셋(`atmosphere`가 있으면 그 태양 포함)을 따른다. 색은 선형 RGB이며 1이 흰색이다. HDR 플래시에는 1보다 큰 값을 쓸 수 있다.
 
 `camera_out`과 `light_track_out`은 렌더와 같은 프레임 번호·시간을 기록한다. `passes: []`와 함께 쓰면 영상 출력 경로 없이 트랙만 계산한다. 기본 좌표계는 glTF이고 `track_space: "unity"`는 Z축을 반전한다. Unity 카메라 회전은 로컬 +Z가 target을 향하고 +Y가 up을 향하는 XYZW 쿼터니언이다. 배치 후속 단계에서는 `@shot_id.camera_track`, `@shot_id.light_track`으로 경로를 참조한다.
 
@@ -296,7 +298,7 @@ cargo build --release --offline
 {"op":"shot","model":"hero.glb","end_frame":30,"passes":[],"track_space":"unity","camera_out":"camera.json","light_track_out":"lights.json","light_keys":[{"frame":0,"exposure":0.2},{"frame":15,"key_color":[1,0.2,0.05],"exposure":3},{"frame":30,"exposure":1}]}
 ```
 
-`{"op":"beat-detect","audio":"music.mp4","fps":30,"beats_per_bar":4}`는 PATH의 ffmpeg로 첫 오디오 구간(기본 최대 600초)을 읽는다. `bpm`, `beat_period_s`, `confidence`와 함께 비트·마디 첫 박·온셋·강한 에너지 피크를 초와 프레임으로 돌려준다. `sensitivity`가 높을수록 약한 온셋도 잡는다. 배치에서 `@beats.result.downbeats_frames`로 컷 후보를 읽을 수 있다. 마디 시작은 반복되는 강세로 추정하며, 주기성이 검출되지 않으면 비트 그리드가 비어 있다.
+`{"op":"beat-detect","audio":"music.mp4","fps":30,"beats_per_bar":4}`는 PATH의 ffmpeg로 오디오 전체를 읽는다. `max_duration_s`를 주면 그 길이까지만 분석하고 자른 사실을 `adjusted`에 남긴다. `bpm`, `beat_period_s`, `confidence`와 함께 비트·마디 첫 박·온셋·강한 에너지 피크를 초와 프레임으로 돌려준다. `sensitivity`가 높을수록 약한 온셋도 잡는다. 배치에서 `@beats.result.downbeats_frames`로 컷 후보를 읽을 수 있다. 마디 시작은 반복되는 강세로 추정하며, 주기성이 검출되지 않으면 비트 그리드가 비어 있다.
 
 Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `align`, `root-motion`, `silhouette-fit`의 `keep_static_bones: true`로 정지 관절의 회전과 루트 관절의 이동을 바인드 포즈로 기록할 수 있다. 기본값은 false다.
 
@@ -308,7 +310,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 {"op":"silhouette-fit","model":"actor.glb","source_clip":"Raise","video":"source.mp4","cameras":"cameras.json","clip":"RaiseFit","output":"raise_fit.glb","panels":["side","q45","front"],"keyframes":[0,4,8,12],"auto_align_frames":true}
 ```
 
-배경색은 패널 테두리에서 추정한다. 배경이 복잡하면 `bg_color`와 `bg_threshold`를 지정하거나 원본과 같은 크기·프레임 시각의 흰색 전경/검은색 배경 영상 경로를 `mask_video`에 넣는다. 작업 해상도 `work_size`는 기본 96, 범위는 32~512다. 시간 대응을 알고 있으면 `source_frames` 또는 `retime`을 지정한다. 자동 정렬 결과는 `matched_source_frames`에 원본 영상의 프레임 번호로 기록된다.
+배경색은 패널 테두리에서 추정한다. 배경이 복잡하면 `bg_color`와 `bg_threshold`를 지정하거나 원본과 같은 크기·프레임 시각의 흰색 전경/검은색 배경 영상 경로를 `mask_video`에 넣는다. 작업 해상도 `work_size`는 기본 96, 최소 32이며 상한은 작업 메모리 예산이 정한다(최대 32767). 시간 대응을 알고 있으면 `source_frames` 또는 `retime`을 지정한다. 자동 정렬 결과는 `matched_source_frames`에 원본 영상의 프레임 번호로 기록된다.
 
 `score`에 `video`와 `cameras`를 주면 `metrics.silhouette_iou_pct.value`에 패널·프레임 평균을 백분율로 기록한다. 기본 기준은 75% 미만 경고, 60% 미만 실패다. `detail.silhouette`에서 최저 프레임과 패널별 평균을 확인한다. `compare`의 `clips[].overlay`에 `video`, `cameras`, `panel`, `diff_silhouette: true`를 지정하면 초록은 겹친 영역, 빨강은 영상에만 있는 영역, 파랑은 모델에만 있는 영역을 나타낸다.
 
@@ -368,7 +370,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 }
 ```
 
-비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`는 `auto`/`gpu` 모드에서 `h264_nvenc` → `h264_videotoolbox` → `h264_qsv` → `h264_amf` → `libx264` → `h264_mf` → `mpeg4` 순으로(`--renderer cpu` 또는 `160×64` 미만 프레임은 소프트웨어 체인 `libx264` → `h264_mf` → `mpeg4` 순으로) 사용 가능한 첫 인코더를 고르며 응답의 `encoder`에 실제 이름을 기록한다.
+비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`의 인코더 선택 순서는 [조립과 촬영](#조립과-촬영)에 있다.
 
 ## 액션 이펙트(VFX)와 멀티샷 컷신(edit)
 
@@ -420,7 +422,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 
 `vfx_trails[]`와 `vfx_particles[]`에서 `noise`(0~1)는 가장자리와 투명도를 흐트러뜨린다. 트레일에서는 진행 방향으로 가는 결이 이어지고 오래된 부분부터 끊어진다. `edge_color`는 0~1 RGB로 지정하며, 코어의 `intensity`와 별개로 알파 합성한다. 푸른 가산 코어에 어두운 윤곽을 더하면 어둠 번개(다크 라이트닝), 주황 코어에 붉은 윤곽과 노이즈를 더하면 불꽃 꼬리가 된다.
 
-`texture`에는 작업 JSON 기준 상대 경로나 절대 PNG 경로를 쓴다. RGB는 색과 휘도 마스크, RGBA는 색과 알파 마스크로 사용하며 이중선형으로 샘플링한다. 트레일은 남아 있는 궤적 전체에 이미지 한 장을 펼친다. 디코딩 해상도는 샷의 `texture_max`를 따른다(기본 512, 최대 8192픽셀). PNG 내용이 바뀌면 배치에는 새 `version`을 지정한다.
+`texture`에는 작업 JSON 기준 상대 경로나 절대 PNG 경로를 쓴다. RGB는 색과 휘도 마스크, RGBA는 색과 알파 마스크로 사용하며 이중선형으로 샘플링한다. 트레일은 남아 있는 궤적 전체에 이미지 한 장을 펼친다. 디코딩 해상도는 샷의 `texture_max`를 따르며 생략하면 원본 크기를 유지한다. PNG 내용이 바뀌면 배치에는 새 `version`을 지정한다.
 
 ```json
 {
@@ -434,9 +436,9 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 }
 ```
 
-`bolt`는 시작점(`pos` 또는 `attach`)과 월드 좌표 `target`을 잇는다. 끝점을 방향과 거리로 지정할 때는 `dir`(기본 아래쪽)과 `length`(기본 3 m)를 쓴다. `jitter`(0~5 m), `branches`(0~8), `flicker_hz`(0~120 Hz)가 굴곡, 갈래 수, 모양 갱신 주기를 정한다. 셋을 모두 0으로 두면 직선 레이저가 된다. 가산 코어의 후광은 `quality: "balanced"` 이상에서 `bloom`으로 조절한다.
+`bolt`는 시작점(`pos` 또는 `attach`)과 월드 좌표 `target`을 잇는다. 끝점을 방향과 거리로 지정할 때는 `dir`(기본 아래쪽)과 `length`(기본 3 m)를 쓴다. `jitter`(m, 기본 0.22), `branches`(기본 3), `flicker_hz`(Hz, 기본 24)가 굴곡, 갈래 수, 모양 갱신 주기를 정한다. 셋을 모두 0으로 두면 직선 레이저가 된다. 가산 코어의 후광은 `quality: "balanced"` 이상에서 `bloom`으로 조절한다.
 
-`decal`은 `normal`(기본 [0, 1, 0])에 수직인 평면에 그린다. `size`는 시작·끝 반지름(m), `rotation_deg`는 초기 각도, `spin_deg_s`는 초당 회전각이다. PNG 없이 `noise: 0`이면 원판, 노이즈를 높이면 얼룩과 주변 방울이 생긴다. `noise`의 기본값은 데칼에서 0.5, 나머지 효과에서 0이다. 회전 마법진처럼 PNG 원형을 그대로 살릴 때는 0을 지정한다.
+`decal`은 `normal`(기본 [0, 1, 0])에 수직인 평면에 그린다. `size`는 시작·끝 반지름(m), `rotation_deg`는 초기 각도, `spin_deg_s`는 초당 회전각이다. PNG 없이 `noise: 0`이면 원판, 노이즈를 높이면 얼룩과 주변 방울이 생긴다. `noise`의 기본값은 `decal` 0.5, `smoke` 0.65, `ink_puff` 0.8이며 나머지 효과에서는 0이다. 회전 마법진처럼 PNG 원형을 그대로 살릴 때는 0을 지정한다.
 
 ## 라이선스
 
@@ -451,6 +453,6 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 
 ## 좁은 공간 지지·천 연속성·프레임 급변 QA 및 provenance
 
-- **좁은 공간 도달·발 교대·머리 여유 검증 (`score.support_checks`, #55)**: 자세 전환마다 별도 무릎 힌트와 `ik_report`/`reach_report`로 도달 불가와 관절 한계를 구분하고, `op: "score"`의 `support_checks`로 스키닝 후 정점과 `box`/`point`/`external` 표면 간 거리(mm)를 측정한다. `contact` 모드는 `first_contact_frame`·`liftoff_frame` 및 `support_handoffs`(`overlap_frames`, `double_airborne_frames`)를 나란히 보고하며, `clearance` 모드는 경계 상자 중첩 후보(`aabb_only_false_positive_frames`)와 실제 표면 여유(`min_surface_gap_mm`)를 분리해 판별한다.
+- **좁은 공간 도달·발 교대·머리 여유 검증 (`score.support_checks`, #55)**: `shot`·`clip-edit`의 `ik_report`와 `clip-edit`의 `reach_report`(`reach_ik` 사용 시)로 도달 불가와 관절 한계를 구분한다. 자세마다 무릎 방향이 다르면 `ik_targets` 항목을 나누어 `from_frame`/`to_frame`과 `pole`을 지정한다. `op: "score"`의 `support_checks`로 스키닝 후 정점과 `box`/`point`/`external` 표면 간 거리(mm)를 측정한다. `contact` 모드는 `first_contact_frame`·`liftoff_frame` 및 `support_handoffs`(`overlap_frames`, `double_airborne_frames`)를 나란히 보고하며, `clearance` 모드는 경계 상자 중첩 후보(`aabb_only_false_positive_frames`)와 실제 표면 여유(`min_surface_gap_mm`)를 분리해 판별한다.
 - **구운 천/끈 연속성·봉제선 간격 검사 (`score.cloth_checks`, #56)**: 안정화 직후 잔류 속도(`settle_end_frame`), 고정·해제 전후 정점 변위(`transition_frames`), 삼각형 변 최대 늘어남 비율(`max_edge_stretch_ratio`), 분할 끈·패널 경계 간격(`seam_meshes`, `max_gap_mm`)을 검사한다. 분할 렌더에서는 이전 구간 끝 정점 상태(위치·속도)를 넘겨 재파지/재시뮬레이션한다.
 - **배우 공간 단프레임 급변·자기 관통 및 렌더 일치 (`score.jump_checks`, `provenance`, #57)**: `score`는 카메라 컷에 영향받지 않는 배우 로컬 공간 관절 단프레임 이동(cm)·회전(°) 피크(`detail.frame_jumps`)와 `provenance`(`model_sha256`, `clip`, `frame_range`)를 함께 반환한다. `batch`에서 `jump_checks` 게이트가 통과할 때만 `only_if_pass`로 `shot`을 실행하고 `shot` 결과의 `provenance` 해시와 대조한다.

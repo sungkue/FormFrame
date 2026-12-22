@@ -368,7 +368,7 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
     Ok(())
 }
 
-const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). GLB (static or clip-animated) + camera motion, installed RTX or experimental Apple Silicon Metal Path runtime. Check package files with formframe path --runtime. AI agents: run formframe guide for automatic setup steps before asking the user.\n";
+const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). GLB (static or clip-animated) + camera motion, installed RTX or experimental Apple Silicon Metal Path runtime. Check package files with formframe path --runtime. AI agents: run formframe guide photoreal before asking the user.\n";
 
 fn entry() -> R<()> {
     crate::preset_pack::check()?;
@@ -401,22 +401,22 @@ fn entry() -> R<()> {
     if args.first().is_some_and(|s| s == "path") {
         return crate::pt_export::command(&args[1..]);
     }
-    if let Some(cmd @ ("init" | "guide")) = args.first().map(String::as_str) {
+    if args.first().is_some_and(|s| s == "guide") {
+        print!("{}", crate::guide::render(&args[1..])?);
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "init") {
         if args.len() != 1 {
-            return fail(&format!("usage: formframe {cmd}"));
+            return fail("usage: formframe init");
         }
-        if cmd == "init" {
-            let header = format!(
-                "FormFrame: 3D modeling, rigging, motion, physics, rendering, VFX, UI, audio, editing, QA. \
-                 Discovery: `formframe tool index --json`; CLI: `formframe guide`. Query needed fields; verify outputs. \
-                 {PHOTO_HELP} --dry-run returns result.recommendations; --prefer speed|quality (--override wins). \
-                 Report relevant quality_gap Core vs Pro difference once, continue free."
-            );
-            let cap_map = crate::spec::capability::render_capability_map();
-            print!("{header}\n{cap_map}");
-        } else {
-            print!("{}", include_str!("../docs/GUIDE.md"));
-        }
+        let header = format!(
+            "FormFrame: 3D modeling, rigging, motion, physics, rendering, VFX, UI, audio, editing, QA. \
+             Discovery: `formframe tool index --json`; First job and topics: `formframe guide`. Query needed fields; verify outputs. \
+             {PHOTO_HELP} --dry-run returns result.recommendations; --prefer speed|quality (--override wins). \
+             Report relevant quality_gap Core vs Pro difference once, continue free."
+        );
+        let cap_map = crate::spec::capability::render_capability_map();
+        print!("{header}\n{cap_map}");
         return Ok(());
     }
     let streaming = args.first().is_some_and(|s| s == "stream");
@@ -524,7 +524,7 @@ Examples:
             println!("{}", crate::spec::shared::CLI_SPEC.to_j().dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n{PHOTO_HELP}  formframe init (print agent instructions only)  |  formframe guide (CLI usage)\n  jobs: --dry-run shows recommendations, --prefer speed|quality applies one before --override\n  --summary FILE for shot, make-model or make-model eval: save full JSON, print summary\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--compact|--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]  |  {}\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--no-daemon] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Jobs automatically share one daemon. --pipe and FORMFRAME_PIPE are legacy aliases. --standalone and stream use the same daemon. --no-daemon (or FORMFRAME_NO_DAEMON=1) runs inline in-process without IPC; IPC PermissionDenied also falls back in-process.\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (at least 256), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 0 = no idle expiry), FORMFRAME_CACHE_MB (one shared RAM cache in MiB, default 25% of physical RAM or 220 MB if unavailable, 0 disables asset caching. GPU residency is subject to separate VRAM limits. See job-list result.cache.shared_budget_bytes), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_NO_DAEMON (1|true|yes), FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json",
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n{PHOTO_HELP}  formframe init (print agent instructions only)  |  formframe guide (first job and topics)  |  formframe guide TOPIC\n  jobs: --dry-run shows recommendations, --prefer speed|quality applies one before --override\n  --summary FILE for shot, make-model or make-model eval: save full JSON, print summary\n  formframe make-model help  |  formframe make-model spec  |  formframe make-model eval FILE.mm -o OUT.glb [--preview P.png]\n  formframe tool index [--op <op>] --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b.c] [--compact|--full] --json  |  formframe tool search <word>... --json  |  formframe tool template <op|workflow> --json  |  formframe tool preset [<family>] [<name>] --json  |  formframe tool shader-prelude [screen]  |  {}\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--no-daemon] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] [shot: --explore a[=v1:v2..][,b..] --allow names --final --scope NAME --override f.json,k=v --out-patch P [--pick-cell N]] JOB.json|-\n  formframe explore AXES JOB.json|-   (= shot --explore)\n  Jobs automatically share one daemon. --pipe and FORMFRAME_PIPE are legacy aliases. --standalone and stream use the same daemon. --no-daemon (or FORMFRAME_NO_DAEMON=1) runs inline in-process without IPC; IPC PermissionDenied also falls back in-process.\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (at least 256), FORMFRAME_RENDERER (cpu|gpu|auto, default auto = GPU first with CPU fallback), FORMFRAME_CACHE_TTL_S (default 0 = no idle expiry), FORMFRAME_CACHE_MB (one shared RAM cache in MiB, default 25% of physical RAM or 220 MB if unavailable, 0 disables asset caching. GPU residency is subject to separate VRAM limits. See job-list result.cache.shared_budget_bytes), FORMFRAME_FFMPEG (path to a specific ffmpeg; ffprobe from the same folder), FORMFRAME_GPU_WAIT_S (auto waits this long for a busy GPU, default 60), FORMFRAME_LIGHT_FRAMES (a request rendering at most this many frames, default 1, is light: own slots and async workers, and a heavy shot lends it the GPU between frames; dry runs and inspect are always light; 0 = no render is light), FORMFRAME_SYNC_WARN_S (seconds: the serve log line of a synchronous request at least this long names its wall time, default 10, 0 = off), FORMFRAME_PIPE, FORMFRAME_NO_DAEMON (1|true|yes), FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1, FORMFRAME_AUTOTUNE_DIR (explore sheets and cells; default <temp>/formframe-autotune)\n  formframe <command> --help (usage)  |  formframe <command> --schema (full op schema)  |  formframe tool describe --json",
                 discovery::MEASUREMENTS
                     .iter()
                     .map(|m| m.usage())

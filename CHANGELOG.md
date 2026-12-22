@@ -2,6 +2,14 @@
 
 All notable changes to **FormFrame** are documented in this file.
 
+## [Unreleased] - 2026-12-22
+
+### Changed — Guide by topic
+- **Behavior change:** `formframe guide` prints a first job, a goal table and the topic list instead of the whole guide. `formframe guide TOPIC` prints one topic and `formframe guide all` the full text.
+- Generator, surface, rain and fog documents are embedded as topics, so they are readable without a checkout. An unknown topic names the closest one.
+- New topics `scene` (a complete outdoor shot) and `measure` (compare framing in a dry run).
+- **Fixed:** help texts that described Path as static GLB only, and the `beat-review` help command.
+
 ## [Unreleased] - 2026-12-11
 
 ### Changed — Built-in modeler replaces Forma

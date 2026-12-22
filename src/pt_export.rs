@@ -1601,7 +1601,7 @@ fn path_overrides_validate_types_and_ranges() {
     }
 }
 
-const PATH_HINT: &str = "Set FORMFRAME_PATH_DIR to a complete worker package matching this CLI and check its Python environment with formframe guide.";
+const PATH_HINT: &str = "Set FORMFRAME_PATH_DIR to a complete worker package matching this CLI and check its Python environment with formframe guide photoreal-setup.";
 
 // Resolve from the executable, never from the untrusted scene or working directory.
 fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::path::PathBuf> {
@@ -1656,7 +1656,7 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
     }
     crate::fail_hint(
         format!(
-            "path: no complete worker package. {}. Set FORMFRAME_PATH_DIR to a matching runtime or run formframe guide.",
+            "path: no complete worker package. {}. Set FORMFRAME_PATH_DIR to a matching runtime or run formframe guide photoreal-setup.",
             problems.join(". ")
         ),
         PATH_HINT,
@@ -1685,7 +1685,7 @@ pub(crate) fn command(args: &[String]) -> R<()> {
             "formframe path --runtime (check runtime files) | formframe shot JOB.json --photoreal on"
         );
         println!(
-            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nExperimental static GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nStatic or clip-animated GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
         );
         return Ok(());
     }
