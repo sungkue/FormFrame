@@ -10,13 +10,27 @@ pub(super) struct Vfx {
     pub(super) effects: crate::vfx::Effects,
     /// One `result.drape` row per loose sheet.
     pub(super) drapes: Vec<J>,
+    /// What went wrong with them.
+    pub(super) drape_faults: Vec<String>,
+}
+
+/// 120 Hz ticks between two poses a loose sheet is solved against.
+fn sheet_interval(fps: f64) -> usize {
+    ((120. / fps).round() as usize).clamp(1, 5)
 }
 
 /// Lets every `actors[].drape` sheet fall on the other actors, over the whole performance up to
-/// `end`, and keeps its shape of each output frame.
-fn drape(scene: &mut Scene, start: usize, end: usize, clock: &Clock) -> R<Vec<J>> {
+/// `end`, and keeps its shape of each output frame. `springs` holds the spring bones of each actor at
+/// every `sheet_interval`.
+fn drape(
+    scene: &mut Scene,
+    (start, end): (usize, usize),
+    clock: &Clock,
+    springs: &[Vec<crate::physics::State>],
+) -> R<(Vec<J>, Vec<String>)> {
     let fps = scene.fps;
-    let mut rows = vec![];
+    let interval = sheet_interval(fps);
+    let (mut rows, mut faults) = (vec![], vec![]);
     for id in 0..scene.actors.len() {
         if !scene.actors[id].physics.has_sheet() {
             continue;
@@ -31,15 +45,22 @@ fn drape(scene: &mut Scene, start: usize, end: usize, clock: &Clock) -> R<Vec<J>
                 .collect::<R<_>>()?
         };
         // a sheet does not rest on another sheet, whose shape is not in its pose
-        let (names, on): (Vec<String>, Vec<&Actor>) = on
-            .into_iter()
-            .map(|i| (scene.labels[i].clone(), &scene.actors[i]))
-            .filter(|(_, a)| !a.physics.has_sheet())
-            .unzip();
+        let on: Vec<usize> = (on.into_iter())
+            .filter(|&i| !scene.actors[i].physics.has_sheet())
+            .collect();
+        let names: Vec<String> = on.iter().map(|&i| scene.labels[i].clone()).collect();
+        let on: Vec<(&Actor, &[crate::physics::State])> = on
+            .iter()
+            .map(|&i| (&scene.actors[i], &springs[i][..]))
+            .collect();
         let pose = |t: f64| -> Vec<V> {
             let mut out = vec![];
-            for a in &on {
-                let (world, place) = a.timeline.at(&a.model, t);
+            for (a, springs) in &on {
+                let (mut world, place) = a.timeline.at(&a.model, t);
+                let key = (t * 120.).round() as usize / interval;
+                if let Some(state) = springs.get(key).or(springs.last()) {
+                    a.physics.pose(state, &mut world, place);
+                }
                 for mesh in &a.model.meshes {
                     out.extend(mesh.skin(&world).into_iter().map(|p| place.pt(p)));
                 }
@@ -48,7 +69,7 @@ fn drape(scene: &mut Scene, start: usize, end: usize, clock: &Clock) -> R<Vec<J>
         };
         let mut base = 0;
         let mut groups = vec![];
-        for a in &on {
+        for (a, _) in &on {
             let mut tris = vec![];
             for mesh in &a.model.meshes {
                 tris.extend(mesh.triangles.iter().map(|t| t.map(|i| base + i)));
@@ -71,20 +92,25 @@ fn drape(scene: &mut Scene, start: usize, end: usize, clock: &Clock) -> R<Vec<J>
         let film = &scene.film;
         let stage = crate::physics::drape::Stage {
             times: &times,
-            interval: ((120. / fps).round() as usize).clamp(1, 5),
+            interval,
             names: &names,
-            floor: film.floor.then(|| film.floor_y.unwrap_or(scene.lo[1])),
+            floor: film.floor_y.unwrap_or(scene.lo[1]),
+            wind: None,
             mirrored: mirror < 0.,
             placed: &placed,
             pose: &pose,
         };
         let row = own.physics.drape(&mut colliders, &stage, &mut snapshots);
         scene.actors[id].snapshots = snapshots;
-        let mut row = row?;
-        row["actor"] = st(&scene.labels[id]);
+        let (mut row, wrong) = row?;
+        let label = &scene.labels[id];
+        faults.extend(
+            (wrong.into_iter()).map(|(i, w)| format!("drape '{label}' (frame {}): {w}", start + i)),
+        );
+        row["actor"] = st(label);
         rows.push(row);
     }
-    Ok(rows)
+    Ok((rows, faults))
 }
 
 impl Vfx {
@@ -217,8 +243,8 @@ impl Vfx {
         if video && mem_limit - remaining + plan.encoder_bytes > scene.video_limit() {
             return fail("VFX and encoder exceed working memory estimate");
         }
-        bake_physics(&mut scene.actors, &mut effects, start, end, fps, clock)?;
-        let drapes = drape(scene, start, end, clock)?;
+        let springs = bake_physics(&mut scene.actors, &mut effects, start, end, fps, clock)?;
+        let (drapes, drape_faults) = drape(scene, (start, end), clock, &springs)?;
         if !zero && scene.actors.iter().any(|a| a.shell_meta.is_some()) {
             let frame_times: Vec<f64> = (start..=end).map(|f| f as f64 / fps).collect();
             for (a, dyn_cfg_opt) in scene.actors.iter_mut().zip(scene.actor_shell_cfgs.iter()) {
@@ -247,6 +273,7 @@ impl Vfx {
             fluid: fluid_system,
             effects,
             drapes,
+            drape_faults,
         })
     }
 }
@@ -274,6 +301,8 @@ fn surface_table(m: &crate::model::Model, pattern: Option<&str>) -> Surface {
     (rest, table)
 }
 
+/// Fills the snapshots of `start..=end`. Returns the spring bones of each actor at every
+/// `sheet_interval` from time 0 when a loose sheet needs them.
 fn bake_physics(
     actors: &mut [Actor],
     effects: &mut crate::vfx::Effects,
@@ -281,8 +310,12 @@ fn bake_physics(
     end: usize,
     fps: f64,
     clock: &Clock,
-) -> R<()> {
+) -> R<Vec<Vec<crate::physics::State>>> {
+    let sheets = actors.iter().any(|a| a.physics.has_sheet());
+    let interval = sheet_interval(fps);
+    let mut springs = vec![vec![]; actors.len()];
     for (id, a) in actors.iter_mut().enumerate() {
+        let keep = sheets && a.physics.has_springs();
         let mut requests = (0..effects.points.len())
             .filter(|&i| effects.points[i].actor == id)
             .collect::<Vec<_>>();
@@ -308,6 +341,9 @@ fn bake_physics(
                     let time = tick as f64 * crate::physics::DT;
                     let (world, place) = a.timeline.at(&a.model, time);
                     a.physics.advance(time, &world, place, &a.model)?;
+                    if keep && tick.is_multiple_of(interval) {
+                        springs[id].push(a.physics.springs());
+                    }
                     tick += 1;
                 }
             }
@@ -339,5 +375,5 @@ fn bake_physics(
             }
         }
     }
-    Ok(())
+    Ok(springs)
 }

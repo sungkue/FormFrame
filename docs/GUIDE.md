@@ -168,8 +168,9 @@ A blanket, towel or tablecloth that drops onto other actors, folds over them and
 
 - It falls and comes to rest on the first pose before frame 0, so start with the pose under the blanket. The height above the bodies only has to clear them.
 - `stiffness` 0 gives many small folds, 1 a thick quilt. `thickness_m` is the gap it keeps from skin and bed. `friction` decides how much a turning body drags along.
-- Read `result.drape`: `inside_max` counts sheet points inside an actor and must be 0, `stretch_pct` (99 of 100 threads stay below it) above about 10 means the sheet is caught or the motion is too fast for it.
-- Sheets do not rest on each other. `drape` runs on the CPU without extra tools. For worn clothes use `cloth_sway`.
+- Read `result.warnings` first: a sheet that was still moving at the first frame, went inside an actor or stretched too far is named there with the frame and the fix. `result.drape` has the numbers: `inside_max` must be 0, `stretch_pct` (99 of 100 threads stay below it) should stay under about 10.
+- Wind moves it: `actors[].wind` in m/s lifts or flaps the sheet from time 0. Spring bones and fast bodies push it too.
+- Sheets do not rest on each other. The ground always holds them. `drape` runs on the CPU without extra tools. For worn clothes use `cloth_sway`.
 
 ## Moving fog and smoke
 For low mist, dry ice or a wake around a moving actor, start with `formframe tool template ground_mist --json`. Replace `scene.glb` and position the vents and camera in world metres. Use `shot.vfx_fluid_2d[].volumetric=true` even for dark smoke. Add `colliders` with the moving actor index and radius to stir the fog. Use `fog` for distance haze. Keep `renderer` on `auto`. On a fresh solve check `metrics.cache_events.fluid_compute` to confirm GPU physics. A `fluid_hit` reuses a bake. See [2.5D fog](FLUID_25D.md) for fallback and memory details.

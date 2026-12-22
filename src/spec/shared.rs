@@ -1608,7 +1608,7 @@ pub const FACET_CAMERA_RIG: SchemaSpec = SchemaSpec {
 pub const FACET_DRAPE: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
-        "Makes this actor a loose sheet: it falls, lies on the other actors, folds, and moves when they move (a sleeper turning over or breathing under a blanket, a towel, a tablecloth). CPU, no extra runtime. Model: an open mesh with an even grid of about 2-3 cm (make-model patch), laid flat above everything it should cover; it drops during settle_s, before frame 0. {} uses the defaults. The solve starts at time 0 whatever start_frame is. Read result.drape.",
+        "Makes this actor a loose sheet: it falls, lies on the other actors, folds, and moves when they move (a sleeper turning over or breathing under a blanket, a towel, a tablecloth). CPU, no extra runtime. Model: an open mesh with an even grid of about 2-3 cm (make-model patch), laid flat above everything it should cover; it drops during settle_s, before frame 0. {} uses the defaults. The solve starts at time 0 whatever start_frame is. actors[].wind (m/s) and Pro wind blow on it from time 0. Read result.drape and warnings.",
     ),
     properties: &[
         FieldSpec {
@@ -1616,9 +1616,12 @@ pub const FACET_DRAPE: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
                 description: Some(
-                    "Actors it rests on, by label or index. Default: all others except other drapes. The floor always holds it.",
+                    "Actors it rests on, by label or index. Default: all others except other drapes. The ground (floor_y, else the lowest point of the scene) always holds it.",
                 ),
-                items: Some(&SchemaSpec::EMPTY),
+                items: Some(&SchemaSpec {
+                    ty: TypeSpec::Many(&["string", "integer"]),
+                    ..SchemaSpec::EMPTY
+                }),
                 ..SchemaSpec::EMPTY
             },
         },
@@ -1639,7 +1642,7 @@ pub const FACET_DRAPE: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
                 description: Some(
-                    "Longest time it falls and comes to rest on the first pose before the shot starts; ends early once still.",
+                    "Longest fall onto the first pose before the shot starts (s). Ends early once still.",
                 ),
                 default: Some(ConstVal::Num(3.0)),
                 minimum: Some(0.0),
@@ -1652,7 +1655,7 @@ pub const FACET_DRAPE: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("number"),
                 description: Some(
-                    "Resistance to folding: 0 thin silk, 0.3 blanket, 1 thick quilt with few broad folds.",
+                    "Resistance to folding. 0 thin silk, 0.3 blanket, 1 thick quilt with few broad folds.",
                 ),
                 default: Some(ConstVal::Num(0.3)),
                 minimum: Some(0.0),

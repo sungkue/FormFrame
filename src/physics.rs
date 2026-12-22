@@ -341,6 +341,11 @@ impl Physics {
 
 impl Physics {
     pub fn new(j: &J, m: &Model) -> R<Self> {
+        if j["drape"] != J::Null && j["cloth_sway"] != J::Null {
+            return fail(
+                "drape and cloth_sway cannot both move one actor: drape is for a loose sheet, cloth_sway for worn clothes",
+            );
+        }
         let rest = m.world(&m.rest);
         let mut chains = vec![];
         let mut used = std::collections::BTreeSet::new();
@@ -426,8 +431,6 @@ impl Physics {
             },
             sheet: if j["drape"] == J::Null {
                 None
-            } else if j["cloth_sway"] != J::Null {
-                return fail("drape and cloth_sway cannot both move one actor");
             } else {
                 Some(drape::Sheet::new(&j["drape"], m, &rest)?)
             },
@@ -593,6 +596,13 @@ impl Physics {
         g.reset_steps += usize::from(held.reset);
         self.steps += 1;
         self.state.step = self.steps;
+    }
+    pub(crate) fn has_springs(&self) -> bool {
+        !self.chains.is_empty()
+    }
+    /// The spring bones alone, without a garment.
+    pub(crate) fn springs(&self) -> State {
+        self.state.clone()
     }
     pub fn snapshot(&self) -> State {
         State {

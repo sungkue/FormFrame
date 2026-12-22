@@ -5026,7 +5026,7 @@ pub const FACET_SOUND_LAYER: SchemaSpec = SchemaSpec {
             name: "env",
             schema: SchemaSpec {
                 description: Some(
-                    "Envelope of the inline part main: {a,h,d,s,r}, or keys [[t_s, dB], ..] where 0 is full and -60 silent.",
+                    "Envelope of main, {a,h,d,s,r} or dB keys [[t_s, dB], ..]. 0 is full, -60 silent.",
                 ),
                 ref_name: Some("sound_env"),
                 ..SchemaSpec::EMPTY

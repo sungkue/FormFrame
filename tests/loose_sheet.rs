@@ -67,7 +67,10 @@ fn a_blanket_that_cannot_work_says_why() {
             r#""offset":[0,-1.0,0],"drape":{}"#,
             "start inside bed; lay the sheet flat above everything it should cover",
         ),
-        (r#""drape":{},"cloth_sway":{}"#, "drape and cloth_sway"),
+        (
+            r#""drape":{},"cloth_sway":{"material":"any"}"#,
+            "drape and cloth_sway",
+        ),
         (r#""drape":{"collide":["sofa"]}"#, "sofa"),
     ] {
         let job = job(blanket, r#""frame":0,"output":"no.png""#);

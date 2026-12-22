@@ -491,6 +491,9 @@ pub(super) fn report(
     }
     if !vfx.drapes.is_empty() {
         result["drape"] = arr(vfx.drapes.clone());
+        for w in &vfx.drape_faults {
+            result["warnings"].push(st(w))?;
+        }
     }
     let frames = Some(end - start + 1);
     let mut cost = Vec::new();

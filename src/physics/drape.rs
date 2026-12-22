@@ -19,8 +19,12 @@ const H: f64 = DT / SUB as f64;
 const G: f64 = 9.81;
 /// kg/m²: a light blanket. Contact and friction do not depend on it, only the fabric springs do.
 const DENSITY: f64 = 0.5;
-/// A point never travels further than this in one second, so a tick stays inside its search radius.
+/// A point never travels faster than this, or than the body or wind that throws it (m/s).
 const V_MAX: f64 = 4.;
+/// Half the air density times the drag coefficient of a flat sheet, per kg/m² of it (1/m).
+const AIR: f64 = 0.5 * 1.2 * 1.2 / DENSITY;
+/// Bodies go at most this far between two contact searches (m), down to one search per solver step.
+const STRIDE: f64 = 0.03;
 /// Fastest push out of a body a point is already inside of (m/s): it comes out without a jolt.
 const V_OUT: f64 = 0.5;
 /// A probe and a surface that moved less than this against each other keep their contact (m).
@@ -226,6 +230,20 @@ struct Touch {
     from: V,
     to: V,
     n: V,
+    /// The probe was inside the body when the tick began.
+    inside: bool,
+}
+/// How the bodies and the air move in one tick.
+struct Motion {
+    /// The furthest way of any vertex of each actor.
+    moved: Vec<f64>,
+    /// The same in the tick before.
+    before: Vec<f64>,
+    wind: V,
+    drag: f64,
+    /// Speed limit of the sheet's points.
+    cap: f64,
+    steps: usize,
 }
 /// What the last search around a probe found.
 #[derive(Clone, Copy)]
@@ -247,6 +265,8 @@ struct Extremes {
     stretch: f64,
     gap: f64,
     inside: usize,
+    /// Output frames of the largest `stretch` and `inside`.
+    at: [usize; 2],
 }
 struct Solver<'a> {
     sheet: &'a Sheet,
@@ -369,15 +389,17 @@ impl<'a> Solver<'a> {
     }
     /// The closest contact of each probe with each actor, for the coming tick. `memory` holds the last
     /// search per probe and actor: as long as the two moved less than `STILL` against each other, the
-    /// same triangle (or the same absence of one) still holds. `moved` is each actor's fastest vertex.
+    /// same triangle (or the same absence of one) still holds. The search is in the pose at the start of
+    /// the tick: the side a point is on there is the side it came from, however fast the body is.
     fn touches(
         &self,
         c: &Colliders,
         (was, pose): (&[V], &[V]),
         normals: &[V],
-        moved: &[f64],
+        motion: &Motion,
         memory: &mut Vec<Seen>,
     ) -> Vec<Touch> {
+        let (moved, before) = (&motion.moved, &motion.before);
         let groups = c.groups.len();
         memory.resize(self.probes.len() * groups, Seen::Nothing(V::default(), 0.));
         let seen = &*memory;
@@ -391,19 +413,21 @@ impl<'a> Solver<'a> {
                     .at
                     .iter()
                     .fold(0f64, |v, &i| v.max(self.v[i as usize].len()));
-                let near = self.sheet.thickness + 0.004 + (speed + 0.3).min(V_MAX) * DT;
+                let near = self.sheet.thickness + 0.004 + (speed + 0.3).min(motion.cap) * DT;
                 for (group, g) in c.groups.iter().enumerate() {
                     let reach = near + moved[group];
                     let (o, t) = match seen[i * groups + group] {
-                        Seen::Nothing(at, room) if (p - at).len() + reach < room - moved[group] => {
-                            next.push(Seen::Nothing(at, room - moved[group]));
+                        Seen::Nothing(at, room)
+                            if (p - at).len() + reach < room - before[group] =>
+                        {
+                            next.push(Seen::Nothing(at, room - before[group]));
                             continue;
                         }
                         Seen::Triangle(t, w, off)
-                            if (mix(pose, g.tris[t as usize], w) - p - off).len() < STILL =>
+                            if (mix(was, g.tris[t as usize], w) - p - off).len() < STILL =>
                         {
                             next.push(seen[i * groups + group]);
-                            (closest_offset(p, g.tris[t as usize].map(|i| pose[i])), t)
+                            (closest_offset(p, g.tris[t as usize].map(|i| was[i])), t)
                         }
                         old => {
                             let hint = match old {
@@ -411,7 +435,7 @@ impl<'a> Solver<'a> {
                                 Seen::Nothing(..) => None,
                             };
                             let room = reach + 4. * STILL;
-                            let Some((o, t)) = g.tree.nearest_within(p, pose, &g.tris, room, hint)
+                            let Some((o, t)) = g.tree.nearest_within(p, was, &g.tris, room, hint)
                             else {
                                 next.push(Seen::Nothing(p, room));
                                 continue;
@@ -419,7 +443,7 @@ impl<'a> Solver<'a> {
                             let tri = g.tris[t as usize];
                             next.push(Seen::Triangle(
                                 t,
-                                barycentric(p + o, tri.map(|i| pose[i])),
+                                barycentric(p + o, tri.map(|i| was[i])),
                                 o,
                             ));
                             (o, t)
@@ -430,11 +454,11 @@ impl<'a> Solver<'a> {
                         continue;
                     }
                     let tri = g.tris[t as usize];
-                    let bary = barycentric(p + o, tri.map(|i| pose[i]));
+                    let bary = barycentric(p + o, tri.map(|i| was[i]));
                     let round = tri.iter().zip(bary).fold(V::default(), |s, (&i, w)| {
                         s + normals[c.weld[i] as usize] * w
                     });
-                    let outside = -o.dot(round) >= 0. || !g.encloses(p, pose);
+                    let outside = -o.dot(round) >= 0. || !g.encloses(p, was);
                     let n = if dist > 1e-6 {
                         o * (if outside { -1. } else { 1. } / dist)
                     } else {
@@ -448,6 +472,7 @@ impl<'a> Solver<'a> {
                         from: mix(was, tri, bary),
                         to: mix(pose, tri, bary),
                         n,
+                        inside: !outside,
                     });
                 }
             }
@@ -509,17 +534,29 @@ impl<'a> Solver<'a> {
         self.x[a] = self.x[a] + push * wa;
         self.x[b] = self.x[b] - push * wb;
     }
-    fn tick(&mut self, touches: &[Touch], folds: &[(u32, u32)], floor: Option<f64>, drag: f64) {
+    fn tick(&mut self, touches: &[Touch], folds: &[(u32, u32)], floor: f64, motion: &Motion) {
         let (thick, grip) = (self.sheet.thickness, self.sheet.friction);
-        let keep = (-drag * H).exp();
-        for s in 0..SUB {
+        let &Motion {
+            wind, cap, steps, ..
+        } = motion;
+        let keep = (-motion.drag * H).exp();
+        let faces = if wind.len() == 0. {
+            vec![]
+        } else {
+            self.normals()
+        };
+        for s in 0..steps {
+            for (v, n) in self.v.iter_mut().zip(&faces) {
+                let blow = (wind - *v).dot(*n);
+                *v = *v + *n * (blow * (AIR * blow.abs() * H).min(1.));
+            }
             for ((x, v), old) in self.x.iter_mut().zip(&mut self.v).zip(&mut self.old) {
                 *old = *x;
                 *v = *v * keep;
                 v.1 -= G * H;
                 let speed = v.len();
-                if speed > V_MAX {
-                    *v = *v * (V_MAX / speed);
+                if speed > cap {
+                    *v = *v * (cap / speed);
                 }
                 *x = *x + *v * H;
             }
@@ -544,7 +581,7 @@ impl<'a> Solver<'a> {
             }
             for t in touches {
                 let probe = self.probes[t.probe as usize];
-                let place = t.from.lerp(t.to, (s + 1) as f64 / SUB as f64);
+                let place = t.from.lerp(t.to, (s + 1) as f64 / steps as f64);
                 let now = self.at(&probe);
                 let gap = (now - place).dot(t.n) - thick;
                 if gap >= 0. {
@@ -554,7 +591,7 @@ impl<'a> Solver<'a> {
                 let was = self.old[ids[0]] * probe.w[0]
                     + self.old[ids[1]] * probe.w[1]
                     + self.old[ids[2]] * probe.w[2];
-                let slip = (now - was) - (t.to - t.from) * (1. / SUB as f64);
+                let slip = (now - was) - (t.to - t.from) * (1. / steps as f64);
                 let into = -slip.dot(t.n);
                 let lift = (-gap).min(into.max(0.) + V_OUT * H);
                 let side = slip + t.n * into;
@@ -562,15 +599,13 @@ impl<'a> Solver<'a> {
                 let hold = (grip * lift / along.max(1e-12)).min(1.);
                 self.shift(&probe, t.n * lift - side * hold);
             }
-            if let Some(y) = floor {
-                for (x, old) in self.x.iter_mut().zip(&self.old) {
-                    let gap = x.1 - y - thick;
-                    if gap < 0. {
-                        let side = V(x.0 - old.0, 0., x.2 - old.2);
-                        let hold = (grip * -gap / side.len().max(1e-12)).min(1.);
-                        *x = *x - side * hold;
-                        x.1 -= gap;
-                    }
+            for (x, old) in self.x.iter_mut().zip(&self.old) {
+                let gap = x.1 - floor - thick;
+                if gap < 0. {
+                    let side = V(x.0 - old.0, 0., x.2 - old.2);
+                    let hold = (grip * -gap / side.len().max(1e-12)).min(1.);
+                    *x = *x - side * hold;
+                    x.1 -= gap;
                 }
             }
             for ((x, v), old) in self.x.iter().zip(&mut self.v).zip(&self.old) {
@@ -603,7 +638,20 @@ impl<'a> Solver<'a> {
         };
         c.groups.iter().map(count).collect()
     }
-    fn measure(&self, touches: &[Touch], out: &mut Extremes) {
+    fn middle(&self) -> V {
+        self.x.iter().fold(V::default(), |s, p| s + *p) * (1. / self.x.len() as f64)
+    }
+    fn normals(&self) -> Vec<V> {
+        let tris = self.sheet.tris.iter().map(|t| t.map(|i| i as usize));
+        smooth(tris, |i| i, &self.x, self.x.len())
+    }
+    /// Root mean square and largest speed since the points were at `before`, `span` seconds ago.
+    fn pace(&self, before: &[V], span: f64) -> (f64, f64) {
+        let ways = || self.x.iter().zip(before).map(|(a, b)| (*a - *b).len());
+        let mean = (ways().map(|w| w * w).sum::<f64>() / self.x.len() as f64).sqrt();
+        (mean / span, ways().fold(0., f64::max) / span)
+    }
+    fn measure(&self, touches: &[Touch], frame: usize, out: &mut Extremes) {
         let threads = self.springs[..self.threads].iter();
         let mut longer: Vec<f64> = threads
             .map(|s| (self.x[s.a as usize] - self.x[s.b as usize]).len() / s.rest - 1.)
@@ -611,15 +659,14 @@ impl<'a> Solver<'a> {
         // one crease over a fingertip says nothing about the sheet: 99 of 100 threads stay below this
         let k = longer.len() * 99 / 100;
         let (_, stretch, _) = longer.select_nth_unstable_by(k, f64::total_cmp);
-        out.stretch = out.stretch.max(*stretch);
-        let mut inside = 0;
+        if *stretch > out.stretch {
+            (out.stretch, out.at[0]) = (*stretch, frame);
+        }
         for t in touches {
             // after the tick that dealt with the contact
             let gap = (self.at(&self.probes[t.probe as usize]) - t.to).dot(t.n);
             out.gap = out.gap.min(gap);
-            inside += usize::from(gap < 0.);
         }
-        out.inside = out.inside.max(inside);
     }
 }
 
@@ -689,7 +736,9 @@ pub(crate) struct Stage<'a> {
     pub interval: usize,
     /// What the messages call each collider group.
     pub names: &'a [String],
-    pub floor: Option<f64>,
+    pub floor: f64,
+    /// The air at a time and place (m/s), when it moves.
+    pub wind: Option<&'a dyn Fn(f64, V) -> V>,
     /// The sheet's placement mirrors it.
     pub mirrored: bool,
     /// The sheet's own vertices at a time, per mesh, without the simulation.
@@ -702,30 +751,39 @@ impl super::Physics {
     pub(crate) fn has_sheet(&self) -> bool {
         self.sheet.is_some()
     }
-    /// Simulates this actor's sheet into `snapshots` (one per output time) and returns its report.
+    /// Simulates this actor's sheet into `snapshots` (one per output time) and returns its report and
+    /// what went wrong with it, each with the index of the output time where it was worst.
     pub(crate) fn drape(
         &self,
         colliders: &mut Colliders,
         stage: &Stage<'_>,
         snapshots: &mut [super::State],
-    ) -> R<J> {
+    ) -> R<(J, Vec<(usize, String)>)> {
         let Some(sheet) = &self.sheet else {
-            return Ok(J::Null);
+            return Ok((J::Null, vec![]));
         };
-        let (posed, row) = run(sheet, colliders, stage)?;
+        let still = self.wind.len() == 0. && self.coupled_air.is_none();
+        let air = |t: f64, at: V| (self.coupled_air.as_ref()).map_or(self.wind, |f| f(t, at));
+        let stage = Stage {
+            wind: (!still).then_some(&air),
+            ..*stage
+        };
+        let (posed, row, faults) = run(sheet, colliders, &stage)?;
         for (s, p) in snapshots.iter_mut().zip(posed) {
             s.sheet = Some(p);
         }
-        Ok(row)
+        Ok((row, faults))
     }
 }
 
-/// One result per output time, and the report row.
-fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Arc<Posed>>, J)> {
+type Outcome = (Vec<Arc<Posed>>, J, Vec<(usize, String)>);
+/// One result per output time, the report row, and what went wrong.
+fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<Outcome> {
     let &Stage {
         times,
         interval,
         floor,
+        wind,
         mirrored,
         placed,
         pose,
@@ -740,7 +798,16 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
     let mut round = colliders.normals(&from);
     let mut memory = vec![];
     let mut folds = vec![];
-    let mut moved = vec![0.; colliders.groups.len()];
+    let mut motion = Motion {
+        moved: vec![0.; colliders.groups.len()],
+        before: vec![0.; colliders.groups.len()],
+        wind: V::default(),
+        drag: 3.,
+        cap: V_MAX,
+        steps: SUB,
+    };
+    let span = interval as f64 * DT;
+    let quiet = |(mean, most): (f64, f64)| mean < 0.002 && most < 0.02;
     if let Some((group, n)) = s
         .caught(colliders, &from)
         .into_iter()
@@ -759,17 +826,16 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
     for k in 0..settle {
         if k % interval == 0 && k > 0 {
             crate::system::check_canceled()?;
-            let ways = || s.x.iter().zip(&before).map(|(a, b)| (*a - *b).len());
-            let span = interval as f64 * DT;
-            speed = (ways().map(|w| w * w).sum::<f64>() / s.x.len() as f64).sqrt() / span;
-            if k * 4 > 120 && speed < 0.002 && ways().fold(0., f64::max) < 0.02 * span {
+            let pace = s.pace(&before, span);
+            speed = pace.0;
+            if k * 4 > 120 && quiet(pace) {
                 break;
             }
             before.clone_from(&s.x);
             folds = s.folds();
         }
-        let touches = s.touches(colliders, (&from, &from), &round, &moved, &mut memory);
-        s.tick(&touches, &folds, floor, 3.);
+        let touches = s.touches(colliders, (&from, &from), &round, &motion, &mut memory);
+        s.tick(&touches, &folds, floor, &motion);
     }
     let mut worst = Extremes {
         gap: f64::INFINITY,
@@ -779,7 +845,11 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
     let mut tick = 0;
     let mut to = from.clone();
     let mut touches = vec![];
-    for &t in times {
+    let mut parts = 1;
+    // key intervals in a row without any movement of the bodies or the sheet
+    let mut calm = 0;
+    motion.drag = 1.;
+    for (frame, &t) in times.iter().enumerate() {
         let last = (t * 120. + 1e-6).floor() as usize;
         while tick < last {
             let k = tick % interval;
@@ -787,28 +857,50 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
                 crate::system::check_canceled()?;
                 std::mem::swap(&mut from, &mut to);
                 to = pose((tick + interval) as f64 * DT);
-                round = colliders.normals(&to);
-                colliders.sweep(&from, &to);
-                folds = s.folds();
-                moved = colliders.fastest(&from, &to, interval);
+                let ways = colliders.fastest(&from, &to, interval);
+                let fastest = ways.iter().fold(0., |m: f64, w| m.max(*w));
+                calm = if fastest == 0. && wind.is_none() && quiet(s.pace(&before, span)) {
+                    calm + 1
+                } else {
+                    0
+                };
+                before.clone_from(&s.x);
+                // whole divisors of the solver steps
+                let fine = |p: &usize| fastest <= STRIDE * *p as f64;
+                parts = [1, 2, 3].into_iter().find(fine).unwrap_or(SUB);
+                motion.steps = SUB / parts;
+                motion.moved = ways.iter().map(|w| w / parts as f64).collect();
+                let air = wind.map_or(V::default(), |f| f(tick as f64 * DT, s.middle()));
+                motion.wind = air;
+                motion.cap = V_MAX.max(1.2 * fastest / DT).max(air.len()).min(40.);
+                if calm < 2 {
+                    round = colliders.normals(&to);
+                    colliders.sweep(&from, &to);
+                    folds = s.folds();
+                }
             }
-            let u = (k + 1) as f64 / interval as f64;
-            std::mem::swap(&mut was, &mut now);
-            now.clear();
-            now.extend(from.iter().zip(&to).map(|(a, b)| a.lerp(*b, u)));
-            colliders.groups.iter_mut().for_each(|g| g.aim(&now));
-            touches = s.touches(colliders, (&was, &now), &round, &moved, &mut memory);
-            s.tick(&touches, &folds, floor, 1.);
             tick += 1;
+            if calm >= 2 {
+                continue;
+            }
+            for part in 1..=parts {
+                let u = (k as f64 + part as f64 / parts as f64) / interval as f64;
+                std::mem::swap(&mut was, &mut now);
+                now.clear();
+                now.extend(from.iter().zip(&to).map(|(a, b)| a.lerp(*b, u)));
+                touches = s.touches(colliders, (&was, &now), &round, &motion, &mut memory);
+                motion.before.clone_from(&motion.moved);
+                s.tick(&touches, &folds, floor, &motion);
+                colliders.groups.iter_mut().for_each(|g| g.aim(&now));
+                let inside = touches.iter().filter(|t| t.inside).count();
+                if inside > worst.inside {
+                    (worst.inside, worst.at[1]) = (inside, frame);
+                }
+            }
         }
-        s.measure(&touches, &mut worst);
+        s.measure(&touches, frame, &mut worst);
         let base = sheet.gather(&placed(t));
-        let mut normals = smooth(
-            sheet.tris.iter().map(|t| t.map(|i| i as usize)),
-            |i| i,
-            &s.x,
-            s.x.len(),
-        );
+        let mut normals = s.normals();
         if mirrored {
             normals.iter_mut().for_each(|n| *n = -*n);
         }
@@ -820,7 +912,35 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
     if s.x.iter().any(|p| !p.len().is_finite()) {
         return fail("drape: the sheet left the numeric range");
     }
-    worst.inside = worst.inside.max(s.caught(colliders, &now).iter().sum());
+    let caught = s.caught(colliders, &now).iter().sum();
+    if caught > worst.inside {
+        (worst.inside, worst.at[1]) = (caught, times.len() - 1);
+    }
+    let mut faults = vec![];
+    if speed > 0.05 && sheet.settle > 0. {
+        faults.push((
+            0,
+            format!("it still moved at {speed:.2} m/s when the shot began; raise drape.settle_s"),
+        ));
+    }
+    if worst.inside > 0 {
+        faults.push((
+            worst.at[1],
+            format!(
+                "{} places on it were inside an actor; slow that motion or give the sheet a finer grid",
+                worst.inside
+            ),
+        ));
+    }
+    if worst.stretch > 0.1 {
+        faults.push((
+            worst.at[0],
+            format!(
+                "it is stretched by {:.0} %: caught between bodies, or they move too fast for it",
+                worst.stretch * 100.
+            ),
+        ));
+    }
     let mm = |v: f64| J::Num((v * 1e4).round() / 10.);
     let row = obj([
         ("points", num(s.x.len())),
@@ -840,7 +960,7 @@ fn run(sheet: &Sheet, colliders: &mut Colliders, stage: &Stage<'_>) -> R<(Vec<Ar
             J::Num((started.elapsed().as_secs_f64() * 100.).round() / 100.),
         ),
     ]);
-    Ok((out, row))
+    Ok((out, row, faults))
 }
 
 #[cfg(test)]
@@ -908,12 +1028,13 @@ mod tests {
             times,
             interval: 5,
             names: &["solid".to_owned()],
-            floor: Some(0.),
+            floor: 0.,
+            wind: None,
             mirrored: false,
             placed: &|_| vec![start.clone()],
             pose: &pose,
         };
-        let (posed, row) = run(&sheet, &mut colliders, &stage).unwrap();
+        let (posed, row, _) = run(&sheet, &mut colliders, &stage).unwrap();
         let moved = |p: &Arc<Posed>| start.iter().zip(&p.offsets).map(|(a, b)| *a + *b).collect();
         (posed.iter().map(moved).collect(), row)
     }
@@ -984,6 +1105,51 @@ mod tests {
         assert!(row["stretch_pct"].f().unwrap() < 5., "{row:?}");
     }
 
+    /// A body faster than the sheet's own speed limit once went through it between two searches, and the
+    /// report said nothing came through.
+    #[test]
+    fn a_fast_body_takes_the_sheet_with_it() {
+        for speed in [5., 20.] {
+            let solid = block(V(-0.15, 0., -0.15), V(0.15, 0.3, 0.15));
+            let path = move |t: f64| V(0., speed * t.min(0.1), 0.);
+            let times: Vec<f64> = (0..8).map(|f| f as f64 / 24.).collect();
+            let (at, row) = fall(sheet(0.6, 0.5, 0.6), solid, path, &times);
+            for (p, t) in at.iter().zip(&times) {
+                let top = path(*t).1 + 0.3;
+                assert!(middle(p).1 > top, "{speed} m/s at {t} s: {:?}", middle(p));
+            }
+            assert_eq!(row["inside_max"], J::Num(0.), "{speed} m/s: {row:?}");
+        }
+    }
+
+    #[test]
+    fn wind_lifts_a_sheet_off_its_bed_only_when_it_is_stronger_than_its_weight() {
+        let blown = |wind: V| {
+            let (sheet, start) = sheet(0.5, 0.35, 0.6);
+            let (verts, tris) = block(V(-2., 0., -2.), V(2., 0.3, 2.));
+            let mut colliders = Colliders::new(vec![tris], &verts);
+            let stage = Stage {
+                times: &[0., 0.5],
+                interval: 5,
+                names: &["bed".to_owned()],
+                floor: 0.,
+                wind: Some(&|_, _| wind),
+                mirrored: false,
+                placed: &|_| vec![start.clone()],
+                pose: &|_| verts.clone(),
+            };
+            let (posed, _, _) = run(&sheet, &mut colliders, &stage).unwrap();
+            let height = |p: &Posed| {
+                let all = start.iter().zip(&p.offsets).map(|(a, b)| (*a + *b).1);
+                all.sum::<f64>() / start.len() as f64
+            };
+            height(&posed[1]) - height(&posed[0])
+        };
+        // weight 4.9 N/m2, air 0.72 v2 N/m2
+        assert!(blown(V(0., 2., 0.)).abs() < 0.002);
+        assert!(blown(V(0., 4., 0.)) > 0.1);
+    }
+
     #[test]
     fn a_sheet_that_starts_inside_is_refused() {
         let (verts, tris) = block(V(-0.5, 0., -0.5), V(0.5, 0.3, 0.5));
@@ -993,7 +1159,8 @@ mod tests {
             times: &[0.],
             interval: 5,
             names: &["bed".to_owned()],
-            floor: None,
+            floor: -1.,
+            wind: None,
             mirrored: false,
             placed: &|_| vec![start.clone()],
             pose: &|_| verts.clone(),
