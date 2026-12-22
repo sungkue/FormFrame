@@ -11894,6 +11894,74 @@
           "minLength": 1,
           "type": "string"
         },
+        "text": {
+          "description": "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video, later entries on top. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "bold": {
+                "default": false,
+                "description": "Bold face (weight 700).",
+                "type": "boolean"
+              },
+              "box": {
+                "default": true,
+                "description": "Draw a 55% black box behind the text, padded by 0.3 of its size.",
+                "type": "boolean"
+              },
+              "color": {
+                "description": "Text colour [r, g, b] in sRGB 0..255. Default white.",
+                "items": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "end_s": {
+                "description": "Output second the card disappears. Default: the end of the edit.",
+                "type": "number"
+              },
+              "font": {
+                "description": "Font family name. Default: the system default face, Korean-capable first on Linux.",
+                "type": "string"
+              },
+              "position": {
+                "default": "bottom",
+                "description": "Horizontally centred; bottom and top keep 6% of the frame height from the edge.",
+                "enum": [
+                  "bottom",
+                  "top",
+                  "center"
+                ],
+                "type": "string"
+              },
+              "size_px": {
+                "description": "Text height in output pixels. Default: frame height / 18.",
+                "minimum": 4,
+                "type": "number"
+              },
+              "start_s": {
+                "description": "Output second the card appears. Default 0.",
+                "minimum": 0,
+                "type": "number"
+              },
+              "text": {
+                "description": "One line of text (no line breaks).",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "type": "object"
+          },
+          "title": "Text cards over the edited video",
+          "type": "array"
+        },
         "threads": {
           "description": "Omit to share daemon thread capacity across inputs, filters and the encoder. Zero lets ffmpeg choose.",
           "minimum": 0,

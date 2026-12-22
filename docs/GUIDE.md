@@ -44,7 +44,7 @@ For low mist, dry ice or a wake around a moving actor, start with `formframe too
 
 ## Sound and editing
 - `op: "sound"` synthesizes effects and ambience natively and writes a WAV without FFmpeg. Start from `formframe tool template sound --minimal --json`. `formframe tool preset sound --json` lists the layer presets. Bind `layers[].on` to shot events through `shots[]`.
-- `op: "edit"` joins videos, images and colour cards with transitions and audio tracks. It needs FFmpeg. The `end_cutscene` and `beat_sync_cutscene` templates chain shot, sound and edit in one batch.
+- `op: "edit"` joins videos, images and colour cards with transitions and audio tracks. It needs FFmpeg. `text` adds one-line captions or titles over the result (`start_s`, `end_s`, `position`), drawn with the same fonts as `shot.ui`. The `end_cutscene` and `beat_sync_cutscene` templates chain shot, sound and edit in one batch.
 - `shot.hdri`, `custom_shader` and `screen_shaders` need the GPU renderer. On a CPU-only host they fail with an error instead of falling back.
 
 ## Run a job

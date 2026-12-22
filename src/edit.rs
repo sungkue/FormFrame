@@ -273,6 +273,125 @@ struct Graph {
     sources: Vec<Source>,
     /// Trimmed clip marks in edit order, followed by the edit's own named times.
     marks: Option<Marks>,
+    /// `text` cards in order, each a still input overlaid on the video.
+    cards: Vec<Card>,
+}
+
+/// One `text` entry drawn as a still: premultiplied colour and coverage (grey) images, its top-left
+/// corner on the output frame and the output seconds it shows.
+struct Card {
+    rgb: crate::image::Image,
+    alpha: crate::image::Image,
+    x: i64,
+    y: i64,
+    t: (f64, f64),
+}
+
+/// Default card text height: the frame height over this.
+const TEXT_HEIGHT_DIV: f64 = 18.;
+
+/// `text[k]` as a card on a `w` x `h` frame of `total` s.
+fn card(t: &J, k: usize, w: usize, h: usize, total: f64) -> R<Card> {
+    let f = format!("text[{k}]");
+    let s = t["text"].s().map_err(|e| format!("{f}.text: {e}"))?;
+    if s.trim().is_empty() || s.contains('\n') {
+        return fail(&format!(
+            "{f}.text: give one non-empty line; add another text entry for a second line"
+        ));
+    }
+    let (t0, t1) = (t["start_s"].opt_f(0.)?, t["end_s"].opt_f(total)?);
+    if !(t0 >= 0. && t1 > t0) {
+        return fail(&format!(
+            "{f}: start_s {t0} and end_s {t1} must satisfy 0 <= start_s < end_s"
+        ));
+    }
+    let px = t["size_px"].opt_f((h as f64 / TEXT_HEIGHT_DIV).round().max(8.))?;
+    if !(px >= 4. && px <= h as f64) {
+        return fail(&format!(
+            "{f}.size_px: got {px}; use 4 to the frame height ({h})"
+        ));
+    }
+    let color = match &t["color"] {
+        J::Null => [255u8; 3],
+        v => {
+            let c = v.numbers::<3>().map_err(|e| format!("{f}.color: {e}"))?;
+            if c.iter().any(|x| !(0. ..=255.).contains(x)) {
+                return fail(&format!("{f}.color: give [r, g, b] in 0..255"));
+            }
+            c.map(|x| x.round() as u8)
+        }
+    };
+    let backing = match &t["box"] {
+        J::Null => true,
+        J::Bool(b) => *b,
+        v => return fail(&format!("{f}.box: expected true or false, got {}", v.got())),
+    };
+    let run = crate::text::text_run(
+        s,
+        &crate::text::FontReq {
+            family: t["font"].s().ok(),
+            weight: if t["bold"] == J::Bool(true) { 700 } else { 400 },
+            px: px as f32,
+        },
+        true,
+    )?;
+    if run.m.missing.iter().any(|&m| m) {
+        adjusted(
+            &format!("text.{k}.text"),
+            st(s),
+            J::Null,
+            "glyphs_missing_in_font",
+        );
+    }
+    let pad = if backing {
+        (px * 0.3).round() as usize
+    } else {
+        0
+    };
+    let (cw, ch) = (run.w + 2 * pad, run.h + 2 * pad);
+    if cw > w || ch > h {
+        return fail(&format!(
+            "{f}: the text is {cw}x{ch} px and does not fit the {w}x{h} frame; shorten it or lower size_px"
+        ));
+    }
+    let mut rgb = crate::image::Image::new(cw, ch);
+    let mut alpha = crate::image::Image::new(cw, ch);
+    // backing 55% black, text over it
+    let under = if backing { 0.55 } else { 0. };
+    for y in 0..ch {
+        for x in 0..cw {
+            let c = match (x.checked_sub(pad), y.checked_sub(pad)) {
+                (Some(cx), Some(cy)) if cx < run.w && cy < run.h => run.cov[cy * run.w + cx],
+                _ => 0.,
+            } as f64;
+            let a = c + under * (1. - c);
+            let i = 3 * (y * cw + x);
+            for (k, &v) in color.iter().enumerate() {
+                rgb.rgb[i + k] = (v as f64 * c).round() as u8;
+                alpha.rgb[i + k] = (a * 255.).round() as u8;
+            }
+        }
+    }
+    let margin = (h as f64 * 0.06).round() as i64;
+    let x = (w as i64 - cw as i64) / 2;
+    let y = match t["position"].s().unwrap_or("bottom") {
+        "bottom" => h as i64 - ch as i64 - margin,
+        "top" => margin,
+        "center" => (h as i64 - ch as i64) / 2,
+        other => {
+            return fail(&format!(
+                "{f}.position: got {other:?}; accepted: bottom, top, center"
+            ));
+        }
+    }
+    .max(0);
+    Ok(Card {
+        rgb,
+        alpha,
+        x,
+        y,
+        t: (t0, t1.min(total)),
+    })
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
@@ -299,6 +418,7 @@ impl Graph {
             tracks: 0,
             sources: vec![],
             marks: None,
+            cards: vec![],
         };
         let keep = g.clip_audio > 0;
         let fit = match j["fit"].s().unwrap_or("pad") {
@@ -674,6 +794,23 @@ impl Graph {
             g.filters.push(format!("[{last}]{raw}[master]"));
             g.audio = Some("master".into());
         }
+        // text cards: still inputs after the event sounds, overlaid in order
+        let first = clips.len() + j["audio_tracks"].list()?.len() + g.sound_files.len();
+        for (k, t) in j["text"].list()?.iter().enumerate() {
+            let c = card(t, k, w, h, g.total)?;
+            let label = format!("text{k}");
+            g.filters.push(format!(
+                "[{}][{}:v]overlay=x={}:y={}:format=yuv444:enable='between(t,{},{})'[{label}]",
+                g.video,
+                first + k,
+                c.x,
+                c.y,
+                c.t.0,
+                c.t.1
+            ));
+            g.video = label;
+            g.cards.push(c);
+        }
         Ok(g)
     }
 }
@@ -776,7 +913,7 @@ pub fn execute(j: &J) -> R<J> {
         let out = Output::new(Path::new(path))?;
         // FFmpeg creates separate thread pools for each input, the filter
         // graph and the encoder. Share the daemon's idle lanes across them.
-        let pools = pictures.len() + tracks.len() + graph.sound_files.len() + 2;
+        let pools = pictures.len() + tracks.len() + graph.sound_files.len() + graph.cards.len() + 2;
         let permits = if j["threads"] == J::Null {
             crate::parallel::take_extra_permits(crate::system::threads() - 1)
         } else {
@@ -829,6 +966,14 @@ pub fn execute(j: &J) -> R<J> {
         }
         for p in &graph.sound_files {
             cmd.args(["-threads", &threads, "-i", p]);
+        }
+        // text cards are RGBA PNG stills next to the output, removed when dropped (after ffmpeg)
+        for (k, c) in graph.cards.iter().enumerate() {
+            let png = c
+                .rgb
+                .staged(Path::new(&format!("{path}.text{k}.png")), Some(&c.alpha))?;
+            cmd.args(["-f", "png_pipe", "-i"]).arg(&png.tmp);
+            stills.push(png);
         }
         let mut script = Output::staged(Path::new(path), "graph")?;
         script.file.write_all(graph.filters.join(";").as_bytes())?;
@@ -897,6 +1042,7 @@ pub fn execute(j: &J) -> R<J> {
         ("duration_s", J::Num(graph.total)),
         ("clip_starts_s", nums(graph.starts.iter().copied())),
         ("clips", num(clips.len())),
+        ("text_cards", num(graph.cards.len())),
         ("audio_tracks", num(tracks.len())),
         (
             "audio",
@@ -1145,6 +1291,81 @@ mod tests {
         let g = Graph::build(&job, &[m.clone(), m.clone(), m], 64, 64, 30.)?;
         assert!(g.filters.join(";").contains("duration=0.2:offset=0.8"));
         assert_eq!(g.total, 2.8);
+        Ok(())
+    }
+    #[test]
+    fn text_cards_show_only_between_their_times_and_reject_what_does_not_fit() -> R<()> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "formframe-edit-text-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join("out.mp4");
+        let out_path = out.to_str().ok_or("invalid path")?;
+        let job = |text: J| -> J {
+            obj([
+                ("op", st("edit")),
+                (
+                    "clips",
+                    arr([obj([
+                        ("color", nums([0., 0., 0.])),
+                        ("duration_s", J::Num(2.)),
+                    ])]),
+                ),
+                ("width", num(320)),
+                ("height", num(180)),
+                ("fps", J::Num(10.)),
+                ("output", st(out_path)),
+                ("text", text),
+            ])
+        };
+        let one = |extra: &[(&str, J)]| {
+            let mut t = obj([
+                ("text", st("HELLO 123")),
+                ("start_s", J::Num(1.)),
+                ("end_s", J::Num(2.)),
+            ]);
+            for (k, v) in extra {
+                t[*k] = v.clone();
+            }
+            arr([t])
+        };
+        let e = execute(&job(one(&[("size_px", J::Num(170.))]))).unwrap_err();
+        assert!(e.to_string().contains("does not fit"), "{e}");
+        let e = execute(&job(one(&[("position", st("left"))]))).unwrap_err();
+        assert!(e.to_string().contains("text[0].position"), "{e}");
+        let res = execute(&job(one(&[("box", J::Bool(false))])))?;
+        assert_eq!(res["text_cards"], num(1));
+        // brightest luma of the lower third at 0.5 s (before the card) and 1.5 s (on it)
+        let luma = |at: &str| -> R<u8> {
+            let r = child_output(Command::new(crate::media::ffmpeg()).args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-ss",
+                at,
+                "-i",
+                out_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "crop=320:60:0:120,format=gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]))?;
+            if !r.status.success() || r.stdout.is_empty() {
+                return fail(&String::from_utf8_lossy(&r.stderr));
+            }
+            Ok(r.stdout.iter().copied().max().unwrap_or(0))
+        };
+        let (before, on) = (luma("0.5")?, luma("1.5")?);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(before < 20, "no text before start_s: {before}");
+        assert!(on > 150, "white text in the lower third: {before} -> {on}");
         Ok(())
     }
     #[test]
