@@ -6093,17 +6093,6 @@ pub const FACET_MOTION_DIFF_REPORT: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
-            name: "sample_stride_frames",
-            schema: SchemaSpec {
-                ty: TypeSpec::One("integer"),
-                description: Some(
-                    "Present when the clip has more than 300 frames: every Nth frame was sampled.",
-                ),
-                minimum: Some(2.0),
-                ..SchemaSpec::EMPTY
-            },
-        },
-        FieldSpec {
             name: "suggested_patches",
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),

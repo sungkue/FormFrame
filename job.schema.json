@@ -8528,11 +8528,6 @@
             "assumed"
           ]
         },
-        "sample_stride_frames": {
-          "description": "Present when the clip has more than 300 frames: every Nth frame was sampled.",
-          "minimum": 2,
-          "type": "integer"
-        },
         "suggested_patches": {
           "items": {
             "properties": {

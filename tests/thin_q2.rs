@@ -487,3 +487,31 @@ fn motion_diff_axes_follow_a_z_up_rig() {
     assert!((hand.get("up").as_f64() - 0.2).abs() < 0.02, "{md:?}");
     assert!(hand.get("right").as_f64().abs() < 0.02, "{md:?}");
 }
+
+#[test]
+fn the_motion_diff_schema_lists_no_stride_key_a_long_clip_never_returns() {
+    let dir = TempDir::new("q2_long_diff");
+    let dir = dir.path();
+    write_rig(dir, false);
+    let (_, res) = run_cli_parsed(
+        dir,
+        Some(1),
+        r#"{"op":"clip-edit","model":"rig.glb","clip":"Long","output":"Long.glb","frames":401,"fps":30,
+        "keyposes":[{"frame":0,"root_offset":[0,0,0]},{"frame":400,"root_offset":[0,0.2,0]}]}"#,
+    );
+    let md = res.get("result").get("motion_diff").as_obj();
+    // every frame is read: the move still peaks on the last one
+    assert_eq!(md["bones"].as_arr()[0].get("peak_f").as_f64(), 400.0);
+    assert!(!md.keys().any(|k| k.contains("stride")), "{md:?}");
+    let listed = formframe::discovery::schema()["$defs"]["motion_diff_report"]["properties"]
+        .obj()
+        .unwrap();
+    for k in md.keys() {
+        assert!(listed.contains_key(k), "{k} is not in the schema");
+    }
+    assert!(
+        !listed.keys().any(|k| k.contains("stride")),
+        "{:?}",
+        listed.keys()
+    );
+}
