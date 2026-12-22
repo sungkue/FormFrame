@@ -187,6 +187,8 @@ fn analyze(reader: impl Read, j: &J) -> R<J> {
     let mut winner = (0, 0.);
     // Sparse onset correlation also considers adjacent hops for off-grid tempos.
     let norm = peaks.iter().map(|&p| flux[p].powi(2)).sum::<f64>();
+    // Half the flux-weighted mean flux: beats reach it, noise between them does not.
+    let strong = 0.5 * norm / peaks.iter().map(|&p| flux[p]).sum::<f64>();
     for lag in first..=last {
         crate::system::check_canceled()?;
         let mut sum = 0.;
@@ -220,8 +222,14 @@ fn analyze(reader: impl Read, j: &J) -> R<J> {
             period = intervals.iter().sum::<f64>() / intervals.len() as f64;
         }
         period = period.clamp(60. / max, 60. / min);
+        // The period is an estimate, so its error would smear a phase taken over the whole file.
+        let nominal = period;
+        let lead = peaks.iter().position(|&p| flux[p] >= strong).unwrap_or(0);
         let mut phases = vec![0.; winner.0];
-        for &p in &peaks {
+        for &p in peaks[lead..]
+            .iter()
+            .take_while(|&&p| ((p - peaks[lead]) as f64) * DT < 16. * nominal)
+        {
             let k =
                 ((p as f64 * DT / period).fract() * winner.0 as f64).round() as usize % winner.0;
             phases[k] += flux[p];
@@ -251,8 +259,21 @@ fn analyze(reader: impl Read, j: &J) -> R<J> {
             accents.push(near.map_or(0., |p| {
                 energy[p.saturating_sub(1)..(p + 3).min(len)].iter().sum()
             }));
+            // Follow the music in phase and tempo: a fixed step leaves it within a minute.
+            // Weak onsets pull less, so noise in a break does not lead the clock away.
+            if let Some(p) = near {
+                let error = (p as f64 * DT - t) * (flux[p] / strong).min(1.);
+                t += 0.5 * error;
+                period = (period + 0.05 * error).clamp(nominal * 0.95, nominal * 1.05);
+            }
             t += period;
         }
+        // Report the tempo of the beats, not the estimate they started from.
+        period = match beats[..] {
+            [first, .., end] => (end - first) / (beats.len() - 1) as f64,
+            _ => nominal,
+        }
+        .clamp(60. / max, 60. / min);
     }
     // Empty beat phases need no storage, even when the requested bar outlasts the clip.
     let mut strength = vec![0.; bar.min(beats.len().max(1))];
@@ -405,6 +426,99 @@ mod tests {
             assert_eq!(r[k].items()?.len(), n);
             for (i, t) in r[k].items()?.iter().enumerate() {
                 assert!((t.f()? - i as f64 * step).abs() < 0.03);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decaying tones at `times` over quiet noise, every fourth one louder and lower.
+    fn track(times: &[f64], seconds: usize) -> Vec<u8> {
+        let mut seed = 1u32;
+        let mut x: Vec<f32> = (0..RATE * seconds)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as f64 / u32::MAX as f64 - 0.5) as f32 * 0.01
+            })
+            .collect();
+        for (k, t) in times.iter().enumerate() {
+            let (amp, hz) = if k % 4 == 0 {
+                (0.8, 200.)
+            } else {
+                (0.5, 1800.)
+            };
+            let at = (t * RATE as f64) as usize;
+            for (i, y) in x[at..].iter_mut().take(800).enumerate() {
+                let i = i as f64;
+                let w = std::f64::consts::TAU * hz / RATE as f64;
+                *y += (amp * (-i / 200.).exp() * (w * i).sin()) as f32;
+            }
+        }
+        x.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn grid(bpm: f64, seconds: usize) -> Vec<f64> {
+        (0..)
+            .map(|k| 0.3 + k as f64 * 60. / bpm)
+            .take_while(|&t| t < seconds as f64 - 0.2)
+            .collect()
+    }
+
+    /// Beats up to the last click, how many of them are over 30 ms from every click, and the bpm.
+    fn off_beats(sounded: &[f64], clicks: &[f64], seconds: usize) -> R<(usize, usize, f64)> {
+        let r = analyze(track(sounded, seconds).as_slice(), &obj([]))?;
+        let end = clicks.last().unwrap() + 0.03;
+        let mut beats = vec![];
+        for t in r["beats_s"].items()? {
+            beats.push(t.f()?);
+        }
+        beats.retain(|&t| t <= end);
+        let off = beats
+            .iter()
+            .filter(|&&t| clicks.iter().all(|c| (c - t).abs() > 0.03))
+            .count();
+        Ok((beats.len(), off, r["bpm"].f()?))
+    }
+
+    #[test]
+    fn beats_stay_on_a_three_minute_track() -> R<()> {
+        // 128 BPM is reported at half tempo, so its beats land on every second click.
+        for (bpm, reported) in [
+            (72., 72.),
+            (92., 92.),
+            (107., 107.),
+            (128., 64.),
+            (137., 137.),
+        ] {
+            let clicks = grid(bpm, 180);
+            let (n, off, got) = off_beats(&clicks, &clicks, 180)?;
+            assert!(
+                n.abs_diff((clicks.len() as f64 * reported / bpm) as usize) <= 2,
+                "{bpm}: {n} beats"
+            );
+            assert!(off * 100 <= n, "{bpm}: {off} of {n} beats off the clicks");
+            assert!((got - reported).abs() <= 0.6, "{bpm}: reported {got}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn beats_find_the_music_again_after_a_break() -> R<()> {
+        // The last 16 beats of every 64 are silent. The beats after a break must be on the clicks.
+        let clicks = grid(107., 180);
+        let sounded: Vec<f64> = clicks
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| k / 16 % 4 != 3)
+            .map(|(_, t)| *t)
+            .collect();
+        let r = analyze(track(&sounded, 180).as_slice(), &obj([]))?;
+        for t in r["beats_s"].items()? {
+            let t = t.f()?;
+            let near = |c: &[f64]| c.iter().map(|c| (c - t).abs()).fold(f64::MAX, f64::min);
+            // 0.28 s is half a beat: next to a sounded click, so not inside a break
+            let music = sounded[0]..*sounded.last().unwrap();
+            if music.contains(&t) && near(&sounded) < 0.28 {
+                assert!(near(&sounded) < 0.03, "beat at {t} is off the clicks");
             }
         }
         Ok(())
