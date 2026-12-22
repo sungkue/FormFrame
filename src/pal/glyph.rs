@@ -593,7 +593,7 @@ mod unix_text {
                 for row in h0..h1 {
                     for col in 1..cw.saturating_sub(1).max(2) {
                         let edge = row == h0 || row + 1 == h1 || col == 1 || col + 2 == cw;
-                        bits[row * stride + col] = if edge { 32 } else { 56 };
+                        bits[row * stride + col] = if edge { 32 } else { 64 };
                     }
                 }
                 out.glyphs.push(Bitmap {
@@ -701,6 +701,14 @@ mod unix_text {
             weight: f.weight,
             missing: text.chars().map(|c| !c.is_whitespace()).collect(),
         }
+    }
+    /// `rasterize` itself, so installed fonts do not matter.
+    #[test]
+    fn placeholder_boxes_reach_full_coverage_inside_their_rim() {
+        let line = rasterize("H", 24);
+        let bits = &line.glyphs[0].bits;
+        assert!(bits.contains(&32) && bits.contains(&64), "{bits:?}");
+        assert!(bits.iter().all(|b| matches!(b, 0 | 32 | 64)), "{bits:?}");
     }
 }
 /// Text path of this process: "gdi" (Windows), "coretext" (macOS), "truetype" (installed
