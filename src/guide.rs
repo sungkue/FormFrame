@@ -216,6 +216,12 @@ mod tests {
             assert!(covered, "no guide topic prints '{heading}'");
         }
         assert_eq!(render(&args(&["all"])).unwrap(), GUIDE);
+        for style in crate::modeler::korean::STYLES {
+            assert!(
+                GENERATORS.contains(&format!("`{style}`")),
+                "generators topic lacks {style}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Rain on surfaces in shot
 
-`shot.surface_rain` runs from 0 (dry) to 1. It affects materials with the `timber`, `bark`, `concrete`, `rock`, `tile` and `metal` roles. Compare the same seed, camera and light at 0 and 0.62.
+`shot.surface_rain` runs from 0 (dry) to 1. It affects materials with the `timber`, `bark`, `concrete`, `rock`, `tile` and `metal` roles. Other materials, such as thatch and leaves, stay dry. `result.photo_materials.roles` of the make-model job lists the roles in a model. Compare the same seed, camera and light at 0 and 0.62.
 
 - Porous surfaces absorb water and darken. A separate film follows surface orientation and noise, so only patches turn glossy. Streaks run downhill along fixed world-space paths while time moves the wet fronts.
 - Rain falls vertically. Opaque geometry overhead keeps surfaces below it dry, independently of the sun. Terrain does not shelter anything. The GPU reuses the overhead map until a caster moves.

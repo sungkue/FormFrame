@@ -18,9 +18,10 @@ Trees, grass, rocks, cars, houses and streets from one JSON line. More tree, gra
 | `rock` | `fractured`, `river`, `layered` | |
 | `car` | `sedan`, `hatch`, `wagon` | |
 | `house` | `timber`, `stucco`, `modern` | |
-| `korean_house` | 24 styles, see the guide | `variant` |
+| `korean_house` | 24 styles, listed below | `variant` |
 | `street` | `residential` | `houses_per_side`, `car`, `layout` |
 
+- `korean_house` styles: `choga`, `neowa`, `gulpi`, `granary`, `farm_shelter`, `jumak`, `ink_workshop`, `charcoal_kiln`, `watermill`, `water_pestle`, `jeongja`, `pond_pavilion`, `lookout`, `cloister`, `hermitage`, `sansingak`, `seonangdang`, `iljumun`, `temple`, `bell_tower`, `temple_ruins`, `footbridge`, `covered_bridge`, `stair_bridge`.
 - Units are metres, +Y up and +Z forward. `at` is the ground centre, `yaw_deg` turns around Y and `scale` is uniform.
 - `seed` is an integer from 0 to 4294967295 and defaults to the item's position in the list. An omitted `style` is also picked from the seed. Set both explicitly to keep shapes when the list order changes.
 - One job takes 1 to 128 generators and up to 3 million triangles. Split larger scenes into several models and place them with `shot.actors` or `instances`.

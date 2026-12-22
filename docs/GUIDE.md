@@ -15,10 +15,12 @@ Run this first in an empty folder. Save the first job as `model.json` and the se
 ```
 
 ```sh
-formframe submit --json model.json
+formframe submit --summary model-report.json --json model.json
 formframe submit --dry-run --json shot.json
-formframe submit --json shot.json
+formframe submit --summary shot-report.json --json shot.json
 ```
+
+Keep `--summary FILE` for models and shots, dry runs included. It prints a short answer and saves the full one. A detailed house lists over a thousand parts, about 130 KB without it and 3 KB with it.
 
 - `auto` picks the camera, a studio stage and the exposure. Set `camera.pos` and `camera.target` to choose the view.
 - A still needs `frame`. For video use `start_frame`, `end_frame` and an `.mp4` output, which needs FFmpeg.
@@ -76,9 +78,10 @@ A complete outdoor shot with ground, sky, low mist, a moving camera and a captio
 
 - **Ground**: `terrain` adds hills around a flat pad of `flat_radius` metres. For a plain floor use `"floor":true`. Without either, objects stand on nothing.
 - **Sky and sun**: `atmosphere` draws the sky and lights the scene. With the camera on the +Z side, `sun_azimuth_deg` 60 lights the subject from the front right and 180 puts the sun behind it.
-- **Mist**: `height_fog_density` with a high `height_fog_falloff` keeps still mist near the ground on any machine. For mist that drifts or is stirred by an actor see [moving fog](#moving-fog-and-smoke).
+- **Mist**: `height_fog_density` with a high `height_fog_falloff` keeps still mist near the ground on any machine. Distant hills can reach the point where fog is already opaque. `adjusted` then lists `optical_depth_cap`, which does not change the picture. For mist that drifts or is stirred by an actor see [moving fog](#moving-fog-and-smoke).
+- **Time of day**: a low `sun_elevation_deg` warms the sun. Automatic exposure aims the subject at mid brightness, `auto.exposure.band` [0.33, 0.65], so dusk can look like day. Give a lower band to keep it dark. `color_balance.gain` warms or cools the whole picture. `look_preset` sets film and light together.
 - **Camera**: read `result.bbox.size_m` from make-model to judge the distance. The example stands about as far away as its scene is wide. Or render one still with `"auto":{"stage":"exterior"}` and no `camera`, then start from `result.auto.camera`.
-- **Caption**: `ui.texts` draws on the shot, with `t0` and `t1` in seconds. `edit` adds captions to finished clips.
+- **Caption**: `ui.texts` draws on the shot, with `t0` and `t1` in seconds. It fades for 0.15 s at both ends unless `fade_in_s` and `fade_out_s` say otherwise. `edit` adds captions to finished clips.
 - `"clip":"@rest"` in templates means the rest pose. Leave it out for a model without animation.
 - Without a usable GPU, `auto` renders on the CPU and gives the reason in `result.renderer_fallback`. That is not an error.
 - An `.mp4` also writes a contact sheet beside it, named `.sheet.png`.
@@ -97,7 +100,7 @@ formframe stream --dry-run < cameras.jsonl
 {"defaults":{"op":"shot","model":"yard.glb","frame":0,"width":640,"height":360,"frames_report":true},"jobs":[{"camera":{"pos":[5,3,20],"target":[0,3.2,-4]},"output":"front.png"},{"camera":{"pos":[14,2,10],"target":[0,3.2,-4]},"output":"side.png"},{"camera":{"pos":[0,1.2,6],"target":[0,4,-5]},"output":"low.png"}],"pick":["preview.frames_report.actors.0.0"]}
 ```
 
-The file holds one line per group. `pick` returns only the paths you name, so the answer stays near 400 bytes. Each row lists, in the order of `preview.frames_report.actors.cols`:
+The file holds one line per group. These jobs are stills. For an `.mp4` output replace `frame` with `start_frame` and `end_frame`. `pick` returns only the paths you name, so the answer stays near 400 bytes. Each row lists, in the order of `preview.frames_report.actors.cols`:
 
 - `x0`, `y0`, `x1`, `y1`: the subject's box inside the frame, 0 to 1 from the top left.
 - `on`: share of the subject's sample points inside the frame. `dist`: metres from the camera.
