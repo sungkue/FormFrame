@@ -9879,10 +9879,11 @@
         },
         "breathing": {
           "additionalProperties": false,
-          "description": "Procedural breathing: chest/spine pitch and shoulder lift waves.",
+          "description": "Breathing on top of the clip: belly and chest rise and fall along the body's own front, upright or lying. Head and legs stay; shoulders ride the chest; hands stay unless they rest on the torso or hang from a straight arm.",
           "properties": {
             "chest_deg": {
-              "description": "Chest pitch gain on the breath wave (peak ~0.55x), deg; default 2.2.",
+              "description": "Chest rise. Trough to peak is about 1.1% of the pelvis-to-neck length per deg: default 2.2 = 11 mm on a 1.6 m body; double it for double the travel.",
+              "maximum": 90,
               "minimum": 0,
               "type": "number"
             },
@@ -9915,12 +9916,14 @@
               "type": "number"
             },
             "shoulder_deg": {
-              "description": "Shoulder roll amplitude, deg, mirrored per side; default 1.8.",
+              "description": "Shoulder rise: girdle swing on the breath wave, deg; default 1.8. A straight arm that does not hang down stops it, so its hand stays.",
+              "maximum": 90,
               "minimum": 0,
               "type": "number"
             },
             "spine_deg": {
-              "description": "First spine bone pitch amplitude, deg; default 1.",
+              "description": "Belly rise, on the lower spine bones. Trough to peak is about 2.3% of the pelvis-to-neck length per deg; default 1 = 10 mm on a 1.6 m body.",
+              "maximum": 90,
               "minimum": 0,
               "type": "number"
             },
@@ -15888,7 +15891,7 @@
           "type": "array"
         },
         "support_checks": {
-          "description": "Check skinned limb vertices vs box, point, or external set surfaces.",
+          "description": "Check skinned body-part vertices vs box, point, or external set surfaces.",
           "items": {
             "$ref": "#/$defs/support_check"
           },
@@ -32613,17 +32616,17 @@
           "type": "string"
         },
         "part": {
-          "description": "Bone name or role (left_foot, right_foot, left_hand, right_hand, head).",
+          "description": "Bone name (with its whole subtree) or role: left_foot, right_foot, left_hand, right_hand, head, and the body roles. chest, spine and pelvis are that part of the torso without head and limbs.",
           "type": "string"
         },
         "required": {
           "default": false,
-          "description": "true fails score if any checked frame fails contact or clearance.",
+          "description": "true fails score if any checked frame fails contact or clearance or could not be measured.",
           "type": "boolean"
         },
         "target": {
           "additionalProperties": false,
-          "description": "Surface target: one of box, point, or external.",
+          "description": "Surface target: one of box, point, or external. Closed external meshes are solid: a part inside has a negative gap. An open mesh has no inside: frames where the part reaches into its bounds are listed in open_surface_frames with no penetration depth, and a check that depends on it is UNMEASURED.",
           "properties": {
             "box": {
               "additionalProperties": false,
