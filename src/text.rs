@@ -132,7 +132,7 @@ pub struct Chapter {
 /// Both chapter title and subtitle are rasterized by the same backend.
 pub(crate) fn chapter_warning(chapters: &[Chapter], backend: &str) -> Option<&'static str> {
     (backend == "boxes" && chapters.iter().any(|c| !c.chars.is_ascii())).then_some(
-        "shot.chapters contains non-ASCII text. The boxes backend displays placeholders for all glyphs. Render on Windows or macOS for readable subtitles.",
+        "shot.chapters contains non-ASCII text. The boxes backend displays placeholders for all glyphs. Install a TrueType font that covers the text (NanumGothic for Hangul) or set FORMFRAME_FONT_DIRS to a font folder. A running daemon keeps its font list: restart it or add --no-daemon.",
     )
 }
 impl Chapter {
@@ -340,7 +340,12 @@ mod tests {
                 ("subtitle", st(subtitle)),
             ]);
             let chapters = [Chapter::new(&j, &mut 1_000_000)?];
-            assert_eq!(chapter_warning(&chapters, "boxes").is_some(), warn);
+            let warning = chapter_warning(&chapters, "boxes");
+            assert_eq!(warning.is_some(), warn);
+            // the fix on the same machine: a font, a daemon that reads it, or no daemon
+            for step in ["TrueType", "FORMFRAME_FONT_DIRS", "--no-daemon"] {
+                assert!(warning.is_none_or(|w| w.contains(step)), "{warning:?}");
+            }
             assert!(chapter_warning(&chapters, "gdi").is_none());
             assert!(chapter_warning(&chapters, "coretext").is_none());
         }
