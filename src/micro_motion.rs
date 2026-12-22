@@ -1,9 +1,9 @@
 use crate::{
     R,
-    body::{Body, Src},
+    body::{Body, Limb, Plan, Src},
     fail,
     json::*,
-    kinematics::{axis, range, turn, vec3, weight},
+    kinematics::{axis, ik, range, turn, vec3, weight},
     math::*,
     model::{Model, World},
     pose_synth::turn_world_axes,
@@ -56,6 +56,302 @@ fn side_axes(body: &Body) -> (V, V) {
     }
 }
 
+/// What one torso bone does in a breath, measured once at rest.
+struct Rib {
+    bone: usize,
+    /// Front travel (model units) per unit of the breath wave.
+    gain: f64,
+    /// Rest bounds of the skin this bone owns, along the axes of `Torso::local`.
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// One bone the breath places: the ribs in order, then the neck and head above them.
+struct Joint {
+    bone: usize,
+    /// The nearest joint above it in the hierarchy, as an index into `Torso::joints`.
+    up: Option<usize>,
+    /// How readily it gives way to keep the bones their length: a rib does, the head hardly.
+    give: f64,
+}
+
+/// The torso of a breathing body: the bones that travel along the body's own front, the branches
+/// that hold their place and the shoulders that ride along.
+struct Torso {
+    ribs: Vec<Rib>,
+    joints: Vec<Joint>,
+    /// Other bones under the ribs whose subtree stays where it is (legs; on a quadruped also the
+    /// front legs), with the index of the rib each hangs from.
+    held: Vec<(usize, usize)>,
+    /// Pelvis-to-neck length at rest: the size every gain and falloff scales with.
+    len: f64,
+    /// Out of the chest at rest: the front, on a quadruped the belly side.
+    out: V,
+    rest: World,
+}
+
+impl Torso {
+    fn new(m: &Model, body: &Body, chest_deg: f64, spine_deg: f64) -> Option<Torso> {
+        let rest = m.world(&m.rest);
+        let mut bones = body.spine.clone();
+        bones.extend(body.chest.filter(|c| !bones.contains(c)));
+        let first = *bones.first()?;
+        let bottom = body.pelvis.unwrap_or(first);
+        let top = [body.neck.first().copied(), body.head, bones.last().copied()]
+            .into_iter()
+            .flatten()
+            .find(|&t| t != bottom)?;
+        let len = (rest[top].1 - rest[bottom].1).len();
+        if len < 1e-9 {
+            return None;
+        }
+        let quad = body.plan == Plan::Quadruped;
+        let out = if quad {
+            -body.frame.up
+        } else {
+            body.frame.front
+        };
+        // the belly gain fades into the chest gain up the spine; the levers put the default gains
+        // at a sleeper's 10 mm or so on a 1.6 m body
+        let belly = 1.2 * len * spine_deg.to_radians().sin();
+        let chest = 0.6 * len * chest_deg.to_radians().sin();
+        let n = body.spine.len();
+        let mut torso = Torso {
+            ribs: vec![],
+            joints: vec![],
+            held: vec![],
+            len,
+            out,
+            rest,
+        };
+        for (k, &bone) in bones.iter().enumerate() {
+            let u = if Some(bone) == body.chest {
+                1.
+            } else if body.chest.is_some() {
+                k as f64 / n as f64
+            } else {
+                0.
+            };
+            // without skin: a box as deep as an average torso around the bone
+            let mid = torso.local(torso.rest[bone].1).map(|x| x - 0.15 * len);
+            torso.ribs.push(Rib {
+                bone,
+                gain: belly * (1. - u) + chest * u,
+                lo: mid,
+                hi: mid.map(|x| x + 0.3 * len),
+            });
+        }
+        for (k, bounds) in torso.skin(m).into_iter().enumerate() {
+            if let Some((lo, hi)) = bounds {
+                torso.ribs[k].lo = lo;
+                torso.ribs[k].hi = hi;
+            }
+        }
+        let upper = |l: &Option<Limb>| l.as_ref().and_then(|l| l.girdle.or(l.upper));
+        // the topmost bone of a branch below a rib, and that rib
+        let branch = |bone: usize| {
+            let mut at = bone;
+            while let Some(p) = m.parent[at] {
+                if let Some(k) = bones.iter().position(|&b| b == p) {
+                    return (!bones.contains(&at)).then_some((at, k));
+                }
+                at = p;
+            }
+            None
+        };
+        let mut chain: Vec<(usize, f64)> = bones.iter().map(|&b| (b, 1.)).collect();
+        for bone in body.neck.iter().copied().chain(body.head) {
+            if let Some((top, _)) = branch(bone) {
+                for b in [top, bone] {
+                    if !chain.iter().any(|c| c.0 == b) {
+                        chain.push((b, if Some(b) == body.head { 0.02 } else { 0.5 }));
+                    }
+                }
+            }
+        }
+        torso.joints = chain
+            .iter()
+            .map(|&(bone, give)| Joint {
+                bone,
+                up: std::iter::successors(m.parent[bone], |&p| m.parent[p])
+                    .find_map(|p| chain.iter().position(|c| c.0 == p)),
+                give,
+            })
+            .collect();
+        let mut held = vec![body.pelvis];
+        held.extend(body.legs.iter().map(upper));
+        if quad {
+            held.extend(body.arms.iter().map(upper));
+        }
+        for at in held.into_iter().flatten().filter_map(branch) {
+            if !torso.held.contains(&at) {
+                torso.held.push(at);
+            }
+        }
+        Some(torso)
+    }
+
+    /// A rest-space point along [out, across, along the body].
+    fn local(&self, p: V) -> [f64; 3] {
+        let across = if self.out.1.abs() > 0.5 {
+            V(1., 0., 0.)
+        } else {
+            self.out.cross(V::Y)
+        };
+        [
+            p.dot(self.out),
+            p.dot(across),
+            p.dot(self.out.cross(across)),
+        ]
+    }
+
+    /// Rest bounds of the vertices each rib holds the largest weight of.
+    fn skin(&self, m: &Model) -> Vec<Option<([f64; 3], [f64; 3])>> {
+        let mut out: Vec<Option<([f64; 3], [f64; 3])>> = vec![None; self.ribs.len()];
+        for mesh in &m.meshes {
+            let owned: Vec<(usize, usize)> = mesh
+                .weights
+                .iter()
+                .enumerate()
+                .filter_map(|(v, ws)| {
+                    let &(j, _) = ws.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+                    let bone = mesh.binds.get(j)?.0;
+                    Some((v, self.ribs.iter().position(|r| r.bone == bone)?))
+                })
+                .collect();
+            let pts = mesh.skin_indices(&self.rest, owned.iter().map(|o| o.0));
+            for (p, (_, k)) in pts.into_iter().zip(owned) {
+                let p = self.local(p);
+                let (lo, hi) = out[k].get_or_insert((p, p));
+                for i in 0..3 {
+                    lo[i] = lo[i].min(p[i]);
+                    hi[i] = hi[i].max(p[i]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Where each joint goes at breath `val`: the ribs along the body's own front as `w` poses it,
+    /// the neck and head nowhere, then all of them as little off that as keeps every bone between
+    /// them within `SLACK` of its length (a slanted spine would stretch by 1% and more).
+    fn travel(&self, m: &Model, w: &World, val: f64) -> Vec<V> {
+        const SLACK: f64 = 8e-4;
+        let mut d = vec![V::default(); self.joints.len()];
+        for (r, d) in self.ribs.iter().zip(&mut d) {
+            let q = w[r.bone].decomp().q * self.rest[r.bone].decomp().q.inv();
+            *d = q.rot(self.out) * (r.gain * val);
+        }
+        for _ in 0..80 {
+            for (i, j) in self.joints.iter().enumerate() {
+                // a rib with none above it hangs from its parent, which does not move
+                let (at, give) = match (j.up, m.parent[j.bone]) {
+                    (Some(k), _) => (w[self.joints[k].bone].1, self.joints[k].give),
+                    (None, Some(p)) => (w[p].1, 0.),
+                    (None, None) => continue,
+                };
+                let bone = w[j.bone].1 - at;
+                let len = bone.len();
+                let now = bone + d[i] - j.up.map_or(V::default(), |k| d[k]);
+                let off = now.len() - len;
+                let over = off - off.clamp(-SLACK * len, SLACK * len);
+                if over == 0. {
+                    continue;
+                }
+                let fix = now.unit() * (over / (j.give + give));
+                d[i] = d[i] - fix * j.give;
+                if let Some(k) = j.up {
+                    d[k] = d[k] + fix * give;
+                }
+            }
+        }
+        d
+    }
+
+    /// How a hand at `p` moves with the torso it rests on: the whole travel on the belly or chest,
+    /// nothing beside, behind or away from it. Between two ribs the one right under it counts most.
+    fn carry(&self, w: &World, p: V, travel: &[V]) -> V {
+        let (mut sum, mut total, mut most) = (V::default(), 0., 0f64);
+        for (r, &d) in self.ribs.iter().zip(travel) {
+            let x = self.local(self.rest[r.bone].pt(w[r.bone].inv_dir(p - w[r.bone].1)));
+            let [ahead, a, b] =
+                [0, 1, 2].map(|i| (r.lo[i] - x[i]).max(x[i] - r.hi[i]).max(0.) / self.len);
+            let depth = (r.hi[0] - r.lo[0]).max(1e-9);
+            let front = smoothstep(((x[0] - r.lo[0]) / depth - 0.5) * 2.);
+            let away = ahead.hypot(a).hypot(b);
+            let near = front * (1. - smoothstep((away - 0.1) / 0.2));
+            let share = near / (a.hypot(b) + 0.02);
+            sum = sum + d * share;
+            total += share;
+            most = most.max(near);
+        }
+        if total > 1e-9 {
+            sum * (most / total)
+        } else {
+            V::default()
+        }
+    }
+}
+
+/// Raises the shoulder along `up` by `deg` of girdle swing, keeping the arm's own direction.
+/// Without a girdle bone the upper arm rises as far as one reaching to it from `chest` would lift it.
+fn lift_shoulder(m: &Model, pose: &mut [Tr], limb: &Limb, chest: Option<usize>, up: V, deg: f64) {
+    let Some(upper) = limb.upper else {
+        return;
+    };
+    let w = m.world(pose);
+    let Some(girdle) = limb.girdle else {
+        if let Some(c) = chest {
+            let bar = w[upper].1 - w[c].1;
+            let d = up * ((bar - up * bar.dot(up)).len() * deg.to_radians().sin());
+            pose[upper].t = pose[upper].t + m.parent[upper].map_or(d, |p| w[p].inv_dir(d));
+        }
+        return;
+    };
+    let bar = w[upper].1 - w[girdle].1;
+    let hinge = bar.cross(up);
+    if hinge.len() < 1e-9 {
+        return;
+    }
+    let q = axis(hinge.unit(), deg);
+    turn(m, pose, &w, girdle, q);
+    let w = m.world(pose);
+    turn(m, pose, &w, upper, q.inv());
+}
+
+/// How far the elbow of the arm posed as `w` can take up a change of length: 0 for a straight arm,
+/// where a millimetre would snap it open, 1 from a 40 degree bend.
+fn elbow_play(w: &World, chain: [usize; 3]) -> f64 {
+    let [s, e, h] = chain.map(|i| w[i].1);
+    let bend = (e - s).unit().dot((h - e).unit()).clamp(-1., 1.).acos();
+    smoothstep((bend.to_degrees() - 10.) / 30.)
+}
+
+/// How much of the shoulder's rise the arm allows: all of it when the elbow takes it up or the arm
+/// hangs free, none when a straight arm would drag a resting hand along.
+fn lift_play(w: &World, chain: [usize; 3]) -> f64 {
+    let hang = -(w[chain[2]].1 - w[chain[0]].1).unit().1;
+    elbow_play(w, chain).max(smoothstep((hang - 0.5) / 0.4))
+}
+
+/// Brings the arm's end back to `goal` after its shoulder moved. The arm swings from the shoulder;
+/// the elbow makes up the rest as far as it has play.
+fn hold_hand(m: &Model, pose: &mut [Tr], chain: [usize; 3], goal: V) {
+    let w = m.world(pose);
+    let (s, h) = (w[chain[0]].1, w[chain[2]].1);
+    let to = goal - s;
+    if (goal - h).len() < 1e-12 || to.len() < 1e-9 {
+        return;
+    }
+    let reach = (h - s).len();
+    let dist = reach + (to.len() - reach) * elbow_play(&w, chain);
+    ik(m, pose, chain, s + to.unit() * dist, V::Y, false);
+}
+
+/// Breath on top of the clip: the belly (`spine_deg`) and chest (`chest_deg`) travel along the
+/// body's own front wherever it points, the head and legs keep their place, the shoulders
+/// ride the chest and rise (`shoulder_deg`), and the hands stay where the clip put them unless they
+/// rest on the torso. False when the rig has no torso bone.
 pub fn apply_breathing(
     m: &Model,
     body: &Body,
@@ -69,67 +365,53 @@ pub fn apply_breathing(
     let n = poses.len();
     let (a, b, env) = frame_envelope(spec, n)?;
     let rate_hz = opt_range(spec, "rate_hz", 0.28, 0.0, f64::INFINITY)?;
-    let chest_deg = opt_range(spec, "chest_deg", 2.2, 0.0, f64::INFINITY)?;
-    let spine_deg = opt_range(spec, "spine_deg", 1.0, 0.0, f64::INFINITY)?;
-    let shoulder_deg = opt_range(spec, "shoulder_deg", 1.8, 0.0, f64::INFINITY)?;
+    let chest_deg = opt_range(spec, "chest_deg", 2.2, 0.0, 90.0)?;
+    let spine_deg = opt_range(spec, "spine_deg", 1.0, 0.0, 90.0)?;
+    let shoulder_deg = opt_range(spec, "shoulder_deg", 1.8, 0.0, 90.0)?;
     let phase_rad = spec["phase_rad"].opt_f(0.0)?;
     let loop_safe = spec["loop_safe"] == J::Bool(true);
     let dur = (b.saturating_sub(a)) as f64 / fps.max(1e-6);
     let omega = loop_omega(rate_hz, dur, loop_safe);
-
+    let Some(torso) = Torso::new(m, body, chest_deg, spine_deg) else {
+        return Ok(false);
+    };
     let w_breath = |phi: f64| 0.5 * phi.sin() - 0.12 * (2.0 * phi).sin();
-    let (lateral, forward) = side_axes(body);
-    let shoulders = body
-        .arms
-        .each_ref()
-        .map(|a| a.as_ref().and_then(|l| l.girdle.or(l.upper)));
+    let quad = body.plan == Plan::Quadruped;
+    let shift = |pose: &mut [Tr], w: &World, bone: usize, d: V| {
+        pose[bone].t = pose[bone].t + m.parent[bone].map_or(d, |p| w[p].inv_dir(d));
+    };
 
     for f in a..=b {
         let t = (f - a) as f64 / fps.max(1e-6);
         let phi = omega * t + phase_rad;
-        let g = env[f];
-        let val = w_breath(phi) * g;
-        let sh_val = w_breath(phi - 0.35) * g;
-
-        if let Some(&sp) = body.spine.first()
-            && spine_deg.abs() > 1e-9
-        {
-            turn_world_axes(
-                m,
-                &mut poses[f],
-                sp,
-                lateral,
-                V::Y,
-                forward,
-                V(spine_deg * val, 0.0, 0.0),
+        let val = w_breath(phi) * env[f];
+        let sh_val = w_breath(phi - 0.35) * env[f];
+        let pose = &mut poses[f];
+        let w = m.world(pose);
+        let travel = torso.travel(m, &w, val);
+        for (j, &d) in torso.joints.iter().zip(&travel) {
+            shift(
+                pose,
+                &w,
+                j.bone,
+                d - j.up.map_or(V::default(), |k| travel[k]),
             );
         }
-        if let Some(ch) = body.chest
-            && chest_deg.abs() > 1e-9
-        {
-            turn_world_axes(
-                m,
-                &mut poses[f],
-                ch,
-                lateral,
-                V::Y,
-                forward,
-                V(chest_deg * val, 0.0, 0.0),
-            );
+        for &(bone, k) in &torso.held {
+            shift(pose, &w, bone, -travel[k]);
         }
-        if shoulder_deg.abs() > 1e-9 {
-            for (sh_opt, sign) in shoulders.into_iter().zip([1.0, -1.0]) {
-                if let Some(sh) = sh_opt {
-                    turn_world_axes(
-                        m,
-                        &mut poses[f],
-                        sh,
-                        lateral,
-                        V::Y,
-                        forward,
-                        V(0.0, 0.0, sign * shoulder_deg * sh_val),
-                    );
-                }
+        if quad {
+            continue;
+        }
+        let up = body
+            .chest
+            .map_or(body.frame.up, |c| body.carried(m, &w, c)[2]);
+        for limb in body.arms.iter().flatten() {
+            let play = limb.chain().map_or(1., |c| lift_play(&w, c));
+            lift_shoulder(m, pose, limb, body.chest, up, shoulder_deg * sh_val * play);
+            if let Some(chain) = limb.chain() {
+                let hand = w[limb.end].1;
+                hold_hand(m, pose, chain, hand + torso.carry(&w, hand, &travel));
             }
         }
     }
@@ -684,6 +966,7 @@ fn yaw_pitch(d: V, fwd: V, lat: V, up: V) -> [f64; 2] {
 mod tests {
     use super::*;
     use crate::json::parse;
+    use crate::model::Mesh;
 
     fn mini_humanoid() -> Model {
         Model {
@@ -776,8 +1059,9 @@ mod tests {
         let mut poses = vec![m.rest.clone(); 31];
         let spec = parse(br#"{"rate_hz":0.5,"chest_deg":4.0,"loop_safe":true}"#).unwrap();
         assert!(apply_breathing(&m, &body, &mut poses, 30.0, &spec).unwrap());
-        assert!(poses[0][2].q.dot(poses[30][2].q).abs() > 0.999999);
-        assert!(poses[7][2].q.dot(m.rest[2].q).abs() < 0.9999);
+        let chest = |f: usize| m.world(&poses[f])[2].1;
+        assert!((chest(0) - chest(30)).len() < 1e-6);
+        assert!((chest(7) - m.world(&m.rest)[2].1).2 > 0.003);
 
         let mut look_poses = vec![m.rest.clone(); 16];
         let look_spec = parse(
@@ -792,6 +1076,335 @@ mod tests {
             nk_turn > hd_turn,
             "neck={nk_turn} should lead head={hd_turn}"
         );
+    }
+
+    /// A 1.6 m skinned biped (rigid boxes) facing `front` (+-Z), named by one of two conventions.
+    fn sleeper(unreal: bool, front: f64) -> Model {
+        // (Blender name, Unreal name, parent, world position, box lo, box hi) for a +Z facing body
+        type Part = (&'static str, &'static str, usize, V, V, V);
+        let o = V::default();
+        #[rustfmt::skip]
+        let central: [Part; 7] = [
+            ("root", "root", usize::MAX, o, o, o),
+            ("hips", "pelvis", 0, V(0., 0.88, 0.), V(-0.16, 0.80, -0.1), V(0.16, 0.96, 0.1)),
+            ("spine", "spine_01", 1, V(0., 0.98, 0.02), V(-0.14, 0.96, -0.1), V(0.14, 1.10, 0.1)),
+            ("chest", "spine_02", 2, V(0., 1.12, 0.01), V(-0.16, 1.10, -0.1), V(0.16, 1.32, 0.12)),
+            ("neck", "neck_01", 3, V(0., 1.33, -0.02), V(-0.05, 1.32, -0.05), V(0.05, 1.40, 0.05)),
+            ("head", "head", 4, V(0., 1.40, 0.01), V(-0.09, 1.40, -0.1), V(0.09, 1.60, 0.1)),
+            ("hair", "hair", 5, V(0., 1.55, -0.1), V(-0.03, 1.3, -0.14), V(0.03, 1.55, -0.1)),
+        ];
+        #[rustfmt::skip]
+        let sided: [Part; 7] = [
+            ("shoulder", "clavicle", 3, V(0.03, 1.29, 0.), V(0.03, 1.28, -0.03), V(0.16, 1.32, 0.03)),
+            ("upper_arm", "upperarm", 7, V(0.17, 1.29, 0.), V(0.17, 1.25, -0.04), V(0.42, 1.33, 0.04)),
+            ("forearm", "lowerarm", 8, V(0.42, 1.29, 0.), V(0.42, 1.26, -0.03), V(0.65, 1.32, 0.03)),
+            ("hand", "hand", 9, V(0.65, 1.29, 0.), V(0.65, 1.27, -0.04), V(0.80, 1.31, 0.04)),
+            ("thigh", "thigh", 1, V(0.09, 0.85, 0.), V(0.02, 0.45, -0.07), V(0.16, 0.85, 0.07)),
+            ("shin", "calf", 11, V(0.09, 0.45, 0.), V(0.04, 0.08, -0.05), V(0.14, 0.45, 0.05)),
+            ("foot", "foot", 12, V(0.09, 0.08, 0.), V(0.04, 0.0, -0.05), V(0.14, 0.08, 0.18)),
+        ];
+        let mut parts: Vec<(String, usize, V, V, V)> = central
+            .iter()
+            .map(|p| {
+                (
+                    if unreal { p.1 } else { p.0 }.to_string(),
+                    p.2,
+                    p.3,
+                    p.4,
+                    p.5,
+                )
+            })
+            .collect();
+        // the left side is +X on a body facing +Z
+        for (s, x) in [(0, 1.), (1, -1.)] {
+            for p in &sided {
+                let name = if unreal {
+                    format!("{}_{}", p.1, ["l", "r"][s])
+                } else {
+                    format!("{}.{}", p.0, ["L", "R"][s])
+                };
+                let parent = if p.2 < 7 { p.2 } else { p.2 + 7 * s };
+                let side = |v: V| V(v.0 * x, v.1, v.2);
+                parts.push((name, parent, side(p.3), side(p.4), side(p.5)));
+            }
+        }
+        // facing -Z is the same body turned half round
+        let turned = |v: V| V(v.0 * front, v.1, v.2 * front);
+        let world: Vec<V> = parts.iter().map(|p| turned(p.2)).collect();
+        let parent: Vec<Option<usize>> = parts
+            .iter()
+            .map(|p| (p.1 != usize::MAX).then_some(p.1))
+            .collect();
+        // bones carry rest rotations of their own, so no local axis is the body's front
+        let own: Vec<Q> = (0..parts.len())
+            .map(|i| Q::from_euler_zyx_deg(V(i as f64 * 17., i as f64 * -31., 90.)))
+            .collect();
+        let globals: Vec<M> = world
+            .iter()
+            .zip(&own)
+            .map(|(&t, &q)| {
+                Tr {
+                    t,
+                    q,
+                    ..Tr::default()
+                }
+                .mat()
+            })
+            .collect();
+        let rest: Vec<Tr> = (0..parts.len())
+            .map(|i| {
+                let p = parent[i].map_or(Tr::default().mat(), |p| globals[p]);
+                Tr {
+                    t: p.inv_dir(globals[i].1 - p.1),
+                    q: (p.decomp().q.inv() * own[i]).unit(),
+                    ..Tr::default()
+                }
+            })
+            .collect();
+        let binds = globals
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let q = own[i].inv();
+                (
+                    i,
+                    Tr {
+                        t: -q.rot(g.1),
+                        q,
+                        ..Tr::default()
+                    }
+                    .mat(),
+                )
+            })
+            .collect();
+        let (mut verts, mut weights) = (vec![], vec![]);
+        for (i, p) in parts.iter().enumerate().skip(1) {
+            for c in 0..8 {
+                let pick = |k: usize, a: f64, b: f64| if c >> k & 1 == 0 { a } else { b };
+                verts.push(turned(V(
+                    pick(0, p.3.0, p.4.0),
+                    pick(1, p.3.1, p.4.1),
+                    pick(2, p.3.2, p.4.2),
+                )));
+                weights.push(vec![(i, 1.)]);
+            }
+        }
+        Model {
+            names: parts.iter().map(|p| p.0.clone()).collect(),
+            order: (0..parts.len()).collect(),
+            parent,
+            rest,
+            meshes: vec![Mesh {
+                targets: vec![],
+                defaults: vec![],
+                material: None,
+                double_sided: false,
+                uv: vec![],
+                node: 0,
+                normals: vec![V::Y; verts.len()],
+                colors: vec![],
+                shell_mask: vec![],
+                triangles: vec![],
+                verts,
+                weights,
+                binds,
+            }],
+            ..mini_humanoid()
+        }
+    }
+
+    /// The breath moves the chest and belly front along the body's own front, nothing sideways,
+    /// and leaves the head, legs and a hand lying beside the body alone, in every pose of the body.
+    #[test]
+    fn breathing_raises_the_chest_along_the_bodys_own_front_in_every_pose() {
+        for (unreal, front) in [(false, 1.), (true, -1.)] {
+            let m = sleeper(unreal, front);
+            let body = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+            assert_eq!(body.chest, Some(3), "{:?}", body.summary(&m));
+            assert!((body.frame.front - V(0., 0., front)).len() < 1e-9);
+            // upright, supine (front up), lying on a side (front level), on the stomach
+            let poses = [
+                Q::default(),
+                Q::arc(V(0., 0., front), V::Y),
+                axis(V(0., 0., 1.), 90.),
+                Q::arc(V(0., 0., front), -V::Y),
+            ];
+            for (k, &q) in poses.iter().enumerate() {
+                let mut pose = m.rest.clone();
+                pose[0].q = (q * pose[0].q).unit();
+                // left elbow bent 90 deg with the hand beside the body, right hand on the belly
+                let [l, r] = [0, 1].map(|s| body.arms[s].as_ref().unwrap().chain().unwrap());
+                let left = q.rot(V(front, 0., 0.));
+                let (out, up) = (q.rot(V(0., 0., front)), q.rot(V::Y));
+                let hand_l = left * 0.36 + up * 1.06 - out * 0.08;
+                let hand_r = left * -0.03 + up * 1.06 + out * 0.13;
+                ik(&m, &mut pose, l, hand_l, left - out, true);
+                ik(&m, &mut pose, r, hand_r, -left, true);
+                let mut frames = vec![pose; 61];
+                let spec = parse(br#"{"rate_hz":0.5,"loop_safe":true}"#).unwrap();
+                assert!(apply_breathing(&m, &body, &mut frames, 30., &spec).unwrap());
+                let skins: Vec<Vec<V>> = frames
+                    .iter()
+                    .map(|p| m.meshes[0].skin(&m.world(p)))
+                    .collect();
+                // trough-to-peak travel of a bone's box corners along an axis, largest corner
+                let travel = |bone: usize, ax: V| {
+                    ((bone - 1) * 8..bone * 8)
+                        .map(|v| {
+                            let x = skins.iter().map(|s| s[v].dot(ax));
+                            let (lo, hi) = x.fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| {
+                                (a.0.min(x), a.1.max(x))
+                            });
+                            (hi - lo) * 1e3
+                        })
+                        .fold(0., f64::max)
+                };
+                let any = |bone: usize| {
+                    [left, up, out]
+                        .map(|a| travel(bone, a))
+                        .into_iter()
+                        .fold(0., f64::max)
+                };
+                let what = format!("unreal {unreal} pose {k}");
+                for bone in [2, 3] {
+                    let t = travel(bone, out);
+                    assert!((5. ..=12.).contains(&t), "{what}: {bone} rises {t} mm");
+                    let (side, along) = (travel(bone, left), travel(bone, up));
+                    assert!(side < 1e-6, "{what}: {bone} slides {side} mm");
+                    assert!(along < 0.2 * t, "{what}: {bone} slides {along} mm up");
+                }
+                for bone in [5, 6] {
+                    assert!(any(bone) < 0.7, "{what}: head moves {}", any(bone));
+                }
+                // the bones keep their length to 0.1%, score's warning line
+                for f in &frames {
+                    let (w, r) = (m.world(f), m.world(&m.rest));
+                    for (i, p) in (1..m.names.len()).filter_map(|i| Some((i, m.parent[i]?))) {
+                        let len = (r[i].1 - r[p].1).len();
+                        let now = (w[i].1 - w[p].1).len();
+                        assert!(
+                            (now / len - 1.).abs() < 1e-3,
+                            "{what}: {} stretches",
+                            m.names[i]
+                        );
+                    }
+                }
+                // pelvis, both legs, the planted left hand
+                for bone in [1, 11, 12, 13, 18, 19, 20, l[2]] {
+                    assert!(
+                        any(bone) < 1e-6,
+                        "{what}: {} moves {}",
+                        m.names[bone],
+                        any(bone)
+                    );
+                }
+                // the hand on the belly keeps its place on it
+                let gap = |f: usize| {
+                    let w = m.world(&frames[f]);
+                    (w[r[2]].1 - w[2].1).dot(out)
+                };
+                let slip = (0..61)
+                    .map(|f| (gap(f) - gap(0)).abs() * 1e3)
+                    .fold(0., f64::max);
+                assert!(travel(r[2], out) > 5., "{what}: hand {}", travel(r[2], out));
+                assert!(slip < 0.5, "{what}: hand slips {slip} mm");
+            }
+        }
+    }
+
+    /// A straight arm cannot take up the shoulder's rise: lying, its hand holds its place and the
+    /// shoulder does not rise; hanging from an upright body, the whole arm rises with it.
+    #[test]
+    fn breathing_lifts_a_hanging_arm_but_drags_no_straight_arm_that_lies() {
+        let m = sleeper(false, 1.);
+        let body = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+        let chain = body.arms[0].as_ref().unwrap().chain().unwrap();
+        for lying in [false, true] {
+            let q = if lying {
+                Q::arc(V(0., 0., 1.), V::Y)
+            } else {
+                Q::default()
+            };
+            let mut pose = m.rest.clone();
+            pose[0].q = q * pose[0].q;
+            let shoulder = m.world(&pose)[chain[0]].1;
+            ik(
+                &m,
+                &mut pose,
+                chain,
+                shoulder - q.rot(V::Y),
+                q.rot(V(1., 0., 0.)),
+                true,
+            );
+            let mut frames = vec![pose; 61];
+            let spec = parse(br#"{"rate_hz":0.5,"loop_safe":true}"#).unwrap();
+            apply_breathing(&m, &body, &mut frames, 30., &spec).unwrap();
+            let hand: Vec<V> = frames.iter().map(|p| m.world(p)[chain[2]].1).collect();
+            let moved = hand
+                .iter()
+                .map(|&h| (h - hand[0]).len() * 1e3)
+                .fold(0., f64::max);
+            if lying {
+                assert!(moved < 0.5, "{moved}");
+            } else {
+                assert!((1. ..4.).contains(&moved), "{moved}");
+            }
+        }
+    }
+
+    /// On four legs the chest and belly swell toward the ground; head and all four feet stay.
+    #[test]
+    fn breathing_lowers_a_quadrupeds_belly_and_keeps_its_feet() {
+        let m = crate::body::tests::quad();
+        let body = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+        assert_eq!(body.plan, Plan::Quadruped);
+        let mut frames = vec![m.rest.clone(); 61];
+        let spec = parse(br#"{"rate_hz":0.5,"loop_safe":true}"#).unwrap();
+        assert!(apply_breathing(&m, &body, &mut frames, 30., &spec).unwrap());
+        let travel = |bone: usize| {
+            let p: Vec<V> = frames.iter().map(|p| m.world(p)[bone].1).collect();
+            let along = |ax: V| {
+                let x = p.iter().map(|p| p.dot(ax));
+                let (lo, hi) = x.fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| {
+                    (a.0.min(x), a.1.max(x))
+                });
+                (hi - lo) * 1e3
+            };
+            [along(V(1., 0., 0.)), along(V::Y), along(V(0., 0., 1.))]
+        };
+        let [x, y, z] = travel(body.chest.unwrap());
+        assert!(y > 3. && x < 1e-6 && z < 0.3 * y, "{x} {y} {z}");
+        for bone in body.contact_bones() {
+            assert!(travel(bone).iter().all(|&t| t < 1e-6), "{}", m.names[bone]);
+        }
+        let head = travel(body.head.unwrap());
+        assert!(head.iter().all(|&t| t < 0.7), "{head:?}");
+    }
+
+    #[test]
+    fn breathing_gains_scale_the_travel_and_zero_gains_change_nothing() {
+        let m = sleeper(false, 1.);
+        let body = Body::resolve(&m, &J::Null, "rig_roles").unwrap();
+        let run = |spec: &str| {
+            let mut frames = vec![m.rest.clone(); 61];
+            let spec = parse(spec.as_bytes()).unwrap();
+            apply_breathing(&m, &body, &mut frames, 30., &spec).unwrap();
+            frames
+        };
+        let chest = |f: &[Vec<Tr>]| {
+            let z = f.iter().map(|p| m.world(p)[3].1.2);
+            let (lo, hi) = z.fold((f64::INFINITY, f64::NEG_INFINITY), |a, x| {
+                (a.0.min(x), a.1.max(x))
+            });
+            hi - lo
+        };
+        let one = chest(&run(r#"{"rate_hz":0.5,"chest_deg":2}"#));
+        let three = chest(&run(r#"{"rate_hz":0.5,"chest_deg":6}"#));
+        assert!((three / one - 3.).abs() < 0.3, "{one} {three}");
+        let still = run(r#"{"rate_hz":0.5,"chest_deg":0,"spine_deg":0,"shoulder_deg":0}"#);
+        for (p, r) in still.iter().flatten().zip(m.rest.iter().cycle()) {
+            assert!((p.t - r.t).len() < 1e-12 && p.q.dot(r.q).abs() > 1. - 1e-12);
+        }
     }
 
     #[test]

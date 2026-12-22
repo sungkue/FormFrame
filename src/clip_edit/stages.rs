@@ -639,6 +639,10 @@ pub(super) fn apply_pose_layers(
         let body = resolve_body()?;
         if crate::micro_motion::apply_breathing(m, &body, poses, fps, &j["breathing"])? {
             applied.push(st("breathing"));
+        } else if j["breathing"] != J::Null {
+            warnings.push(st(
+                "breathing changed nothing: no chest or spine bone; set rig_roles.chest or rig_roles.spine",
+            ));
         }
         if crate::micro_motion::apply_idle_sway(m, &body, poses, fps, &j["idle_sway"])? {
             applied.push(st("idle_sway"));

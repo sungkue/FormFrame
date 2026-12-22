@@ -1,5 +1,5 @@
-//! clip-edit keyposes and micro-motion on the body resolver: an old keypose / breathing / sway /
-//! look_at request keeps its GLB bytes; keyposes gain character-frame `turn_deg`, `move_m` and
+//! clip-edit keyposes and micro-motion on the body resolver: an old keypose / sway / look_at
+//! request keeps its GLB bytes; keyposes gain character-frame `turn_deg`, `move_m` and
 //! `ik[].move_m`; `look_at.target_bone`; a built clip carries `config.hit_frame` as its events.
 mod common;
 use common::{
@@ -160,24 +160,24 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-const OLD_REQUEST: &str = r#""keyposes":[{"frame":0,"root_offset":[0,0.02,0],"torso_tilt_deg":[5,10,-3],"ik":[{"chain":"arm.L","offset":[-0.15,-0.1,0.1]}]},{"frame":12,"root_rot_deg":[0,30,0],"bone_rot_deg":{"head":[10,-20,0]},"curve":"ease","ik":[{"chain":"arm.L","offset":[-0.2,-0.15,0.2]}]},{"frame":24}],"breathing":{"chest_deg":3},"idle_sway":{},"look_at":{"target_keys":[[0,0.5,1.6,1.5],[24,-0.8,1.4,1.0]],"lag_s":0.1}"#;
+const OLD_REQUEST: &str = r#""keyposes":[{"frame":0,"root_offset":[0,0.02,0],"torso_tilt_deg":[5,10,-3],"ik":[{"chain":"arm.L","offset":[-0.15,-0.1,0.1]}]},{"frame":12,"root_rot_deg":[0,30,0],"bone_rot_deg":{"head":[10,-20,0]},"curve":"ease","ik":[{"chain":"arm.L","offset":[-0.2,-0.15,0.2]}]},{"frame":24}],"idle_sway":{},"look_at":{"target_keys":[[0,0.5,1.6,1.5],[24,-0.8,1.4,1.0]],"lag_s":0.1}"#;
 
 #[test]
-fn old_keypose_breathing_sway_look_at_request_keeps_its_glb_bytes() {
+fn old_keypose_sway_look_at_request_keeps_its_glb_bytes() {
     let tmp = TempDir::new("w3_r2_02_old");
     let res = clip_edit(tmp.path(), "Old", OLD_REQUEST);
     let r = res.get("result");
     let bytes = fs::read(tmp.path().join("Old.glb")).unwrap();
-    // length and FNV-1a of Old.glb written by the pre-wave build
-    // (D:\utill\fixwork\target_thin_base\release\formframe.exe) for this fixture and request
+    // length and FNV-1a of Old.glb for this fixture and request, the same before and after breathing
+    // was rewritten; breathing itself is measured in micro_motion's tests
     assert_eq!((bytes.len(), fnv(&bytes)), (OLD_LEN, OLD_FNV), "{r:?}");
     // the facing axis now names the resolver that chose it (was "rest_derived")
     assert_eq!(r.get("look_at").get("forward_source").as_str(), "names");
     let row = r.get("keypose_facing").get("rows").as_arr()[1].as_arr();
     assert!((row[2].as_f64() - 30.).abs() < 1e-6, "{r:?}");
 }
-const OLD_LEN: usize = 27288;
-const OLD_FNV: u64 = 18323971156198189076;
+const OLD_LEN: usize = 26672;
+const OLD_FNV: u64 = 13875113785240749368;
 
 #[test]
 fn turn_deg_root_pivots_at_the_pelvis_after_move_m() {

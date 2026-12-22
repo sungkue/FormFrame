@@ -2306,7 +2306,7 @@ pub const OP_CLIP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "Procedural breathing: chest/spine pitch and shoulder lift waves.",
+                    "Breathing on top of the clip: belly and chest rise and fall along the body's own front, upright or lying. Head and legs stay; shoulders ride the chest; hands stay unless they rest on the torso or hang from a straight arm.",
                 ),
                 properties: &[
                     FieldSpec {
@@ -2314,9 +2314,10 @@ pub const OP_CLIP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Chest pitch gain on the breath wave (peak ~0.55x), deg; default 2.2.",
+                                "Chest rise. Trough to peak is about 1.1% of the pelvis-to-neck length per deg: default 2.2 = 11 mm on a 1.6 m body; double it for double the travel.",
                             ),
                             minimum: Some(0.0),
+                            maximum: Some(90.0),
                             ..SchemaSpec::EMPTY
                         },
                     },
@@ -2383,9 +2384,10 @@ pub const OP_CLIP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
                             description: Some(
-                                "Shoulder roll amplitude, deg, mirrored per side; default 1.8.",
+                                "Shoulder rise: girdle swing on the breath wave, deg; default 1.8. A straight arm that does not hang down stops it, so its hand stays.",
                             ),
                             minimum: Some(0.0),
+                            maximum: Some(90.0),
                             ..SchemaSpec::EMPTY
                         },
                     },
@@ -2393,8 +2395,11 @@ pub const OP_CLIP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                         name: "spine_deg",
                         schema: SchemaSpec {
                             ty: TypeSpec::One("number"),
-                            description: Some("First spine bone pitch amplitude, deg; default 1."),
+                            description: Some(
+                                "Belly rise, on the lower spine bones. Trough to peak is about 2.3% of the pelvis-to-neck length per deg; default 1 = 10 mm on a 1.6 m body.",
+                            ),
                             minimum: Some(0.0),
+                            maximum: Some(90.0),
                             ..SchemaSpec::EMPTY
                         },
                     },

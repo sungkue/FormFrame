@@ -1519,7 +1519,7 @@ fn naming(c: &Ctx, found_roles: bool) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::Mesh;
 
@@ -1623,7 +1623,7 @@ mod tests {
 
     /// Quadruped facing -Z (`.L` at -X): a static Hips above the pelvis that parents both
     /// thighs, a ribcage parenting both clavicles, a Head with eyes and jaw, and a tail.
-    fn quad() -> Model {
+    pub(crate) fn quad() -> Model {
         let nodes = [
             ("Root", None, [0., 0., 0.]),
             ("Hips", Some(0), [0., 0.8, 0.3]),
