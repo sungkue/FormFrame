@@ -224,27 +224,55 @@ fn score_frame_jumps_and_provenance_match_shot() {
     assert_eq!(shot_actor.get("model_sha256").as_str(), score_sha);
     assert_eq!(shot_actor.get("clip").as_str(), "Smooth");
 
-    // Fail-before-render gate in `batch`: BadJump aborts before rendering blocked_out.png
-    let blocked_png = tmp.path().join("blocked_out.png");
-    let batch_out = run_cli(
-        &["batch", "--standalone", "--cpu-pct", "100", "--json", "-"],
-        Some(&format!(
-            r#"{{
-                "op":"batch",
-                "steps":[
-                    {{"id":"qa","job":{{"op":"score","model":"{mpath}","clip":"BadJump","fps":10,"output_mode":"gate","jump_checks":{{"max_pos_cm":10,"max_rot_deg":25}}}}}},
-                    {{"id":"render","only_if_pass":"qa","job":{{"op":"shot","model":"{mpath}","clip":"BadJump","renderer":"cpu","frame":0,"width":64,"height":64,"output":"{}"}}}}
-                ]
-            }}"#,
-            esc_path(&blocked_png)
-        )),
-        None,
-    );
-    let _batch_stdout = String::from_utf8_lossy(&batch_out.stdout);
-    assert!(
-        !blocked_png.exists(),
-        "render must not run when QA gate fails"
-    );
+    // Fail-before-render gate in `batch`: BadJump stops before its render, Smooth renders.
+    for (clip, status) in [("BadJump", "skipped"), ("Smooth", "executed")] {
+        let root = tmp.path().join(clip);
+        let batch_out = run_cli(
+            &["submit", "--standalone", "--json", "-"],
+            Some(&format!(
+                r#"{{
+                    "op":"batch","root_dir":"{}",
+                    "actions":[{{"name":"arm","version":"v1","steps":[
+                        {{"id":"qa","op":"score","model":"{mpath}","clip":"{clip}","fps":10,"output_mode":"gate",
+                          "jump_checks":{{"max_pos_cm":10,"max_rot_deg":25}},
+                          "thresholds":{{"foot_slide_cm":null,"floor_penetration_cm":null,"fall":null,"floating":null,"com_drift":null,"popping":null}}}},
+                        {{"id":"render","only_if_pass":"@qa","op":"shot","model":"{mpath}","clip":"{clip}","renderer":"cpu","frame":0,"fps":10,"width":64,"height":64}}
+                    ]}}]
+                }}"#,
+                esc_path(&root)
+            )),
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&batch_out.stdout);
+        assert!(batch_out.status.success(), "{clip}: {stdout}");
+        let batch = parse_result(&stdout);
+        let steps = batch.get("actions").as_arr()[0].get("steps").as_arr();
+        assert_eq!(steps[0].get("status").as_str(), "executed", "{stdout}");
+        assert_eq!(steps[1].get("status").as_str(), status, "{stdout}");
+        if status == "skipped" {
+            assert_eq!(
+                steps[1].get("reason").as_str(),
+                "only_if_pass: @qa status was FAIL"
+            );
+        }
+        assert_eq!(
+            pngs(&root),
+            usize::from(status == "executed"),
+            "{clip}: {stdout}"
+        );
+    }
+}
+
+/// PNG files anywhere under `dir`.
+fn pngs(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| match p.is_dir() {
+            true => pngs(&p),
+            false => usize::from(p.extension().is_some_and(|e| e == "png")),
+        })
+        .sum()
 }
 
 #[test]
