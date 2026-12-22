@@ -1605,6 +1605,79 @@ pub const FACET_CAMERA_RIG: SchemaSpec = SchemaSpec {
     ..SchemaSpec::EMPTY
 };
 
+pub const FACET_DRAPE: SchemaSpec = SchemaSpec {
+    ty: TypeSpec::One("object"),
+    description: Some(
+        "Makes this actor a loose sheet: it falls, lies on the other actors, folds, and moves when they move (a sleeper turning over or breathing under a blanket, a towel, a tablecloth). CPU, no extra runtime. Model: an open mesh with an even grid of about 2-3 cm (make-model patch), laid flat above everything it should cover; it drops during settle_s, before frame 0. {} uses the defaults. The solve starts at time 0 whatever start_frame is. Read result.drape.",
+    ),
+    properties: &[
+        FieldSpec {
+            name: "collide",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some(
+                    "Actors it rests on, by label or index. Default: all others except other drapes. The floor always holds it.",
+                ),
+                items: Some(&SchemaSpec::EMPTY),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "friction",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                description: Some(
+                    "Grip on what it touches: 0 slides off, higher is dragged along more.",
+                ),
+                default: Some(ConstVal::Num(0.6)),
+                minimum: Some(0.0),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "settle_s",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                description: Some(
+                    "Longest time it falls and comes to rest on the first pose before the shot starts; ends early once still.",
+                ),
+                default: Some(ConstVal::Num(3.0)),
+                minimum: Some(0.0),
+                maximum: Some(20.0),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "stiffness",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                description: Some(
+                    "Resistance to folding: 0 thin silk, 0.3 blanket, 1 thick quilt with few broad folds.",
+                ),
+                default: Some(ConstVal::Num(0.3)),
+                minimum: Some(0.0),
+                maximum: Some(1.0),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
+            name: "thickness_m",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("number"),
+                description: Some(
+                    "Distance kept from every surface (m). Small parts under a coarse grid need more.",
+                ),
+                default: Some(ConstVal::Num(0.012)),
+                minimum: Some(0.002),
+                maximum: Some(0.2),
+                ..SchemaSpec::EMPTY
+            },
+        },
+    ],
+    additional_properties: AddlProps::Closed,
+    ..SchemaSpec::EMPTY
+};
+
 pub const FACET_CLOTH_SWAY: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
@@ -7589,6 +7662,14 @@ pub const FACET_SHOT_ACTOR: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "drape",
+            schema: SchemaSpec {
+                title: Some("Loose blanket, sheet or tablecloth"),
+                ref_name: Some("drape"),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "flight_6dof",
             schema: SchemaSpec {
                 title: Some("Rocket burns and drag, aimed at a target point; no landing"),
@@ -10735,6 +10816,11 @@ pub static FACETS: &[FacetSpec] = &[
         name: "direct_lips_entry",
         domain: Some(DomainId::Lookdev),
         schema: super::lookdev::FACET_DIRECT_LIPS_ENTRY,
+    },
+    FacetSpec {
+        name: "drape",
+        domain: None,
+        schema: FACET_DRAPE,
     },
     FacetSpec {
         name: "edit_event_audio",

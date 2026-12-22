@@ -1629,7 +1629,7 @@ fn blend_table(scene: &Scene) -> Option<J> {
 }
 
 /// An actor by label or index, for the request field `field`.
-fn actor_ref(v: &J, labels: &[String], field: &str) -> R<usize> {
+pub(super) fn actor_ref(v: &J, labels: &[String], field: &str) -> R<usize> {
     if let J::Num(_) = v {
         let i = v.u().map_err(|e| format!("{field}: {e}"))?;
         if i < labels.len() {

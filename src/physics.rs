@@ -135,12 +135,14 @@ struct Chain {
     rate: f64,
     seed: u32,
 }
+pub(crate) mod drape;
 mod nedo;
 use nedo::Cloth;
 #[derive(Default, Clone, Debug)]
 pub struct State {
     u: Vec<V>,
     cloth: Option<Arc<[V]>>,
+    sheet: Option<Arc<drape::Posed>>,
     /// the `advance` call this state is the result of (0: none yet)
     step: usize,
 }
@@ -151,6 +153,7 @@ pub struct Physics {
     pub(crate) coupled_air: Option<crate::ext::AirFlowFn>,
     chains: Vec<Chain>,
     cloth: Option<Cloth>,
+    sheet: Option<drape::Sheet>,
     wind: V,
     state: State,
     // `advance` calls and the seconds spent in them, for the cost report
@@ -421,6 +424,13 @@ impl Physics {
                     crate::assemble::transform(j)?.s,
                 )?)
             },
+            sheet: if j["drape"] == J::Null {
+                None
+            } else if j["cloth_sway"] != J::Null {
+                return fail("drape and cloth_sway cannot both move one actor");
+            } else {
+                Some(drape::Sheet::new(&j["drape"], m, &rest)?)
+            },
             wind,
             state: State::default(),
             steps: 0,
@@ -451,7 +461,7 @@ impl Physics {
         ])
     }
     pub fn active(&self) -> bool {
-        !self.chains.is_empty() || self.cloth.is_some()
+        !self.chains.is_empty() || self.cloth.is_some() || self.sheet.is_some()
     }
     /// Measured cost over the actors that simulate (None when none does). Work counts each
     /// chain link and each cloth rig once per 120 Hz step; steps follow the shot duration.
@@ -493,6 +503,7 @@ impl Physics {
             + self.cloth.as_ref().map_or(0, |c| {
                 c.vertices() * size_of::<V>() + 2 * size_of::<usize>()
             })
+            + self.sheet.as_ref().map_or(0, drape::Sheet::bytes)
             + self
                 .chains
                 .iter()
@@ -678,9 +689,22 @@ impl Physics {
     }
     /// Whether `cloth` can move vertices of mesh `mid`.
     pub fn cloth_moves(&self, mid: usize) -> bool {
-        (self.cloth.as_ref()).is_some_and(|c| c.ranges.get(mid).is_some_and(Option::is_some))
+        self.sheet.is_some()
+            || (self.cloth.as_ref()).is_some_and(|c| c.ranges.get(mid).is_some_and(Option::is_some))
+    }
+    /// The unit normals of a draped sheet, which its rest pose cannot give.
+    pub(crate) fn sheet_normals<'a>(
+        &'a self,
+        s: &'a State,
+        mid: usize,
+    ) -> Option<impl Iterator<Item = V> + 'a> {
+        Some(self.sheet.as_ref()?.normals(mid, s.sheet.as_deref()?))
     }
     pub fn cloth(&self, s: &State, mid: usize, _w: &World, _p: M, verts: &mut [V]) -> bool {
+        if let (Some(sheet), Some(posed)) = (&self.sheet, &s.sheet) {
+            sheet.apply(mid, posed, verts);
+            return true;
+        }
         let Some(c) = &self.cloth else { return false };
         s.cloth
             .as_deref()

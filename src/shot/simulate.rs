@@ -8,6 +8,83 @@ use crate::{R, fail, json::*, math::*, vfx::Clock};
 pub(super) struct Vfx {
     pub(super) fluid: crate::fluid2d::FluidSystem,
     pub(super) effects: crate::vfx::Effects,
+    /// One `result.drape` row per loose sheet.
+    pub(super) drapes: Vec<J>,
+}
+
+/// Lets every `actors[].drape` sheet fall on the other actors, over the whole performance up to
+/// `end`, and keeps its shape of each output frame.
+fn drape(scene: &mut Scene, start: usize, end: usize, clock: &Clock) -> R<Vec<J>> {
+    let fps = scene.fps;
+    let mut rows = vec![];
+    for id in 0..scene.actors.len() {
+        if !scene.actors[id].physics.has_sheet() {
+            continue;
+        }
+        let mut snapshots = std::mem::take(&mut scene.actors[id].snapshots);
+        let spec = &scene.specs[id]["drape"]["collide"];
+        let on: Vec<usize> = if *spec == J::Null {
+            (0..scene.actors.len()).filter(|&i| i != id).collect()
+        } else {
+            let list = spec.items()?.iter();
+            list.map(|v| super::sensors::actor_ref(v, &scene.labels, "drape.collide"))
+                .collect::<R<_>>()?
+        };
+        // a sheet does not rest on another sheet, whose shape is not in its pose
+        let (names, on): (Vec<String>, Vec<&Actor>) = on
+            .into_iter()
+            .map(|i| (scene.labels[i].clone(), &scene.actors[i]))
+            .filter(|(_, a)| !a.physics.has_sheet())
+            .unzip();
+        let pose = |t: f64| -> Vec<V> {
+            let mut out = vec![];
+            for a in &on {
+                let (world, place) = a.timeline.at(&a.model, t);
+                for mesh in &a.model.meshes {
+                    out.extend(mesh.skin(&world).into_iter().map(|p| place.pt(p)));
+                }
+            }
+            out
+        };
+        let mut base = 0;
+        let mut groups = vec![];
+        for a in &on {
+            let mut tris = vec![];
+            for mesh in &a.model.meshes {
+                tris.extend(mesh.triangles.iter().map(|t| t.map(|i| base + i)));
+                base += mesh.verts.len();
+            }
+            groups.push(tris);
+        }
+        let mut colliders = crate::physics::drape::Colliders::new(groups, &pose(0.));
+        let own = &scene.actors[id];
+        let placed = |t: f64| -> Vec<Vec<V>> {
+            let (world, place) = own.timeline.at(&own.model, t);
+            let skins = own.model.meshes.iter().map(|m| m.skin(&world));
+            skins
+                .map(|s| s.into_iter().map(|p| place.pt(p)).collect())
+                .collect()
+        };
+        let times: Vec<f64> = (start..=end).map(|f| clock.at(f as f64 / fps)).collect();
+        let (world, place) = own.timeline.at(&own.model, 0.);
+        let mirror = place.winding() * own.model.meshes[0].winding(&world);
+        let film = &scene.film;
+        let stage = crate::physics::drape::Stage {
+            times: &times,
+            interval: ((120. / fps).round() as usize).clamp(1, 5),
+            names: &names,
+            floor: film.floor.then(|| film.floor_y.unwrap_or(scene.lo[1])),
+            mirrored: mirror < 0.,
+            placed: &placed,
+            pose: &pose,
+        };
+        let row = own.physics.drape(&mut colliders, &stage, &mut snapshots);
+        scene.actors[id].snapshots = snapshots;
+        let mut row = row?;
+        row["actor"] = st(&scene.labels[id]);
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 impl Vfx {
@@ -141,6 +218,7 @@ impl Vfx {
             return fail("VFX and encoder exceed working memory estimate");
         }
         bake_physics(&mut scene.actors, &mut effects, start, end, fps, clock)?;
+        let drapes = drape(scene, start, end, clock)?;
         if !zero && scene.actors.iter().any(|a| a.shell_meta.is_some()) {
             let frame_times: Vec<f64> = (start..=end).map(|f| f as f64 / fps).collect();
             for (a, dyn_cfg_opt) in scene.actors.iter_mut().zip(scene.actor_shell_cfgs.iter()) {
@@ -168,6 +246,7 @@ impl Vfx {
         Ok(Self {
             fluid: fluid_system,
             effects,
+            drapes,
         })
     }
 }

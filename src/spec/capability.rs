@@ -153,11 +153,12 @@ pub const CAPABILITY_FACETS: &[CapabilityFacetSpec] = &[
     CapabilityFacetSpec {
         tag: "@secondary_physics_shell_cloth",
         op: "shot",
-        summary: "Spring chains, cloth sway, shell fur/moss dynamics, direct rigid physics, and wind.",
+        summary: "Spring chains, loose blankets and sheets, cloth sway, shell fur/moss dynamics, direct rigid physics, and wind.",
         fields: &[
             "spring_chains",
             "cloth_sway",
             "actors.cloth_sway",
+            "actors.drape",
             "shell_dynamics",
             "direct.physics",
             "wind",
@@ -584,6 +585,13 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         target: "cloth_sway",
         snippet: r#""cloth_sway":{"material":"silk"}"#,
         note: "Use shot.cloth_sway or shot.actors[].cloth_sway (for offline bake, clip-edit.bake_physics).",
+    },
+    SelfHealAlias {
+        alias: "blanket",
+        op: Some("shot"),
+        target: "actors.drape",
+        snippet: r#""actors":[{"model":"blanket.glb","drape":{}}]"#,
+        note: "A loose sheet over other actors: give the blanket model as its own actor with drape.",
     },
     SelfHealAlias {
         alias: "cape",

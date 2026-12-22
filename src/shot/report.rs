@@ -489,6 +489,9 @@ pub(super) fn report(
     if !guards.is_empty() {
         result["physics_guards"] = arr(guards);
     }
+    if !vfx.drapes.is_empty() {
+        result["drape"] = arr(vfx.drapes.clone());
+    }
     let frames = Some(end - start + 1);
     let mut cost = Vec::new();
     if !names.is_empty() {

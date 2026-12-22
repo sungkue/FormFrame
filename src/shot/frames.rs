@@ -685,6 +685,7 @@ fn gpu_frame(
     let Vfx {
         fluid: ref fluid_system,
         ref effects,
+        ..
     } = *vfx;
     let frame_ir = FrameIR::evaluate(ctx, i)?;
     let f = frame_ir.tick.frame;
@@ -1196,6 +1197,7 @@ fn cpu_frame(ctx: &FrameCtx, i: usize) -> R<Frame> {
     let Vfx {
         fluid: ref fluid_system,
         ref effects,
+        ..
     } = *vfx;
     let Views { ref fp_views, .. } = *cameras;
     let style = lighting.style;

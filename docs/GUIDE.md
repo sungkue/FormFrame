@@ -155,6 +155,22 @@ When the user asks for a photoreal render, handle setup yourself. Do not ask the
 - `motion_6dof` integrates at 120 Hz with RK4 substeps. Check fast spins at a high output fps to distinguish poses between ticks. For live IK or springs, bake the clip with `clip-edit` before measuring bones with `sample`. Look for `not_evaluated_in_sample` in `adjusted`.
 - Give actors unique labels. In RGB `frames_report`, avoid `cols`, `screen`, `luma` and `hf` for listed actors and `cols` for point IDs.
 
+## Blankets and loose sheets
+A blanket, towel or tablecloth that drops onto other actors, folds over them and moves when they move. Model it as a flat, even grid of 2 to 3 cm, laid above everything it should cover, and give it to the shot as its own actor with `drape`:
+
+```json
+{"op":"make-model","output":"blanket.glb","script":"sheet=patch([[(lerp(-.8,.8,x/64),1.2,lerp(-1,1,z/80)) for x in range(65)] for z in range(81)])|mat('wool',color='#46618c',roughness=.95,double_sided=True)"}
+```
+
+```json
+{"op":"shot","model":"bed.glb","fps":24,"start_frame":0,"end_frame":239,"actors":[{"label":"sleeper","model":"sleeper.glb","clip":"Sleep"},{"label":"blanket","model":"blanket.glb","drape":{}}],"camera":{"shot":"MS","subject":"sleeper","azimuth_deg":50,"elevation_deg":25},"output":"night.mp4"}
+```
+
+- It falls and comes to rest on the first pose before frame 0, so start with the pose under the blanket. The height above the bodies only has to clear them.
+- `stiffness` 0 gives many small folds, 1 a thick quilt. `thickness_m` is the gap it keeps from skin and bed. `friction` decides how much a turning body drags along.
+- Read `result.drape`: `inside_max` counts sheet points inside an actor and must be 0, `stretch_pct` (99 of 100 threads stay below it) above about 10 means the sheet is caught or the motion is too fast for it.
+- Sheets do not rest on each other. `drape` runs on the CPU without extra tools. For worn clothes use `cloth_sway`.
+
 ## Moving fog and smoke
 For low mist, dry ice or a wake around a moving actor, start with `formframe tool template ground_mist --json`. Replace `scene.glb` and position the vents and camera in world metres. Use `shot.vfx_fluid_2d[].volumetric=true` even for dark smoke. Add `colliders` with the moving actor index and radius to stir the fog. Use `fog` for distance haze. Keep `renderer` on `auto`. On a fresh solve check `metrics.cache_events.fluid_compute` to confirm GPU physics. A `fluid_hit` reuses a bake. See [2.5D fog](FLUID_25D.md) for fallback and memory details.
 

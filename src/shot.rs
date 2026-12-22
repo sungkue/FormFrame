@@ -183,10 +183,13 @@ impl Actor {
         state: Option<&crate::physics::State>,
         normal: impl Fn(V) -> V,
     ) -> R<Skin> {
-        let mut skin = Skin::placed(&self.model, mid, world, place, normal)?;
+        let mut skin = Skin::placed(&self.model, mid, world, place, &normal)?;
         if let Some(state) = state {
             self.physics
                 .cloth(state, mid, world, place, &mut skin.positions);
+            if let Some(normals) = self.physics.sheet_normals(state, mid) {
+                skin.normals = normals.map(normal).collect();
+            }
         }
         Ok(skin)
     }
@@ -4643,6 +4646,16 @@ fn actor_samples_at(
                 continue;
             }
             let stride = (mesh.verts.len() / per_mesh).max(1);
+            // a loose sheet is nowhere near its rest pose
+            if let Some(state) = (frame_idx.checked_sub(start))
+                .and_then(|i| a.snapshots.get(i))
+                .filter(|_| a.physics.has_sheet())
+            {
+                let mut all: Vec<V> = mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                a.physics.cloth(state, mid, &world, place, &mut all);
+                points.extend(all.into_iter().step_by(stride));
+                continue;
+            }
             points.extend(
                 mesh.skin_samples(&world, stride)
                     .into_iter()

@@ -229,6 +229,16 @@ impl FlatBvh {
         }
     }
 
+    /// Boxes that hold every pose between `a` and `b`.
+    pub fn refit_swept(&mut self, a: &[V], b: &[V], tris: &[[usize; 3]]) {
+        self.refit(a, tris);
+        let first: Vec<Aabb> = self.nodes.iter().map(|n| n.bb).collect();
+        self.refit(b, tris);
+        for (n, bb) in self.nodes.iter_mut().zip(first) {
+            n.bb = n.bb.union(bb);
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
@@ -342,9 +352,41 @@ impl FlatBvh {
         if self.nodes.is_empty() {
             return (f64::INFINITY, p, V::Y, 0);
         }
-        let mut best_d2 = f64::INFINITY;
-        let mut best_off = V(f64::INFINITY, 0.0, 0.0);
-        let mut best_tri = 0u32;
+        let (best_off, best_tri) = self
+            .nearest_within(p, verts, tris, f64::INFINITY, None)
+            .unwrap_or((V(f64::INFINITY, 0.0, 0.0), 0));
+        let [i0, i1, i2] = tris[best_tri as usize];
+        let n_raw = (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]);
+        let unit_n = if n_raw.dot(n_raw) > 1e-22 {
+            n_raw.unit()
+        } else {
+            V::Y
+        };
+        (best_off.len(), p + best_off, unit_n, best_tri as usize)
+    }
+
+    /// Offset from `p` to the closest surface point nearer than `limit`, and its triangle.
+    /// `hint` is a triangle likely to be close (the last answer): it only makes the search shorter.
+    pub fn nearest_within(
+        &self,
+        p: V,
+        verts: &[V],
+        tris: &[[usize; 3]],
+        limit: f64,
+        hint: Option<u32>,
+    ) -> Option<(V, u32)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_d2 = limit * limit;
+        let mut best: Option<(V, u32)> = None;
+        if let Some(t) = hint {
+            let off = closest_offset(p, tris[t as usize].map(|i| verts[i]));
+            if off.dot(off) < best_d2 {
+                best_d2 = off.dot(off);
+                best = Some((off, t));
+            }
+        }
         let mut stack = [0u32; 128];
         let mut sp = 1usize;
         stack[0] = 0;
@@ -369,8 +411,7 @@ impl FlatBvh {
                     let d2 = off.dot(off);
                     if d2 < best_d2 {
                         best_d2 = d2;
-                        best_off = off;
-                        best_tri = ti;
+                        best = Some((off, ti));
                     }
                 }
             } else {
@@ -397,14 +438,7 @@ impl FlatBvh {
                 }
             }
         }
-        let [i0, i1, i2] = tris[best_tri as usize];
-        let n_raw = (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]);
-        let unit_n = if n_raw.dot(n_raw) > 1e-22 {
-            n_raw.unit()
-        } else {
-            V::Y
-        };
-        (best_d2.sqrt(), p + best_off, unit_n, best_tri as usize)
+        best
     }
 
     /// Point-in-mesh by 3-axis ray parity majority vote: one ray grazing an edge/vertex is outvoted.

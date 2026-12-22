@@ -18755,6 +18755,14 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             },
         },
         FieldSpec {
+            name: "drape",
+            schema: SchemaSpec {
+                ty: TypeSpec::One("array"),
+                description: Some("Per drape: inside_max 0 = nothing came through."),
+                ..SchemaSpec::EMPTY
+            },
+        },
+        FieldSpec {
             name: "encoder",
             schema: SchemaSpec {
                 ty: TypeSpec::One("string"),

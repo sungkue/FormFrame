@@ -1168,10 +1168,36 @@ fn part(cx: &mut Cx, name: &str, v: &J, at: &str, seq: bool, c: f64) -> R<Part> 
     } else {
         1
     };
+    let env = Env::parse(&v["env"], &format!("{at}.env"))?;
+    if let Env::Keys(k) = &env {
+        let (lo, hi) = k
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), k| {
+                (lo.min(k[1]), hi.max(k[1]))
+            });
+        // a curve within one decibel cannot be heard: these are amplitudes
+        if lo >= 0. && hi <= 1. && lo < hi {
+            let db = |x: f64| {
+                J::Num(if x > 0. {
+                    (200. * x.log10()).round() / 10.
+                } else {
+                    KEY_END_DB
+                })
+            };
+            let meant = arr(k.iter().map(|k| arr([J::Num(k[0]), db(k[1])])));
+            let read = format!("dB, so almost flat; as amplitudes: {}", meant.dump());
+            cx.notes.add(
+                &format!("{at}.env"),
+                v["env"].clone(),
+                st(&read),
+                "keys_are_db",
+            );
+        }
+    }
     Ok(Part {
         src,
         chain,
-        env: Env::parse(&v["env"], &format!("{at}.env"))?,
+        env,
         gain_db: cx.field(v, at, "gain_db", Some(0.))?,
         ch,
         salt: hash(&[name.as_bytes()]),
@@ -3628,6 +3654,28 @@ mod tests {
         assert_eq!(reference, mix(&original)?);
         assert_eq!(reference, mix(&original)?);
         assert_ne!(reference, mix(&changed)?);
+        Ok(())
+    }
+
+    /// `[[t, 0..1]]` reads as amplitude to everyone and plays flat, because the keys are dB.
+    #[test]
+    fn envelope_keys_that_look_like_amplitudes_are_reported() -> R<()> {
+        let notes = |env: &str| -> R<Vec<(String, J, J, &'static str)>> {
+            let job = format!(
+                r#"{{"dry_run":true,"duration_s":1,"layers":[{{"id":"a","source":{{"noise":"pink"}},"env":{env}}}]}}"#
+            );
+            Ok(plan(&parse(job.as_bytes())?)?.notes.0)
+        };
+        let found = notes("[[0,0],[0.5,1],[1,0.5]]")?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].0.as_str(), found[0].3),
+            ("layers.0.env", "keys_are_db")
+        );
+        assert!(found[0].2.dump().contains("[[0,-60],[0.5,0],[1,-6]]"));
+        for right in ["[[0,-60],[0.5,0],[1,-60]]", "[[0,0],[1,0]]", r#"{"a":0.1}"#] {
+            assert!(notes(right)?.is_empty(), "{right}");
+        }
         Ok(())
     }
 

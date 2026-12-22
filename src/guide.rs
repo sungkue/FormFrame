@@ -53,6 +53,7 @@ const TOPICS: &[Topic] = &[
     topic("fog", "mist, dry ice, smoke stirred by an actor", GUIDE, "## Moving fog and smoke", "#moving-fog-and-smoke"),
     topic("fog-solver", "fog solver internals, memory, GPU fallback", FOG, "", "FLUID_25D.md"),
     topic("physics", "falling, colliding, stacked bodies and impact particles", GUIDE, "## Check physical motion", "#check-physical-motion"),
+    topic("blanket", "blanket, towel or tablecloth over a body or furniture", GUIDE, "## Blankets and loose sheets", "#blankets-and-loose-sheets"),
     topic("cuts", "camera moves and cuts over one performance", GUIDE, "## Continuous acting & multi-camera cuts", "#continuous-acting--multi-camera-cuts"),
     topic("contacts", "hands, wrists, lip sync, body against set collisions", GUIDE, "## Contact scope, hand preservation & external set penetration QA", "#contact-scope-hand-preservation--external-set-penetration-qa"),
     topic("motion-qa", "foot support, tight spaces, cloth, pose jumps, render gates", GUIDE, "## Narrow-space IK/support, baked cloth continuity & QA provenance", "#narrow-space-iksupport-baked-cloth-continuity--qa-provenance"),
