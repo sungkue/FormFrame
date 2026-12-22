@@ -578,7 +578,9 @@ pub const OP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                             name: "color",
                             schema: SchemaSpec {
                                 ty: TypeSpec::One("array"),
-                                description: Some("Text colour [r, g, b], 0..255. Default white."),
+                                description: Some(
+                                    "Text colour [r, g, b] in sRGB 0..255. Default white.",
+                                ),
                                 items: Some(&SchemaSpec {
                                     ty: TypeSpec::One("number"),
                                     minimum: Some(0.0),

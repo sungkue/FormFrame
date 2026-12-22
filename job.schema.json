@@ -11910,7 +11910,7 @@
                 "type": "boolean"
               },
               "color": {
-                "description": "Text colour [r, g, b], 0..255. Default white.",
+                "description": "Text colour [r, g, b] in sRGB 0..255. Default white.",
                 "items": {
                   "maximum": 255,
                   "minimum": 0,
