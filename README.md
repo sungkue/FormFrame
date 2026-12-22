@@ -1,7 +1,7 @@
 <h1 align="center">FormFrame</h1>
 
 <p align="center"><b>Describe the shot to your AI agent. FormFrame models, animates, path-traces and checks it.</b></p>
-<p align="center">One binary · 42 commands · zero dependencies · GPU photoreal with deterministic CPU fallback</p>
+<p align="center">One binary · 42 commands · zero dependencies · GPU photoreal · deterministic CPU renderer for normal shots</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust 2024">
@@ -26,7 +26,7 @@ FormFrame:  builds the scene, simulates the flight, renders the MP4
 
 ## Highlights
 
-- **Photoreal path tracing on the GPU.** CUDA shading with OptiX traversal on NVIDIA RTX, plus an experimental Metal ray-tracing path on Apple Silicon. HDR environments, procedural sky and clouds, denoising, temporal filtering for moving cameras, and MP4 output.
+- **Photoreal path tracing on the GPU.** CUDA shading with OptiX traversal on NVIDIA RTX under Windows, plus an experimental Metal ray-tracing path on Apple Silicon. HDR environments, procedural sky and clouds, denoising, temporal filtering for moving cameras, and MP4 output.
 - **Worlds in one JSON.** Eroded procedural terrain, hundreds of scattered trees that share one model in memory, atmosphere and automatic camera framing.
 - **The whole pipeline in one binary.** 42 commands across modeling, auto-rigging, video mocap, physics, VFX, motion graphics, sound and editing.
 - **Built for agents.** Every option is in a JSON schema the CLI can describe and search. Dry runs return recommendations, and every result carries measurements and receipts.
@@ -112,7 +112,7 @@ This makes a sword, inspects it and renders this still. It uses the GPU when one
 | Search by keyword | `formframe tool search motion blur --json` |
 | First job and topics | `formframe guide`, then `formframe guide TOPIC` |
 
-**Photoreal (RTX or Apple Silicon)**
+**Photoreal (Windows with NVIDIA RTX or a Mac with Apple Silicon, not available on Linux)**
 
 ```sh
 formframe shot shot.json --photoreal on --dry-run

@@ -368,7 +368,7 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
     Ok(())
 }
 
-const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). GLB (static or clip-animated) + camera motion, installed RTX or experimental Apple Silicon Metal Path runtime. Check package files with formframe path --runtime. AI agents: run formframe guide photoreal before asking the user.\n";
+const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). GLB (static or clip-animated) + camera motion, Path runtime on Windows with NVIDIA RTX or a Mac with Apple Silicon (experimental). Not available on Linux. Check package files with formframe path --runtime. AI agents: run formframe guide photoreal before asking the user.\n";
 
 fn entry() -> R<()> {
     crate::preset_pack::check()?;

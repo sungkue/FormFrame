@@ -198,6 +198,7 @@ Start a new CLI process after editing files. The merged pack content participate
 | Capability | Windows x64 | macOS (Apple Silicon / Intel) | Linux (x64 / ARM64) | Notes |
 |---|---|---|---|---|
 | **Core operations** | CPU and optional OpenGL via WGL | CPU | CPU and optional OpenGL via EGL | Backend availability also depends on drivers and the requested features. Inspect `formframe tool describe --op shot --fields renderer --json`. |
+| **Photoreal (`shot --photoreal on`)** | NVIDIA RTX (OptiX worker) | Apple Silicon only (experimental Metal worker) | Not available | Needs Windows with NVIDIA RTX or a Mac with Apple Silicon. On Linux the command exits 1 and names these systems. It never falls back to a normal render. |
 | **Procedural Modeling (`op: "make-model"`)** | Full | Full | Full | Built-in pure Rust (`src/modeler/`), no external tool |
 | **Daemon IPC Transport** | Named pipe (`\\.\pipe\formframe-v1.shared-<id>`) | Unix socket (`/tmp/ff-<UID>/shared-<id>.sock`) | Same as macOS | Requests include an 8-byte compatibility tag before the 4-byte length-prefixed JSON frame |
 | **H.264 automatic selection** | Hardware probe then software fallback | Same | Same | [Media policy](../src/media.rs) selects software when hardware is disabled or width is below 160 or height below 64. Explicit codec requests follow their own availability checks. |

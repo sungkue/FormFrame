@@ -215,3 +215,34 @@ fn release_archives_carry_the_linked_third_party_notices() {
         }
     }
 }
+
+/// Every page that sends a reader to photoreal rendering names the systems that can run it.
+#[test]
+fn photoreal_docs_name_the_supported_systems() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "AGENTS.md",
+        "README.md",
+        "README.ko.md",
+        "docs/GUIDE.md",
+        "docs/ARCHITECTURE.md",
+        "pathtrace/README.md",
+    ] {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        assert!(
+            text.lines().any(|l| {
+                ["NVIDIA RTX", "Apple Silicon", "Linux", "Windows"]
+                    .iter()
+                    .all(|w| l.contains(w))
+                    && ["photoreal", "실사"]
+                        .iter()
+                        .any(|w| l.to_lowercase().contains(w))
+            }),
+            "{rel} does not say where photoreal rendering runs"
+        );
+        assert!(
+            !text.contains("photoreal with deterministic CPU fallback"),
+            "{rel}: photoreal has no CPU fallback"
+        );
+    }
+}

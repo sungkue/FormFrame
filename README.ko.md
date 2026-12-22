@@ -1,7 +1,7 @@
 <h1 align="center">FormFrame</h1>
 
 <p align="center"><b>AI 에이전트에게 장면을 말하세요. FormFrame이 만들고, 움직이고, 실사로 렌더링하고, 검수합니다.</b></p>
-<p align="center">실행 파일 하나 · 명령 42개 · 외부 의존성 0 · GPU 실사 렌더링과 결정론적 CPU 대체 렌더러</p>
+<p align="center">실행 파일 하나 · 명령 42개 · 외부 의존성 0 · GPU 실사 렌더링 · 일반 샷용 결정론적 CPU 렌더러</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust 2024">
@@ -26,7 +26,7 @@ FormFrame:  장면 구성, 비행 계산, MP4 렌더링
 
 ## 핵심 기능
 
-- **GPU 실사 패스 트레이싱.** NVIDIA RTX에서 CUDA 셰이딩과 OptiX 광선 추적을 쓰고, Apple Silicon에서는 Metal 광선 추적을 실험 지원합니다. HDR 환경광, 절차적 하늘과 구름, 디노이징, 움직이는 카메라용 시간 필터, MP4 출력을 지원합니다.
+- **GPU 실사 패스 트레이싱.** Windows의 NVIDIA RTX에서 CUDA 셰이딩과 OptiX 광선 추적을 쓰고, Apple Silicon에서는 Metal 광선 추적을 실험 지원합니다. HDR 환경광, 절차적 하늘과 구름, 디노이징, 움직이는 카메라용 시간 필터, MP4 출력을 지원합니다.
 - **JSON 하나로 만드는 세계.** 침식된 절차적 지형, 모델 하나를 메모리에서 공유하는 수백 그루의 나무 배치, 대기 효과와 자동 카메라 구도를 지원합니다.
 - **실행 파일 하나에 전체 파이프라인.** 모델링, 자동 리깅, 영상 모캡, 물리, VFX, 모션그래픽, 음향, 편집까지 명령 42개를 제공합니다.
 - **에이전트 중심 설계.** 모든 옵션이 JSON 스키마에 있고 CLI로 설명·검색할 수 있습니다. 미리 실행(dry run)은 추천값을 주고, 모든 결과에 측정값과 작업 영수증이 붙습니다.
@@ -112,7 +112,7 @@ formframe batch --json examples/quickstart-make-model-shot.json
 | 키워드 검색 | `formframe tool search motion blur --json` |
 | 첫 작업과 주제 목록 | `formframe guide`, 이어서 `formframe guide TOPIC` |
 
-**실사 렌더링 (RTX 또는 Apple Silicon)**
+**실사 렌더링 (Windows의 NVIDIA RTX 또는 Apple Silicon 맥, Linux 미지원)**
 
 ```sh
 formframe shot shot.json --photoreal on --dry-run

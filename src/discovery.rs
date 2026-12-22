@@ -2061,7 +2061,7 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             (
                 "description",
                 st(&format!(
-                    "{usage} (Free Core) requires a Path runtime. AI agents: follow formframe guide photoreal to render and verify output, or formframe guide photoreal-setup if the runtime is missing. Supports static or clip-animated GLB (node TRS, skinning, morphs) and camera animation. Use --photoreal off for normal rendering."
+                    "{usage} (Free Core) requires a Path runtime on Windows with NVIDIA RTX or a Mac with Apple Silicon. Not available on Linux. AI agents: follow formframe guide photoreal to render and verify output, or formframe guide photoreal-setup if the runtime is missing. Supports static or clip-animated GLB (node TRS, skinning, morphs) and camera animation. Use --photoreal off for normal rendering."
                 )),
             ),
         ]);

@@ -4,6 +4,8 @@
 
 사용자는 장면과 원하는 결과만 알려주면 된다. OS, GPU, 설치 여부, 빌드 방법을 사용자에게 묻지 말고 직접 확인한다. 정적 GLB, 클립 애니메이션 GLB와 카메라 이동을 지원한다.
 
+실사화는 Windows의 NVIDIA RTX와 Apple Silicon 맥에서만 된다. Linux는 지원하지 않으므로 설치나 빌드를 시도하지 말고 사용자에게 알린 뒤 일반 렌더(`--photoreal off`)를 제안한다.
+
 먼저 `formframe path --runtime`을 실행한다. 명령이 없으면 저장소의 `.\bin\formframe.exe`를 쓴다. 기본 입력은 `{"model":"scene.glb"}`, 밤은 `{"model":"scene.glb","lighting":"night"}`다. 카메라와 재질, 노출은 첫 렌더에서 생략한다. 같은 실행파일로 아래 3번을 진행한다. 설치 오류가 있을 때만 1~2번을 진행한다. 빌드 폴더 전체 검색이나 같은 파일 반복 검사는 피한다.
 
 1. 현재 OS·CPU 아키텍처·GPU, 실제 실행 파일 경로와 버전, FORMFRAME_PATH_DIR, 실행 파일 옆 pathtrace 폴더를 확인한다. git pull 후에도 기존 실행 파일은 그대로일 수 있다. 현재 소스와 맞는 설치본이 있으면 재사용한다.
