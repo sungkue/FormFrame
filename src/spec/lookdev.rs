@@ -164,7 +164,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "Actor label -> new GLB: the model with clip shot, the rendered pose per output frame, placement in its top-level nodes.",
+                    "Per-actor GLB of the final motion. Label -> path; clip shot, rendered pose per frame, placement in root nodes.",
                 ),
                 additional_properties: AddlProps::Schema(&SchemaSpec {
                     ty: TypeSpec::One("string"),

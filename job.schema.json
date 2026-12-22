@@ -16859,7 +16859,7 @@
             "minLength": 1,
             "type": "string"
           },
-          "description": "Actor label -> new GLB: the model with clip shot, the rendered pose per output frame, placement in its top-level nodes.",
+          "description": "Per-actor GLB of the final motion. Label -> path; clip shot, rendered pose per frame, placement in root nodes.",
           "type": "object"
         },
         "beats": {
