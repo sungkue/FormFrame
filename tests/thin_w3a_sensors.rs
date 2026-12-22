@@ -388,6 +388,32 @@ fn a_dry_run_reports_only_when_the_request_asks() {
         text.contains("result.preview.frames_report only when this field is true or an object"),
         "{text}"
     );
+
+    // a batch asks for its shot steps, dry or not
+    let step = |extra: &str, dry: bool| {
+        let r = run_cli_parsed(
+            dir.path(),
+            Some(2),
+            &format!(
+                r#"{{"op":"batch","root_dir":"out","dry_run":{dry},"actions":[{{"name":"a","version":"v1","steps":[
+                {{"id":"s","op":"shot","model":"box.glb","renderer":"cpu","width":96,"height":54,"fps":24,
+                "start_frame":0,"end_frame":9,"passes":["rgb"],
+                "camera":{{"pos":[0,0,5],"target":[0,0,0]}}{extra}}}]}}]}}"#
+            ),
+        )
+        .1;
+        let action = r.get("result").get("actions").as_arr()[0].clone();
+        action.get("steps").as_arr()[0].get("frames_report").clone()
+    };
+    assert_eq!(step("", true).get("f").as_arr().len(), 3);
+    assert_eq!(step(r#","frames_report":false"#, true), Val::Null);
+    assert_eq!(step("", false).get("f").as_arr().len(), 3);
+    assert!(
+        text.contains(
+            "A batch shot step without this field reports 3 rows as result.actions[].steps[].frames_report, also in a dry run"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
