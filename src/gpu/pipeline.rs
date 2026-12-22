@@ -1467,7 +1467,7 @@ struct WorkerState {
     vfx_vbo: GLuint,
     /// Free `GL_SAMPLES_PASSED` queries (I12).
     queries: Vec<GLuint>,
-    /// `Some` only under `FORMFRAME_GPU_PROFILE=1`.
+    /// `Some` only for a shot with `gpu_profile: true`.
     timers: Option<timers::PassTimers>,
     pbos: [GLuint; 3],
     pbo_bytes: usize,
