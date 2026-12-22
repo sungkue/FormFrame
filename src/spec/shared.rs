@@ -514,7 +514,7 @@ pub const CLI_SPEC: ConstVal = ConstVal::Obj(&[
     (
         "transport",
         ConstVal::Str(
-            "Local Windows named pipe or Unix socket, one request per connection. The stderr line `ready <address>` of formframe serve gives the address, which holds shared-<16 hex digits>. Request: those digits as a little-endian uint64, then a little-endian uint32 length and UTF-8 JSON. Response: uint32 length and UTF-8 JSON. Use absolute paths. Multi-shot workers may connect directly without starting a CLI client.",
+            r"Local Windows named pipe `\\.\pipe\formframe-v1.shared-<16 hex digits>` or Unix socket `/tmp/ff-<uid>/shared-<16 hex digits>.sock`, one request per connection. A started daemon prints `ready <address> workers=...` on stderr, an auto-started one to formframe-server.jsonl in the temp folder. Request: those digits as a little-endian uint64, then a little-endian uint32 length and UTF-8 JSON. Response: uint32 length and UTF-8 JSON. Use absolute paths. Multi-shot workers may connect directly without starting a CLI client.",
         ),
     ),
     (

@@ -1035,6 +1035,14 @@ fn reply(j: &J, runtime: &Runtime, sync_warn_s: f64) -> (J, Option<crate::jobs::
     let finished = tracked.map(|t| t.finish(&response));
     (response, finished)
 }
+/// What a started daemon prints; `x-cli.transport` tells clients to read `address` from it.
+fn ready_line(address: &str, threads: usize, renders: usize) -> String {
+    format!(
+        "ready {address} workers={threads} render_limit={renders} cpu_cap_pct={:?}",
+        crate::system::job_cpu_cap()
+    )
+}
+
 pub fn serve(
     threads: usize,
     renders: usize,
@@ -1071,11 +1079,7 @@ pub fn serve(
     if std::env::args().any(|a| a == "--notify-ready") {
         println!("ready")
     }
-    eprintln!(
-        "ready {} workers={threads} render_limit={renders} cpu_cap_pct={:?}",
-        name,
-        crate::system::job_cpu_cap()
-    );
+    eprintln!("{}", ready_line(&name, threads, renders));
     system::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
     // one-time initialisers, so the first shot does not pay for them; a request arriving meanwhile
     // waits for the same result
@@ -1311,8 +1315,8 @@ mod tests {
         let mut frame = (text.len() as u32).to_le_bytes().to_vec();
         frame.extend_from_slice(text.as_bytes());
         // the digits in the shared address are the tag
-        let address = endpoint_id(None, "", identity())?;
-        let digits = address.strip_prefix("shared-").ok_or("shared address")?;
+        let id = endpoint_id(None, "", identity())?;
+        let digits = id.strip_prefix("shared-").ok_or("shared address")?;
         assert_eq!(digits.len(), 16);
         let tag = u64::from_str_radix(digits, 16)?;
         let tagged = |tag: u64| [&tag.to_le_bytes()[..], &frame].concat();
@@ -1326,11 +1330,23 @@ mod tests {
 
         let spec = crate::spec::shared::CLI_SPEC.to_j();
         let said = spec["transport"].s()?;
+        // the address as written for this system is the one the server binds and prints
+        let address = ipc::endpoint(&id)?;
+        let start = if cfg!(windows) { r"\\" } else { "/" };
+        let told = said.split('`').find(|t| t.starts_with(start));
+        let told = told.ok_or(said)?.replace("<16 hex digits>", digits);
+        match told.split_once("<uid>") {
+            Some((dir, file)) => {
+                assert!(
+                    address.starts_with(dir) && address.ends_with(file),
+                    "{address} {told}"
+                );
+            }
+            None => assert_eq!(address, told),
+        }
+        assert!(ready_line(&address, 1, 1).starts_with(&format!("ready {address} workers=")));
         for part in [
-            "Windows named pipe",
-            "Unix socket",
-            "`ready <address>`",
-            "shared-<16 hex digits>",
+            "`ready <address> workers=...` on stderr",
             "Request: those digits as a little-endian uint64, then a little-endian uint32 length and UTF-8 JSON",
             "Response: uint32 length and UTF-8 JSON",
         ] {
