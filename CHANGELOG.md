@@ -10,6 +10,15 @@ All notable changes to **FormFrame** are documented in this file.
 - New topics `scene` (a complete outdoor shot) and `measure` (compare framing in a dry run).
 - **Fixed:** help texts that described Path as static GLB only, and the `beat-review` help command.
 
+### Fixed — Walks, lunges and a body lying on a bed
+- **Behavior change:** a biped `lunge` ends in a lunge stance: one foot ahead of the goal, one behind it, the hips `tuning.lunge_depth` (new, 0.28 hip heights) lower. The next move stands up out of it, `hold` keeps it. Before, the hips fell 0.7 to 2 hip heights, under the floor from 1 m on.
+- **Behavior change:** a lunge pushes long enough to stay within `limits.friction`, and takes more steps when the rear foot cannot reach. Both are listed in `adjusted` (`friction_limit`, `rear_foot_out_of_reach`).
+- **Behavior change:** going sideways (`face: "keep"`) the feet close up instead of crossing, so a walk or run slows down unless `s` fixes its duration (`adjusted`: `sidestep_limit`). On arcs, corners and turns the swinging foot goes round the standing one.
+- **Behavior change:** a quadruped `gallop` speeds up and brakes more gently by default (`limits.accel_mps2` and `decel_mps2` still override).
+- **Fixed:** a quadruped's shoulders no longer sink to the ground in a trot, a gallop or a short lunge: the drop of the hind legs was added to that of the front legs.
+- **Fixed:** the trunk leans with the travel's own acceleration instead of rocking back and forth every step; a biped `pounce` no longer folds flat before takeoff or drops half a metre in one frame.
+- **Fixed:** `character_contacts` pushed a person lying on a bed sideways off it. A body that lies or sits on an object is now carried by it; one lying below the top is named in `metrics.warnings`.
+
 ## [Unreleased] - 2026-12-11
 
 ### Changed — Built-in modeler replaces Forma
