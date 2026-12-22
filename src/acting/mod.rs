@@ -1448,6 +1448,39 @@ fn missing_roles(m: &Model, body: &Body) -> Vec<&'static str> {
     missing
 }
 
+/// `metrics.warnings` lines for script actors that play no clip and whose rest pose holds the
+/// upper arms within 30 degrees of horizontal (a T-pose): acting layers on that rest pose, so the
+/// arms stay out to the sides between and after gestures.
+pub(crate) fn rest_arm_warnings(script: &Script, cast: &[CastRef]) -> Vec<String> {
+    let mut who: Vec<usize> = script.items.iter().map(|e| e.who).collect();
+    who.sort_unstable();
+    who.dedup();
+    let mut out = vec![];
+    for a in who {
+        let Some(c) = cast.get(a) else { continue };
+        if c.timeline.has_clip() {
+            continue;
+        }
+        let rest = c.model.world(&c.model.rest);
+        let level = c.timeline.body.arms.iter().flatten().any(|l| {
+            let (Some(u), Some(lo)) = (l.upper, l.lower) else {
+                return false;
+            };
+            let d = rest[lo].1 - rest[u].1;
+            d.len() > 1e-9 && (d.1 / d.len()).abs() < 0.5
+        });
+        if level {
+            out.push(format!(
+                "script: {} plays no clip and its rest pose holds the arms out (T-pose), so the \
+                 arms stay out between and after its actions; give it an idle clip (clip-edit can \
+                 pose one from @rest)",
+                c.label
+            ));
+        }
+    }
+    out
+}
+
 /// After the performances are installed: `items.gaze_err_deg` = angle between the head (eyes when
 /// present) forward and the target at the main-phase end; `items.hand_err_m` = wrist to the verb's
 /// hand goal (point: shoulder + 0.95·reach toward the target; reach/take: the target clamped to
