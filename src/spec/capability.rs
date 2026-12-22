@@ -561,14 +561,14 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
         op: Some("shot"),
         target: "--photoreal on",
         snippet: "formframe shot JOB.json --photoreal on",
-        note: "Path tracing uses CLI flag --photoreal on (static unskinned opaque GLB).",
+        note: "Path tracing uses CLI flag --photoreal on (static or clip-animated GLB).",
     },
     SelfHealAlias {
         alias: "raytrace",
         op: Some("shot"),
         target: "--photoreal on",
         snippet: "formframe shot JOB.json --photoreal on",
-        note: "Ray tracing uses CLI flag --photoreal on (static unskinned opaque GLB).",
+        note: "Ray tracing uses CLI flag --photoreal on (static or clip-animated GLB).",
     },
     SelfHealAlias {
         alias: "cycles",

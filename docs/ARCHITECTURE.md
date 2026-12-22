@@ -12,7 +12,7 @@
 | [README.ko.md](../README.ko.md) | Humans (한국어) | 개요, 무료 Core / 유료 Pro 비교, 설치, `formframe init` 연동, 바로 써보기 |
 | [docs/REFERENCE.md](REFERENCE.md) | Humans & AI (English) | Full 42-op / 6-domain technical reference (grouped 6+12+11+13), feature highlights, build & test, licensing |
 | [docs/REFERENCE.ko.md](REFERENCE.ko.md) | Humans & AI (한국어) | 전체 42개 op / 6개 도메인 기술 참조(분류표 6+12+11+13), 기능 상세, 빌드·테스트, 라이선스 |
-| [docs/GUIDE.md](GUIDE.md) | CLI Users & AI Agents | Embedded CLI guide (`formframe guide`), photoreal setup, `make-model` environment/tree/grass guides, native `layout: "rules"` |
+| [docs/GUIDE.md](GUIDE.md) | CLI Users & AI Agents | Embedded CLI guide (`formframe guide [TOPIC]`), first job, photoreal setup, `make-model` environment/tree/grass guides, native `layout: "rules"` |
 | [docs/CLI.md](CLI.md) | CLI Users & AI Agents | CLI flags, `--prefer`/`--override`, cache usage, NeDO cloth setup, environment variables |
 | [docs/GENERATORS.md](GENERATORS.md) | Job authors | `make-model` generators for trees, grass, rocks, cars, houses and streets |
 | [docs/SURFACE_MATERIALS.md](SURFACE_MATERIALS.md) | Job authors | Surface modifiers and photo materials for `.mm` scripts |
@@ -46,6 +46,7 @@
 - `src/lib.rs` — Crate root: module list, public re-exports and the shared `R` / `fail` / `read_json` helpers.
 - `src/cli.rs` — CLI argument parsing and subcommands, `run_cli_with_extensions` / `run_cli_with_registry`.
   - `src/cli/{beat_review,camera_motion,frame_cache,reel,region,screening,stream,vfx_review}.rs` — `stream`, `--frame-cache` and the review reports.
+- `src/guide.rs` — `formframe guide`: splits the embedded documents into topics.
 - `src/job_script.rs` — Python-like job script evaluated to the same request as JSON.
 - `src/preset_pack.rs` — Look and material packs from `FORMFRAME_PRESETS_DIR`.
 - `src/recommend.rs`, `src/recommend/{media,model,physics,pro}.rs`, `src/cost.rs` — `--prefer` choices, the `quality_gap` note and cost estimates.

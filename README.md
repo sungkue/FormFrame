@@ -110,7 +110,7 @@ This makes a sword, inspects it and renders this still. It uses the GPU when one
 | A starting job | `formframe tool template shot --minimal --json` |
 | What a field means | `formframe tool describe --op shot --fields camera.fov_deg,fps --json` |
 | Search by keyword | `formframe tool search motion blur --json` |
-| CLI usage | `formframe guide` |
+| First job and topics | `formframe guide`, then `formframe guide TOPIC` |
 
 **Photoreal (RTX or Apple Silicon)**
 

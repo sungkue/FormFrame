@@ -110,7 +110,7 @@ formframe batch --json examples/quickstart-make-model-shot.json
 | 시작용 작업 파일 | `formframe tool template shot --minimal --json` |
 | 필드 의미 | `formframe tool describe --op shot --fields camera.fov_deg,fps --json` |
 | 키워드 검색 | `formframe tool search motion blur --json` |
-| CLI 사용법 | `formframe guide` |
+| 첫 작업과 주제 목록 | `formframe guide`, 이어서 `formframe guide TOPIC` |
 
 **실사 렌더링 (RTX 또는 Apple Silicon)**
 

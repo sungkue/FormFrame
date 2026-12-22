@@ -77,9 +77,13 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
     let (code, init) = run_cli(&["init"], None);
     assert_eq!(code, 0);
     assert!(init.contains("formframe tool index --json") && init.contains("formframe guide"));
-    let (code, guide) = run_cli(&["guide"], None);
+    let (code, guide) = run_cli(&["guide", "all"], None);
     assert_eq!(code, 0);
     assert_eq!(guide, include_str!("../docs/GUIDE.md"));
+    let (code, first) = run_cli(&["guide"], None);
+    assert_eq!(code, 0);
+    assert!(first.starts_with("## Start here") && first.len() * 4 < guide.len());
+    assert_ne!(run_cli(&["guide", "smoke"], None).0, 0);
     assert_ne!(run_cli(&["init", "unexpected"], None).0, 0);
     let mut domains = BTreeMap::new();
     let mut listed_ops = BTreeSet::new();
@@ -464,5 +468,74 @@ fn templates_and_domain_guidance_do_not_prescribe_checks() {
                 "domain {domain} still contains {banned}"
             );
         }
+    }
+}
+
+/// The guide is all that an agent without a checkout has, so its first jobs and template names must work.
+#[test]
+fn the_guide_start_works_in_an_empty_folder() {
+    let guide = include_str!("../docs/GUIDE.md");
+    let dir = std::env::temp_dir().join(format!("formframe_guide_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = guide.split("## Start here").nth(1).unwrap();
+    let start = start.split("\n## ").next().unwrap();
+    for (name, block) in ["model.json", "shot.json"]
+        .iter()
+        .zip(start.split("```json\n").skip(1))
+    {
+        let job = dir.join(name);
+        std::fs::write(&job, block.split("```").next().unwrap()).unwrap();
+        let job = job.to_string_lossy().into_owned();
+        let (code, out) = run_cli(&["submit", "--standalone", "--json", &job], None);
+        assert_eq!(code, 0, "{name}: {out}");
+    }
+    assert!(dir.join("rock.glb").is_file() && dir.join("rock.png").is_file());
+    let scene = guide.split("## Compose a scene").nth(1).unwrap();
+    let mut jobs = scene
+        .split("```json\n")
+        .skip(1)
+        .map(|b| b.split("```").next().unwrap());
+    for (name, dry) in [("yard.json", false), ("morning.json", true)] {
+        let job = dir.join(name);
+        std::fs::write(&job, jobs.next().unwrap()).unwrap();
+        let job = job.to_string_lossy().into_owned();
+        let mut args = vec!["submit", "--standalone", "--json"];
+        args.extend(dry.then_some("--dry-run"));
+        args.push(&job);
+        let (code, out) = run_cli(&args, None);
+        assert_eq!(code, 0, "{name}: {out}");
+    }
+    let measure = guide.split("## Measure before you render").nth(1).unwrap();
+    let line = measure.split("```json\n").nth(1).unwrap();
+    let line = line.split("```").next().unwrap().replace(
+        "yard.glb",
+        &dir.join("yard.glb").to_string_lossy().replace('\\', "/"),
+    );
+    let (code, out) = run_cli(&["stream", "--dry-run"], Some(&line));
+    assert_eq!(code, 0, "{out}");
+    let rows = parse_json(&out);
+    let rows = rows.get("rows").as_arr();
+    assert_eq!(rows.len(), 3, "{out}");
+    for row in rows {
+        let framing = row.get("result").get("preview.frames_report.actors.0.0");
+        assert!(framing.as_arr().len() >= 9, "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let named = guide
+        .split("formframe tool template ")
+        .skip(1)
+        .filter_map(|s| s.split([' ', '`']).next())
+        .filter(|s| *s != "NAME");
+    let goals = start
+        .lines()
+        .filter(|l| l.starts_with("| ") && !l.starts_with("| Goal"))
+        .filter_map(|l| l.split('|').nth(3))
+        .flat_map(|cell| cell.split(", ").filter(|s| !s.contains("topic ")))
+        .map(|s| s.trim().trim_matches('`'));
+    for name in named.chain(goals) {
+        let (code, out) = run_cli(&["tool", "template", name, "--minimal", "--json"], None);
+        assert_eq!(code, 0, "template '{name}' in the guide: {out}");
     }
 }
