@@ -130,10 +130,19 @@ pub struct Chapter {
     chars: String,
 }
 /// Both chapter title and subtitle are rasterized by the same backend.
-pub(crate) fn chapter_warning(chapters: &[Chapter], backend: &str) -> Option<&'static str> {
-    (backend == "boxes" && chapters.iter().any(|c| !c.chars.is_ascii())).then_some(
-        "shot.chapters contains non-ASCII text. The boxes backend displays placeholders for all glyphs. Install a TrueType font that covers the text (NanumGothic for Hangul) or set FORMFRAME_FONT_DIRS to a font folder. A running daemon keeps its font list: restart it or add --no-daemon.",
-    )
+pub(crate) fn chapter_warning(chapters: &[Chapter], backend: &str) -> Option<String> {
+    let problem = match backend {
+        "boxes" if chapters.iter().any(|c| !c.chars.is_ascii()) => {
+            "contains non-ASCII text. The boxes backend displays placeholders for all glyphs."
+        }
+        "truetype" if chapters.iter().any(|c| !c.missing().is_empty()) => {
+            "contains characters that no installed TrueType font covers, so they are not readable."
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "shot.chapters {problem} Install a TrueType font that covers the text (NanumGothic for Hangul) or set FORMFRAME_FONT_DIRS to a font folder. A running daemon keeps its font list: restart it or add --no-daemon."
+    ))
 }
 impl Chapter {
     pub fn new(j: &crate::json::J, remaining: &mut usize) -> crate::R<Self> {
@@ -344,10 +353,42 @@ mod tests {
             assert_eq!(warning.is_some(), warn);
             // the fix on the same machine: a font, a daemon that reads it, or no daemon
             for step in ["TrueType", "FORMFRAME_FONT_DIRS", "--no-daemon"] {
-                assert!(warning.is_none_or(|w| w.contains(step)), "{warning:?}");
+                assert!(
+                    warning.as_ref().is_none_or(|w| w.contains(step)),
+                    "{warning:?}"
+                );
             }
             assert!(chapter_warning(&chapters, "gdi").is_none());
             assert!(chapter_warning(&chapters, "coretext").is_none());
+        }
+        Ok(())
+    }
+    /// Fonts are installed but none has the character: the card shows empty boxes, so say it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn warns_for_chapter_characters_no_installed_font_covers() -> crate::R<()> {
+        use crate::json::{num, obj, st};
+        // U+10FFFE is never assigned, so no font has it
+        for (title, subtitle) in [("A\u{10fffe}", "B"), ("A", "B\u{10fffe}")] {
+            let j = obj([
+                ("t0", num(0)),
+                ("t1", num(1)),
+                ("text", st(title)),
+                ("subtitle", st(subtitle)),
+            ]);
+            let chapters = [Chapter::new(&j, &mut 1_000_000)?];
+            let warning = chapter_warning(&chapters, "truetype").unwrap_or_default();
+            assert!(
+                warning.contains("no installed TrueType font covers")
+                    && warning.contains("FORMFRAME_FONT_DIRS"),
+                "{warning:?}"
+            );
+        }
+        let j = obj([("t0", num(0)), ("t1", num(1)), ("text", st("Take 1"))]);
+        let chapters = [Chapter::new(&j, &mut 1_000_000)?];
+        // the control needs a font: without one every character is missing
+        if backend() != "boxes" {
+            assert_eq!(chapter_warning(&chapters, "truetype"), None);
         }
         Ok(())
     }

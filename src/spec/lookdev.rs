@@ -19546,7 +19546,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("array"),
                 description: Some(
-                    "Heavy cost, unreachable IK, missed flight target, subsurface 6-DOF, non-ASCII chapter text on the boxes font backend or extension notes. Dry trajectory_out puts solve warnings in preview.warnings. Input advice uses metrics.warnings.",
+                    "Heavy cost, unreachable IK, missed flight target, subsurface 6-DOF, Linux chapter text no installed font covers or extension notes. Dry trajectory_out puts solve warnings in preview.warnings. Input advice uses metrics.warnings.",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("string"),
