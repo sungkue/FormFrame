@@ -347,7 +347,9 @@ pub fn pack_affordances(candidates: &[&str]) -> Option<J> {
     let mut seen = BTreeSet::new();
     let mut items = Vec::with_capacity(MAX_AFFORDANCES);
     for &c in candidates {
-        if c.is_empty() || !seen.insert(c) {
+        // a system without a photoreal worker only gets an error from this command
+        let fails = c == "shot --photoreal on" && !crate::pal::sidecar::PHOTOREAL;
+        if c.is_empty() || fails || !seen.insert(c) {
             continue;
         }
         items.push(st(c));
@@ -831,6 +833,13 @@ mod tests {
     fn pack_affordances_dedups_and_enforces_limits() {
         assert_eq!(pack_affordances(&[]), None);
         assert_eq!(pack_affordances(&["", ""]), None);
+        // no photoreal worker exists for Linux, so its command is no next step there
+        let photoreal = pack_affordances(&["shot --photoreal on"]);
+        assert_eq!(
+            photoreal.is_some(),
+            cfg!(any(windows, target_os = "macos")),
+            "{photoreal:?}"
+        );
 
         let dedup =
             pack_affordances(&["@camera_rig", "@camera_rig", "@npr_ink", "a", "b", "c"]).unwrap();

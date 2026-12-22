@@ -1617,7 +1617,7 @@ const PATH_SCRIPTS: [&str; 8] = [
 // Resolve from the executable, never from the untrusted scene or working directory.
 fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::path::PathBuf> {
     // No worker exists for other systems, so no folder can be complete.
-    if cfg!(not(any(windows, target_os = "macos"))) {
+    if !crate::pal::sidecar::PHOTOREAL {
         return crate::fail_hint(
             "photoreal rendering needs Windows with NVIDIA RTX or a Mac with Apple Silicon. It is not available on Linux.",
             "For a normal render run formframe shot JOB.json --photoreal off.",

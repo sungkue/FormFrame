@@ -49,6 +49,15 @@ fn affordances_vec(res: &Val) -> Vec<String> {
     arr.iter().map(|v| v.as_str().to_owned()).collect()
 }
 
+/// Suggested for a static opaque model, but only where a photoreal worker exists.
+fn photoreal() -> Vec<&'static str> {
+    if cfg!(any(windows, target_os = "macos")) {
+        vec!["shot --photoreal on"]
+    } else {
+        Vec::new()
+    }
+}
+
 fn assert_no_affordances(res: &Val, ctx: &str) {
     assert!(
         !res.as_obj().contains_key("affordances"),
@@ -347,17 +356,14 @@ fn inspect_static_opaque_suggests_photoreal_and_respects_budget() {
         esc_path(&glb)
     ));
     let aff = affordances_vec(reply.get("result"));
-    assert_eq!(aff, vec!["shot --photoreal on"]);
+    assert_eq!(aff, photoreal());
 
     // Non-compact inspect matches
     let (_, full_reply) = run_job(&format!(
         r#"{{"op":"inspect","model":"{}","compact":false}}"#,
         esc_path(&glb)
     ));
-    assert_eq!(
-        affordances_vec(full_reply.get("result")),
-        vec!["shot --photoreal on"]
-    );
+    assert_eq!(affordances_vec(full_reply.get("result")), photoreal());
 }
 
 #[test]
@@ -490,7 +496,7 @@ fn weapon_cloth_shell_signals_and_elbow_no_false_positive() {
     let elbow_aff = affordances_vec(elbow_reply.get("result"));
     assert_eq!(
         elbow_aff,
-        vec!["shot --photoreal on"],
+        photoreal(),
         "elbow/axis falsely matched weapon keyword: {elbow_aff:?}"
     );
 
@@ -518,10 +524,7 @@ fn make_model_static_weapon_cloth_and_alert_affordances() {
         r#"{{"op":"make-model","output":"{}","materials":{{"oak":{{"look":"wood"}}}},"parts":{{"crate":{{"box":{{"size":[0.5,0.5,0.5]}},"mat":"oak"}}}}}}"#,
         esc_path(&box_out)
     ));
-    assert_eq!(
-        affordances_vec(box_reply.get("result")),
-        vec!["shot --photoreal on"]
-    );
+    assert_eq!(affordances_vec(box_reply.get("result")), photoreal());
 
     // 2. Weapon + cloth prop (JSON parts)
     let wc_out = dir.path().join("wc.glb");

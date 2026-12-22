@@ -21,6 +21,9 @@ pub(crate) fn background(program: &Path) -> Command {
     cmd
 }
 
+/// A photoreal worker exists for this system.
+pub(crate) const PHOTOREAL: bool = cfg!(any(windows, target_os = "macos"));
+
 pub(crate) const PATH_FILES: [&str; 3] = if cfg!(target_os = "macos") {
     ["ff-path", "worker-metal", "path.metal"]
 } else {
