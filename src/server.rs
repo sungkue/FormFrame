@@ -1303,6 +1303,41 @@ mod tests {
         ipc::check_socket_path(&path)?;
         Ok(())
     }
+    /// A client written from the schema note `x-cli.transport` alone is understood.
+    #[test]
+    fn the_described_transport_is_the_one_the_server_reads() -> R<()> {
+        let job = parse(br#"{"op":"job-list"}"#)?;
+        let text = job.dump();
+        let mut frame = (text.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(text.as_bytes());
+        // the digits in the shared address are the tag
+        let address = endpoint_id(None, "", identity())?;
+        let digits = address.strip_prefix("shared-").ok_or("shared address")?;
+        assert_eq!(digits.len(), 16);
+        let tag = u64::from_str_radix(digits, 16)?;
+        let tagged = |tag: u64| [&tag.to_le_bytes()[..], &frame].concat();
+        assert_eq!(read_request(&mut &tagged(tag)[..])?, job);
+        assert!(read_request(&mut &tagged(!tag)[..]).is_err());
+        assert!(read_request(&mut &frame[..]).is_err(), "no tag, no job");
+        // the reply has the length and no tag
+        let mut reply = Vec::new();
+        write_frame(&mut reply, &job)?;
+        assert_eq!(reply, frame);
+
+        let spec = crate::spec::shared::CLI_SPEC.to_j();
+        let said = spec["transport"].s()?;
+        for part in [
+            "Windows named pipe",
+            "Unix socket",
+            "`ready <address>`",
+            "shared-<16 hex digits>",
+            "Request: those digits as a little-endian uint64, then a little-endian uint32 length and UTF-8 JSON",
+            "Response: uint32 length and UTF-8 JSON",
+        ] {
+            assert!(said.contains(part), "{part} missing in: {said}");
+        }
+        Ok(())
+    }
     #[test]
     fn cache_checks_glb_prefix_and_entire_bin_with_restored_mtime() -> R<()> {
         let path = std::env::temp_dir().join("formframe-cache-bin.glb");
