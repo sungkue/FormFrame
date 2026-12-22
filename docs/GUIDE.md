@@ -106,11 +106,12 @@ The file holds one line per group. These jobs are stills. For an `.mp4` output r
 - `on`: share of the subject's sample points inside the frame. `dist`: metres from the camera.
 - `face`: degrees the subject is turned from the camera, 0 when it faces it. `mv`: pixels it moved on screen since the previous frame.
 - `h_frac`: visible height as a share of the frame height.
+- `fg_cover`: share of the frame covered by nearer listed actors, present with two or more listed actors. `head_in`: share of the subject's head inside the frame, hidden or not, present when the model has a head bone.
 - A `null` row: no sample of the subject is in the frame.
 
 A tight close-up and a mistake can give the same numbers. Your intent tells them apart.
 
-After a render the same table adds pixel measurements: `cov` is the subject's share of all pixels, `vis` the share of its on-screen samples not hidden by something else. `result.probe` has `black`, `clipped` and `subject_black` for exposure. For video, the rows cover evenly spaced frames, cuts and effects. Numbers do not measure style, mood or appeal, so open the picture or contact sheet before the final choice.
+After a render the table leaves out `on`, `dist` and `mv` unless the job has `"frames_report":{"full":true}`. A render with the CPU renderer adds two pixel measurements: `cov` is the subject's share of all pixels, `vis` the share of its on-screen samples not hidden by something else. A GPU render has neither. `result.probe` has `black`, `clipped` and `subject_black` for exposure. For video, the rows cover evenly spaced frames, cuts and effects. Numbers do not measure style, mood or appeal, so open the picture or contact sheet before the final choice.
 
 - `result.recommendations` in a dry run lists a faster and a higher quality setting. They apply only with `--prefer speed` or `--prefer quality`.
 - `formframe explore AXES JOB.json` renders one sheet of variations to choose from.

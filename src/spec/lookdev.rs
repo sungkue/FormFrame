@@ -2494,7 +2494,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 title: Some("Per-frame measurement tables in the result"),
                 description: Some(
-                    "Per-shot measurement tables returned as result.frames_report (a dry run returns the geometric columns as result.preview.frames_report). On by default for a shot with an rgb pass; false turns it off; true or {} use the defaults. Rows are shot-absolute output frames chosen before rendering, listed in f with their source letter in src: rows evenly spaced frames from start_frame to end_frame (e); each camera cut (c), vfx impact start (i), first trigger fire (t) and proximity enter (p) marks the row on its frame, else replaces the nearest evenly spaced interior row; then frames (k); then the subject's smallest on-screen footprint (s) and largest screen motion (m). Each table is {cols, rows}; screen boxes are uv of the output frame (0..1, origin top-left, unclipped). Numbers only, no verdicts.",
+                    "Per-shot measurement tables returned as result.frames_report. On by default for a shot with an rgb pass; false turns it off; true or {} use the defaults. A dry run returns the geometric columns as result.preview.frames_report only when this field is true or an object. Rows are shot-absolute output frames chosen before rendering, listed in f with their source letter in src: rows evenly spaced frames from start_frame to end_frame (e); each camera cut (c), vfx impact start (i), first trigger fire (t) and proximity enter (p) marks the row on its frame, else replaces the nearest evenly spaced interior row; then frames (k); then the subject's smallest on-screen footprint (s) and largest screen motion (m). Each table is {cols, rows}; screen positions are uv of the output frame (0..1, origin top-left); actor boxes are clipped to the frame, points and emitter peak_box are not. Numbers only, no verdicts.",
                 ),
                 one_of: &[
                     SchemaSpec {
@@ -2544,9 +2544,9 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                 name: "emitters",
                                 schema: SchemaSpec {
                                     ty: TypeSpec::One("boolean"),
-                                    title: Some("Per-emitter rows on frames with particles"),
+                                    title: Some("Per-emitter summary rows"),
                                     description: Some(
-                                        "Emitter table: one row per row frame and emitter with live particles; id = the result.vfx_emitters row index.",
+                                        "Emitter table: one summary row per emitter with live particles on a report row; path = the result.vfx_emitters path.",
                                     ),
                                     default: Some(ConstVal::Bool(true)),
                                     ..SchemaSpec::EMPTY
@@ -2607,7 +2607,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                     ty: TypeSpec::One("boolean"),
                                     title: Some("Include the columns left out by default"),
                                     description: Some(
-                                        "Add the columns left out by default: cam, frame p5, p95, s_mean, s_sharp, actor on, dist, mv, span mv, emitter x0, y0, x1, y1, lum.",
+                                        "Add the columns a render leaves out by default: cam, frame p5, p95, s_mean, s_sharp, actor on, dist, mv, span mv, emitter peak_alive, peak_box, peak_lum.",
                                     ),
                                     default: Some(ConstVal::Bool(false)),
                                     ..SchemaSpec::EMPTY
@@ -2619,7 +2619,7 @@ pub const OP_SHOT_SCHEMA: SchemaSpec = SchemaSpec {
                                     ty: TypeSpec::One("array"),
                                     title: Some("Named points projected on every row"),
                                     description: Some(
-                                        "Named points projected on every row as [u, v, depth m] (uv as the screen boxes; null behind the eye).",
+                                        "Named points projected on every row as [u, v, depth m] (uv of the output frame, unclipped; null behind the eye).",
                                     ),
                                     items: Some(&SchemaSpec {
                                         ty: TypeSpec::One("object"),
@@ -18824,7 +18824,7 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
             schema: SchemaSpec {
                 ty: TypeSpec::One("object"),
                 description: Some(
-                    "f=sample frames. src: e even,c cut,i impact,t trigger,p proximity,k request,s min footprint,m max motion. frame: mean luma 0..1, black (Y<=.03) and white (all channels>=250) shares, hf=mean abs 4-neighbor Y8 Laplacian. Full adds p5/p95/s_mean/s_sharp and cam moves. actors per label/f (null if all behind eye): UV box,cov=frame share,vis=drawn/on-screen points,face=front to camera deg about +Y,dist m,mv px since prior frame. occ=[f,actor,occluder(label/env/other/empty),on-screen fraction]. emitters: visible range and peaks per path (full adds peak_alive/box/lum). fx=all effects per f (CPU null). points=[u,v,depth]. blend: blended/custom meshes by actor,pass,reason,count,first names. span: luma=[min,f,max,f],hf=[max,f],off/rest=inclusive offscreen/bind ranges by label. actors_omitted,slots_omitted (pixel limits: 29 actors,node 65534),sheet_skip.",
+                    "f=sample frames. src: e even,c cut,i impact,t trigger,p proximity,k request,s min footprint,m max motion. frame: mean luma 0..1, black (Y<=.03) and white (all channels>=250) shares, hf=mean abs 4-neighbor Y8 Laplacian. Full adds p5/p95/s_mean/s_sharp and cam moves. actors per label/f (null if none in frame): UV box,cov=frame share,vis=drawn/on-screen points,face=front to camera deg about +Y,dist m,mv px since prior frame. occ=[f,actor,occluder(label/env/other),on-screen fraction]. emitters: visible range and peaks per path (full adds peak_alive/box/lum). fx=all effects per f (CPU null). points=[u,v,depth]. blend: blended/custom meshes by actor,pass,reason,count,first names. span: luma=[min,f,max,f],hf=[max,f],off/rest=inclusive offscreen/bind ranges by label. actors_omitted,slots_omitted (pixel limits: 29 actors,node 65534),sheet_skip.",
                 ),
                 ..SchemaSpec::EMPTY
             },
@@ -19328,9 +19328,9 @@ pub const FACET_RESULT_SHOT: SchemaSpec = SchemaSpec {
                         FieldSpec {
                             name: "alive_peak_frame",
                             schema: SchemaSpec {
-                                ty: TypeSpec::One("integer"),
+                                ty: TypeSpec::Many(&["integer", "null"]),
                                 description: Some(
-                                    "Particles: first frame with alive_peak; the first rendered frame when alive_peak is 0.",
+                                    "Particles: first frame with alive_peak; null when alive_peak is 0.",
                                 ),
                                 minimum: Some(0.0),
                                 ..SchemaSpec::EMPTY

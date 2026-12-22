@@ -305,3 +305,24 @@ fn out_of_range_effect_fields_are_refused_with_their_path() {
         assert!(err.contains(says), "{particle}: {err}");
     }
 }
+
+#[test]
+fn an_emitter_that_never_lives_has_a_null_peak_frame_as_the_schema_says() {
+    let dir = TempDir::new("r2_05_never");
+    let model = hero(dir.path());
+    // frames 0..=24 end at 1 s
+    let never = falling(&model, dir.path(), r#","t0":2"#);
+    assert_eq!(never.get("alive_peak").as_f64(), 0.0, "{never:?}");
+    assert_eq!(never.get("alive_peak_frame"), &Val::Null, "{never:?}");
+    let lives = falling(&model, dir.path(), "");
+    assert!(lives.get("alive_peak_frame").as_f64() >= 0.0, "{lives:?}");
+    let field = &formframe::discovery::schema()["$defs"]["result_shot"]["properties"]["vfx_emitters"]
+        ["items"]["properties"]["alive_peak_frame"];
+    let types: Vec<&str> = match field["type"].items() {
+        Ok(list) => list.iter().map(|t| t.s().unwrap()).collect(),
+        Err(_) => vec![field["type"].s().unwrap()],
+    };
+    assert_eq!(types, ["integer", "null"]);
+    let text = field["description"].s().unwrap();
+    assert!(text.contains("null when alive_peak is 0"), "{text}");
+}

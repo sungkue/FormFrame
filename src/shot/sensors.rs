@@ -1003,7 +1003,6 @@ impl Sensors {
     /// The occluder name of a slot byte.
     fn by(&self, slot: u8) -> &str {
         match slot {
-            0 => "empty",
             SLOT_ENV => "env",
             s => self
                 .slots

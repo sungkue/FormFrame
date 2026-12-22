@@ -263,3 +263,174 @@ fn a_row_outside_the_shot_is_refused() {
     );
     assert!(!dir.path().join("a.png").exists());
 }
+
+/// The described text of `field` (dots walk nested properties) in a `$defs` entry.
+fn described(def: &str, field: &[&str]) -> String {
+    let mut at = &formframe::discovery::schema()["$defs"][def]["properties"]["frames_report"];
+    for k in field {
+        // the object form of the boolean-or-object field
+        at = &at["oneOf"].items().unwrap()[1]["properties"][*k];
+    }
+    at["description"].s().unwrap().to_owned()
+}
+
+/// An actor in view, one 5 m in front of the eye plane but beside the frame, one cut by the right edge, one
+/// hidden, a point past the edge and an emitter whose sprites cross it.
+const EDGE_SCENE: &str = r#""actors":[{"model":"box.glb","label":"box"},
+    {"model":"box.glb","label":"side","offset":[12,0,0]},
+    {"model":"box.glb","label":"edge","offset":[4.9,0,0]},
+    {"model":"box.glb","label":"gone","offset":[-2,0,0],
+     "material_keys":[{"match":"body","frame":0,"visible":false}]}],
+    "vfx_particles":[{"kind":"sparks","t0":0,"count":20,"life_s":1,"pos":[4.9,0,0],"size":[0.4,0.6]}]"#;
+
+/// The columns of `table` by name.
+fn cols(table: &Val) -> Vec<&str> {
+    strs(table.get("cols"))
+}
+
+#[test]
+fn the_schema_text_states_what_the_report_returns() {
+    let dir = TempDir::new("w3a_sensors_text");
+    let report = |output: &str, extra: &str| {
+        let frames =
+            format!(r#""start_frame":0,"end_frame":6,"format":"png_seq","output":"{output}""#);
+        let (_, r) = shot_of(dir.path(), EDGE_SCENE, &frames, extra);
+        r.get("result").clone()
+    };
+    let points = r#""points":[{"id":"past","pos":[5.4,0,0]}]"#;
+    let base = report(
+        "base",
+        &format!(r#","frames_report":{{"sheet":false,{points}}}"#),
+    );
+    let full = report(
+        "full",
+        &format!(r#","frames_report":{{"sheet":false,"full":true,{points}}}"#),
+    );
+    let (base, full) = (base.get("frames_report"), full.get("frames_report"));
+    let (request, reply) = (described("op_shot", &[]), described("result_shot", &[]));
+
+    // a row is null when no sample is in the frame, in front of the eye or not
+    let actors = base.get("actors");
+    assert!(actors.get("side").as_arr().iter().all(|r| *r == Val::Null));
+    assert!(reply.contains("null if none in frame"), "{reply}");
+    assert!(!reply.contains("behind eye"), "{reply}");
+
+    // actor boxes stop at the frame edge; points and emitter boxes do not
+    assert_eq!(nums(&actors.get("edge").as_arr()[0])[2], 1.0);
+    let past = nums(&base.get("points").get("past").as_arr()[0]);
+    assert!(past[0] > 1.0, "{past:?}");
+    let emitters = full.get("emitters");
+    let peak_box = cols(emitters).iter().position(|c| *c == "peak_box");
+    let row = emitters.get("rows").as_arr()[0].as_arr();
+    assert!(nums(&row[peak_box.unwrap()])[2] > 1.0, "{row:?}");
+    assert!(
+        request
+            .contains("actor boxes are clipped to the frame, points and emitter peak_box are not"),
+        "{request}"
+    );
+    let text = described("op_shot", &["points"]);
+    assert!(text.contains("unclipped"), "{text}");
+
+    // seven report rows, one emitter: one row, named by its request path
+    assert_eq!(base.get("f").as_arr().len(), 7);
+    let table = base.get("emitters");
+    assert_eq!(table.get("rows").as_arr().len(), 1, "{table:?}");
+    assert_eq!(cols(table)[0], "path");
+    let text = described("op_shot", &["emitters"]);
+    assert!(
+        text.contains("one summary row per emitter") && text.contains("path = "),
+        "{text}"
+    );
+
+    // the text of `full` names exactly the columns it adds
+    let text = described("op_shot", &["full"]);
+    let said: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    let mut added = vec!["cam"];
+    for table in ["frame", "actors", "emitters"] {
+        let short = cols(base.get(table));
+        added.extend(cols(full.get(table)).iter().filter(|c| !short.contains(c)));
+        for c in short {
+            assert!(!said.contains(&c), "{c} is there without full: {text}");
+        }
+    }
+    for c in &added {
+        assert!(said.contains(c), "{c} missing in: {text}");
+    }
+    assert_eq!(base.get("cam"), &Val::Null);
+    assert_ne!(full.get("cam"), &Val::Null);
+    for gone in ["x0", "y0", "x1", "y1", "lum"] {
+        assert!(!said.contains(&gone), "{gone}: {text}");
+    }
+
+    // nothing opaque drawn at an actor's samples: vis 0 and no occluder row
+    let vis = cols(actors).iter().position(|c| *c == "vis").unwrap();
+    assert_eq!(nums(&actors.get("gone").as_arr()[0])[vis], 0.0);
+    assert_eq!(base.get("occ"), &Val::Null, "{:?}", base.get("occ"));
+    assert!(reply.contains("occluder(label/env/other)"), "{reply}");
+}
+
+#[test]
+fn a_dry_run_reports_only_when_the_request_asks() {
+    let dir = TempDir::new("w3a_sensors_dry_ask");
+    let preview = |extra: &str| {
+        let frames = r#""frame":0,"output":"a.png","dry_run":true"#;
+        let r = shot(dir.path(), frames, extra);
+        r.get("result").get("preview").get("frames_report").clone()
+    };
+    assert_eq!(preview(""), Val::Null);
+    assert_eq!(preview(r#","frames_report":false"#), Val::Null);
+    assert_ne!(preview(r#","frames_report":true"#), Val::Null);
+    assert_ne!(preview(r#","frames_report":{}"#), Val::Null);
+    let text = described("op_shot", &[]);
+    assert!(
+        text.contains("result.preview.frames_report only when this field is true or an object"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_guide_names_the_columns_a_default_render_leaves_out() {
+    let dir = TempDir::new("w3a_sensors_guide");
+    let of = |output: &str, extra: &str| {
+        let r = shot(
+            dir.path(),
+            &format!(r#""frame":0,"output":"{output}""#),
+            extra,
+        );
+        let r = r.get("result");
+        let r = match r.get("frames_report") {
+            Val::Null => r.get("preview").get("frames_report").clone(),
+            r => r.clone(),
+        };
+        let names = cols(r.get("actors")).into_iter().map(str::to_owned);
+        names.collect::<Vec<_>>()
+    };
+    let dry = of("a.png", r#","dry_run":true,"frames_report":true"#);
+    let short = of("b.png", "");
+    let full = of("c.png", r#","frames_report":{"full":true}"#);
+    let left_out: Vec<&String> = dry.iter().filter(|c| !short.contains(c)).collect();
+    assert_eq!(left_out, ["on", "dist", "mv"]);
+    assert!(dry.iter().all(|c| full.contains(c)), "{full:?}");
+
+    let guide = include_str!("../docs/GUIDE.md");
+    let (_, topic) = guide.split_once("## Measure before you render").unwrap();
+    let (topic, _) = topic.split_once("\n## ").unwrap();
+    // every column has its explanation, and the sentence on `full` lists the ones it brings back
+    let head = "head_in".to_owned(); // these boxes have no head
+    for c in full.iter().chain([&head]) {
+        assert!(topic.contains(&format!("`{c}`")), "{c} is not explained");
+    }
+    let after = topic.split_once("\nAfter a render").unwrap().1;
+    let after = after.split_once('\n').unwrap().0;
+    let (back, pixels) = after.split_once("CPU renderer").expect(after);
+    assert!(back.contains(r#""frames_report":{"full":true}"#), "{after}");
+    for c in left_out {
+        assert!(back.contains(&format!("`{c}`")), "{c}: {after}");
+    }
+    for c in ["cov", "vis"] {
+        assert!(!dry.iter().any(|d| d == c));
+        assert!(pixels.contains(&format!("`{c}`")), "{c}: {after}");
+    }
+}
