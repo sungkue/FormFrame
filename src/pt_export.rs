@@ -1603,8 +1603,26 @@ fn path_overrides_validate_types_and_ranges() {
 
 const PATH_HINT: &str = "Set FORMFRAME_PATH_DIR to a complete worker package matching this CLI and check its Python environment with formframe guide photoreal-setup.";
 
+const PATH_SCRIPTS: [&str; 8] = [
+    "render.py",
+    "prepare.py",
+    "atmosphere.py",
+    "exr.py",
+    "movie.py",
+    "temporal.py",
+    "publish.py",
+    "workspace.py",
+];
+
 // Resolve from the executable, never from the untrusted scene or working directory.
 fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::path::PathBuf> {
+    // No worker exists for other systems, so no folder can be complete.
+    if cfg!(not(any(windows, target_os = "macos"))) {
+        return crate::fail_hint(
+            "photoreal rendering needs Windows with NVIDIA RTX or a Mac with Apple Silicon. It is not available on Linux.",
+            "For a normal render run formframe shot JOB.json --photoreal off.",
+        );
+    }
     let mut dirs = Vec::new();
     if let Some(dir) = override_dir {
         if dir.is_empty() {
@@ -1635,20 +1653,11 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
     }
     let mut problems = Vec::new();
     for dir in dirs {
-        let missing: Vec<_> = [
-            "render.py",
-            "prepare.py",
-            "atmosphere.py",
-            "exr.py",
-            "movie.py",
-            "temporal.py",
-            "publish.py",
-            "workspace.py",
-        ]
-        .into_iter()
-        .chain(crate::pal::sidecar::PATH_FILES)
-        .filter(|name| !dir.join(name).is_file())
-        .collect();
+        let missing: Vec<_> = PATH_SCRIPTS
+            .into_iter()
+            .chain(crate::pal::sidecar::PATH_FILES)
+            .filter(|name| !dir.join(name).is_file())
+            .collect();
         if missing.is_empty() {
             return Ok(dir.canonicalize()?);
         }
@@ -1663,6 +1672,36 @@ fn path_runtime(bin: &Path, override_dir: Option<std::ffi::OsString>) -> R<std::
     )
 }
 
+/// Neither a missing nor a complete-looking package is a way to photoreal on Linux.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn path_runtime_on_linux_names_the_supported_systems() {
+    let dir = std::env::temp_dir().join(format!("ff-path-linux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in PATH_SCRIPTS
+        .into_iter()
+        .chain(crate::pal::sidecar::PATH_FILES)
+    {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    for selected in [None, Some("".into()), Some(dir.clone().into_os_string())] {
+        let err = path_runtime(&std::env::temp_dir(), selected).unwrap_err();
+        let text = err.to_string();
+        for system in [
+            "Windows with NVIDIA RTX",
+            "Mac with Apple Silicon",
+            "not available on Linux",
+        ] {
+            assert!(text.contains(system), "{text}");
+        }
+        let hint = &err.downcast_ref::<crate::HintError>().unwrap().hint;
+        assert!(hint.contains("--photoreal off"), "{hint}");
+        assert!(!format!("{text}{hint}").contains(".exe"), "{text} {hint}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn explicit_path_runtime_never_falls_back() {
     let bin = std::env::temp_dir();
@@ -1685,7 +1724,7 @@ pub(crate) fn command(args: &[String]) -> R<()> {
             "formframe path --runtime (check runtime files) | formframe shot JOB.json --photoreal on"
         );
         println!(
-            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nStatic or clip-animated GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows RTX or experimental Apple Silicon Metal worker, Python, numpy, OpenCV. See pathtrace/README.md."
+            "formframe path --inspect job.json | formframe path job.json env.hdr NEW_DIR [--width W --height H --spp N --depth D --first I --count N --step K --seed S --guide-cell M] [--sky-search] [--video --fps 24 --ev 1.25 --denoise cuda|metal|cpu|off]\nStatic or clip-animated GLB + camera keys, RGB float EXR. --video also streams film.mp4 (OIDN + AgX + FFmpeg). Requires Windows with NVIDIA RTX or a Mac with Apple Silicon (experimental), plus Python, numpy, OpenCV. Not available on Linux. See pathtrace/README.md."
         );
         return Ok(());
     }
