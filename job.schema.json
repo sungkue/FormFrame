@@ -1601,6 +1601,45 @@
       "title": "Audio amplitude and timed viseme morphs for one actor",
       "type": "object"
     },
+    "drape": {
+      "additionalProperties": false,
+      "description": "Makes this actor a loose sheet: it falls, lies on the other actors, folds, and moves when they move (a sleeper turning over or breathing under a blanket, a towel, a tablecloth). CPU, no extra runtime. Model: an open mesh with an even grid of about 2-3 cm (make-model patch), laid flat above everything it should cover; it drops during settle_s, before frame 0. {} uses the defaults. The solve starts at time 0 whatever start_frame is. Read result.drape.",
+      "properties": {
+        "collide": {
+          "description": "Actors it rests on, by label or index. Default: all others except other drapes. The floor always holds it.",
+          "items": {},
+          "type": "array"
+        },
+        "friction": {
+          "default": 0.6,
+          "description": "Grip on what it touches: 0 slides off, higher is dragged along more.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "settle_s": {
+          "default": 3,
+          "description": "Longest time it falls and comes to rest on the first pose before the shot starts; ends early once still.",
+          "maximum": 20,
+          "minimum": 0,
+          "type": "number"
+        },
+        "stiffness": {
+          "default": 0.3,
+          "description": "Resistance to folding: 0 thin silk, 0.3 blanket, 1 thick quilt with few broad folds.",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "thickness_m": {
+          "default": 0.012,
+          "description": "Distance kept from every surface (m). Small parts under a coarse grid need more.",
+          "maximum": 0.2,
+          "minimum": 0.002,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "edit_event_audio": {
       "additionalProperties": {
         "$ref": "#/$defs/edit_event_sound"
@@ -25986,6 +26025,10 @@
             "standard_infinite"
           ]
         },
+        "drape": {
+          "description": "Per drape: inside_max 0 = nothing came through.",
+          "type": "array"
+        },
         "encoder": {
           "type": "string"
         },
@@ -28249,6 +28292,10 @@
             "obstacle"
           ],
           "type": "string"
+        },
+        "drape": {
+          "$ref": "#/$defs/drape",
+          "title": "Loose blanket, sheet or tablecloth"
         },
         "flight_6dof": {
           "$ref": "#/$defs/flight_6dof",
@@ -31209,7 +31256,7 @@
         },
         "env": {
           "$ref": "#/$defs/sound_env",
-          "description": "Envelope of the inline part main."
+          "description": "Envelope of the inline part main: {a,h,d,s,r}, or keys [[t_s, dB], ..] where 0 is full and -60 silent."
         },
         "follow": {
           "description": "Actor label in the shots' trajectories: the layer's continuous position (space) and its continuous signals speed, distance, radial_speed, height, throttle.",
