@@ -4,6 +4,14 @@ All notable changes to **FormFrame** are documented in this file.
 
 ## [Unreleased] - 2026-12-22
 
+### Fixed — Sound levels, beats and captions
+- `sound`: a layer with `follow` and a `modal` resonator in its chain was silent (presets `scrape` and `bubbles` included). A driven resonator no longer scales with the voice's speed, and a `modal` source without a trigger is struck at the speed the followed actor starts with. **Behavior change:** event-triggered layers with a `modal` effect no longer get louder with `speed_mps` through the resonator; bind `gain_db` to `speed` for that.
+- `sound`: a followed actor has its full speed on the first and last frame of its trajectory (it was halved).
+- `sound` preset `scrape`: 50 dB lower in the chain, so it stays below the limiter from 0.1 to 10 m/s and gets louder with speed up to about 3 m/s (it was flattened from 0.3 m/s on). It is silent at rest. Remove a `gain_db` or `level` that made up for the old level.
+- `sound` presets `engine_combustion` and `electric_hum`: no constant offset (it was up to 0.18 of full scale). The peak is unchanged, so the engine is about 3 dB quieter.
+- `beat-detect`: the beats follow the music in phase and tempo. They drifted by up to half a beat on tracks longer than about a minute. `bpm` and `beat_period_s` are the average over the returned beats.
+- `edit` `text`: an entry is gone on the frame at `end_s`, so the next one can start there. Entries shown together in one position stack in list order instead of covering each other; a stack higher than the frame is an error.
+
 ### Changed — Guide by topic
 - **Behavior change:** `formframe guide` prints a first job, a goal table and the topic list instead of the whole guide. `formframe guide TOPIC` prints one topic and `formframe guide all` the full text.
 - Generator, surface, rain and fog documents are embedded as topics, so they are readable without a checkout. An unknown topic names the closest one.
