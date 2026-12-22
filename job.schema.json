@@ -11581,7 +11581,7 @@
     },
     "op_edit": {
       "additionalProperties": false,
-      "description": "Combine video clips and audio tracks into an edited cutscene; titles and subtitles are drawn by shot ui.",
+      "description": "Combine video clips and audio tracks into an edited cutscene; text adds titles and subtitles.",
       "properties": {
         "async": {
           "description": "Queue on the daemon and reply at once with job_id; poll job-status or job-wait.",
@@ -11895,7 +11895,7 @@
           "type": "string"
         },
         "text": {
-          "description": "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video, later entries on top. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
+          "description": "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video. Entries shown together in one position stack in list order, top to bottom. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -11921,7 +11921,7 @@
                 "type": "array"
               },
               "end_s": {
-                "description": "Output second the card disappears. Default: the end of the edit.",
+                "description": "Output second the card disappears (not shown on that frame, so the next card can start there). Default: the end of the edit.",
                 "type": "number"
               },
               "font": {

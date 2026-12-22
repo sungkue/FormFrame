@@ -278,13 +278,21 @@ struct Graph {
 }
 
 /// One `text` entry drawn as a still: premultiplied colour and coverage (grey) images, its top-left
-/// corner on the output frame and the output seconds it shows.
+/// corner on the output frame and the output seconds it shows (up to, not including, the second).
 struct Card {
     rgb: crate::image::Image,
     alpha: crate::image::Image,
     x: i64,
     y: i64,
+    pos: Position,
     t: (f64, f64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    Bottom,
+    Top,
+    Center,
 }
 
 /// Default card text height: the frame height over this.
@@ -374,24 +382,102 @@ fn card(t: &J, k: usize, w: usize, h: usize, total: f64) -> R<Card> {
     }
     let margin = (h as f64 * 0.06).round() as i64;
     let x = (w as i64 - cw as i64) / 2;
-    let y = match t["position"].s().unwrap_or("bottom") {
-        "bottom" => h as i64 - ch as i64 - margin,
-        "top" => margin,
-        "center" => (h as i64 - ch as i64) / 2,
+    let (pos, y) = match t["position"].s().unwrap_or("bottom") {
+        "bottom" => (Position::Bottom, h as i64 - ch as i64 - margin),
+        "top" => (Position::Top, margin),
+        "center" => (Position::Center, (h as i64 - ch as i64) / 2),
         other => {
             return fail(&format!(
                 "{f}.position: got {other:?}; accepted: bottom, top, center"
             ));
         }
-    }
-    .max(0);
+    };
     Ok(Card {
         rgb,
         alpha,
         x,
-        y,
+        y: y.max(0),
+        pos,
         t: (t0, t1.min(total)),
     })
+}
+
+/// Moves the cards that share a position and some time apart. Cards that start together read in
+/// list order from top to bottom; others take the free place nearest the edge, so a row of
+/// subtitles that overlap a little does not climb. A card shown alone does not move.
+fn stack(cards: &mut [Card], h: usize) -> R<()> {
+    let h = h as i64;
+    let height = |c: &Card| c.rgb.h as i64;
+    let meet = |a: &Card, b: &Card| a.t.0 < b.t.1 && b.t.0 < a.t.1;
+    for pos in [Position::Bottom, Position::Top, Position::Center] {
+        let mut order: Vec<usize> = (0..cards.len()).filter(|&i| cards[i].pos == pos).collect();
+        if pos == Position::Bottom {
+            order.reverse();
+        }
+        // distance of each card's near edge from the edge its position keeps to
+        let mut near = vec![0i64; cards.len()];
+        let mut placed: Vec<usize> = vec![];
+        for &i in &order {
+            let mut others: Vec<usize> = placed
+                .iter()
+                .copied()
+                .filter(|&k| meet(&cards[i], &cards[k]))
+                .collect();
+            others.sort_by_key(|&k| near[k] + height(&cards[k]));
+            for k in others {
+                let far = near[k] + height(&cards[k]);
+                if near[i] < far
+                    && (near[i] + height(&cards[i]) > near[k] || cards[i].t.0 == cards[k].t.0)
+                {
+                    near[i] = far;
+                }
+            }
+            placed.push(i);
+        }
+        if pos == Position::Center {
+            // Centre each run of cards linked by shared time as one block.
+            order.sort_by(|&a, &b| cards[a].t.0.total_cmp(&cards[b].t.0));
+            let mut rest = &order[..];
+            while let Some(&first) = rest.first() {
+                let mut end = cards[first].t.1;
+                let n = rest
+                    .iter()
+                    .take_while(|&&i| {
+                        let linked = i == first || cards[i].t.0 < end;
+                        end = if linked { end.max(cards[i].t.1) } else { end };
+                        linked
+                    })
+                    .count();
+                let (block, tail) = rest.split_at(n);
+                let tall = block
+                    .iter()
+                    .map(|&i| near[i] + height(&cards[i]))
+                    .max()
+                    .unwrap_or(0);
+                for &i in block {
+                    cards[i].y = (h - tall) / 2 + near[i];
+                }
+                rest = tail;
+            }
+        } else {
+            for &i in &order {
+                cards[i].y += if pos == Position::Bottom {
+                    -near[i]
+                } else {
+                    near[i]
+                };
+            }
+        }
+        for &i in &order {
+            let c = &cards[i];
+            if c.y < 0 || near[i] > 0 && c.y + height(c) > h {
+                return fail(&format!(
+                    "text[{i}]: the cards shown with it in the same position leave no room on the {h} px high frame; lower size_px, move one to another position or show fewer at once"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 impl Graph {
     fn build(j: &J, media: &[J], w: usize, h: usize, fps: f64) -> R<Self> {
@@ -797,19 +883,25 @@ impl Graph {
         // text cards: still inputs after the event sounds, overlaid in order
         let first = clips.len() + j["audio_tracks"].list()?.len() + g.sound_files.len();
         for (k, t) in j["text"].list()?.iter().enumerate() {
-            let c = card(t, k, w, h, g.total)?;
+            g.cards.push(card(t, k, w, h, g.total)?);
+        }
+        stack(&mut g.cards, h)?;
+        for (k, c) in g.cards.iter().enumerate() {
             let label = format!("text{k}");
+            // Up to, not including, the end: the next card can start on that frame. Half a
+            // millisecond early, since times are usually frame times rounded to the ms.
+            let mut shown = format!("gte(t,{})", c.t.0 - 0.0005);
+            if c.t.1 < g.total {
+                shown.push_str(&format!("*lt(t,{})", c.t.1 - 0.0005));
+            }
             g.filters.push(format!(
-                "[{}][{}:v]overlay=x={}:y={}:format=yuv444:enable='between(t,{},{})'[{label}]",
+                "[{}][{}:v]overlay=x={}:y={}:format=yuv444:enable='{shown}'[{label}]",
                 g.video,
                 first + k,
                 c.x,
                 c.y,
-                c.t.0,
-                c.t.1
             ));
             g.video = label;
-            g.cards.push(c);
         }
         Ok(g)
     }
@@ -1367,6 +1459,141 @@ mod tests {
         assert!(before < 20, "no text before start_s: {before}");
         assert!(on > 150, "white text in the lower third: {before} -> {on}");
         Ok(())
+    }
+    /// The decoded grey frames (320x180) of a 2 s grey edit with these `text` entries.
+    fn text_frames(name: &str, fps: f64, text: &str) -> R<Vec<Vec<u8>>> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "formframe-edit-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let out = dir.join("out.mp4");
+        let run = || -> R<Vec<Vec<u8>>> {
+            let mut job = parse(
+                format!(
+                    r#"{{"op":"edit","clips":[{{"color":[128,128,128],"duration_s":2}}],"width":320,"height":180,"fps":{fps},"text":{text}}}"#
+                )
+                .as_bytes(),
+            )?;
+            job["output"] = st(out.to_str().ok_or("invalid path")?);
+            execute(&job)?;
+            let r = child_output(
+                Command::new(crate::media::ffmpeg())
+                    .args(["-nostdin", "-v", "error", "-i"])
+                    .arg(&out)
+                    .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]),
+            )?;
+            if !r.status.success() {
+                return fail(&String::from_utf8_lossy(&r.stderr));
+            }
+            Ok(r.stdout
+                .chunks_exact(320 * 180)
+                .map(<[u8]>::to_vec)
+                .collect())
+        };
+        let frames = run();
+        let _ = std::fs::remove_dir_all(&dir);
+        frames
+    }
+    /// Width per row of what is darker than the grey clip: a card's box, its light text included.
+    fn dark(frame: &[u8]) -> Vec<usize> {
+        frame
+            .chunks_exact(320)
+            .map(|row| {
+                let hit = |&v: &u8| v < 100;
+                let ends = row.iter().position(hit).zip(row.iter().rposition(hit));
+                ends.map_or(0, |(a, b)| b - a + 1)
+            })
+            .collect()
+    }
+    #[test]
+    fn a_card_is_gone_on_the_frame_the_next_one_starts() -> R<()> {
+        for fps in [10., 24., 29.97, 30.] {
+            let frames = text_frames(
+                "next",
+                fps,
+                r#"[{"text":"HHHHHHHHHH","end_s":1},{"text":"I","start_s":1}]"#,
+            )?;
+            // first frame at or after 1 s
+            let at = (fps - 1e-6).ceil() as usize;
+            let width = |k: usize| dark(&frames[k]).into_iter().max().unwrap();
+            assert!(width(at - 1) > 60, "{fps} fps: the long line until 1 s");
+            assert!(
+                (1..30).contains(&width(at)),
+                "{fps} fps: only the short line from 1 s, got {} px",
+                width(at)
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn cards_shown_together_stack_in_list_order() -> R<()> {
+        for pos in ["bottom", "top", "center"] {
+            let one = text_frames(
+                "one",
+                10.,
+                &format!(r#"[{{"text":"HH","position":"{pos}"}}]"#),
+            )?;
+            let two = text_frames(
+                "two",
+                10.,
+                &format!(
+                    r#"[{{"text":"HHHHHHHHHH","position":"{pos}","start_s":0.5,"end_s":1.5}},{{"text":"HH","position":"{pos}"}}]"#
+                ),
+            )?;
+            // rows of a frame that are part of a wide or a narrow box, as (first, last)
+            let rows = |f: &[u8], wide: bool| {
+                let d = dark(f);
+                let hit = |&y: &usize| {
+                    if wide {
+                        d[y] > 60
+                    } else {
+                        (15..=60).contains(&d[y])
+                    }
+                };
+                (0..180).find(hit).zip((0..180).rfind(hit))
+            };
+            let (w, n) = (rows(&two[10], true), rows(&two[10], false));
+            let (Some(w), Some(n)) = (w, n) else {
+                panic!("{pos}: one card covers the other: {w:?} {n:?}");
+            };
+            assert!(w.1 < n.0, "{pos}: the first entry is above: {w:?} {n:?}");
+            let single = rows(&one[10], false).unwrap();
+            let edge = match pos {
+                "bottom" => (single.1, n.1),
+                "top" => (single.0, w.0),
+                _ => (single.0 + single.1, w.0 + n.1),
+            };
+            assert!(
+                edge.0.abs_diff(edge.1) <= 2,
+                "{pos}: the stack stays at its position: {single:?} {w:?} {n:?}"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_line_of_subtitles_that_overlap_a_little_does_not_climb() -> R<()> {
+        // Each line ends 0.1 s into the next one: the third is back at the bottom.
+        let f = text_frames(
+            "chain",
+            10.,
+            r#"[{"text":"HH","end_s":0.6},{"text":"HH","start_s":0.5,"end_s":1.1},{"text":"HH","start_s":1,"end_s":1.6},{"text":"HH","start_s":1.5}]"#,
+        )?;
+        let top = |k: usize| dark(&f[k]).iter().position(|&n| n > 15).unwrap();
+        assert!(top(3).abs_diff(top(13)) <= 1, "{} {}", top(3), top(13));
+        assert!(top(8).abs_diff(top(18)) <= 1, "{} {}", top(8), top(18));
+        Ok(())
+    }
+    #[test]
+    fn a_stack_that_leaves_the_frame_names_its_entry() {
+        let line = r#"{"text":"HH","size_px":60}"#;
+        let e = text_frames("tall", 10., &format!("[{line},{line}]"))
+            .map(|f| f.len())
+            .unwrap_err();
+        assert!(e.to_string().contains("text[0]"), "{e}");
     }
     #[test]
     fn a_clip_has_one_picture_and_a_still_has_a_length() -> R<()> {

@@ -10,12 +10,12 @@ use super::{AddlProps, ConstVal, FieldSpec, RefGroup, SchemaSpec, TypeSpec};
 
 pub const OP_EDIT_REF_GROUP: RefGroup = RefGroup::C;
 pub const OP_EDIT_REF_DESC: &str = "**Multi-shot cutscene editor**: stitch MP4 clips with `xfade` transitions and mix multi-track BGM/SFX audio";
-pub const OP_EDIT_REF_KEYS: &str = "`clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec`";
+pub const OP_EDIT_REF_KEYS: &str = "`clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `text`, `width`, `height`, `fps`, `codec`";
 pub const OP_EDIT_AGENTS_GOAL: &str = "편집";
 pub const OP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
     ty: TypeSpec::One("object"),
     description: Some(
-        "Combine video clips and audio tracks into an edited cutscene; titles and subtitles are drawn by shot ui.",
+        "Combine video clips and audio tracks into an edited cutscene; text adds titles and subtitles.",
     ),
     required: &["op", "clips", "output"],
     properties: &[
@@ -548,7 +548,7 @@ pub const OP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                 ty: TypeSpec::One("array"),
                 title: Some("Text cards over the edited video"),
                 description: Some(
-                    "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video, later entries on top. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
+                    "One line of text per entry, drawn with the shot ui text path (installed fonts; Linux reads TrueType fonts from the usual font folders) and overlaid on the edited video. Entries shown together in one position stack in list order, top to bottom. result.text_cards counts them; a character the font lacks is listed in adjusted (glyphs_missing_in_font).",
                 ),
                 items: Some(&SchemaSpec {
                     ty: TypeSpec::One("object"),
@@ -597,7 +597,7 @@ pub const OP_EDIT_SCHEMA: SchemaSpec = SchemaSpec {
                             schema: SchemaSpec {
                                 ty: TypeSpec::One("number"),
                                 description: Some(
-                                    "Output second the card disappears. Default: the end of the edit.",
+                                    "Output second the card disappears (not shown on that frame, so the next card can start there). Default: the end of the edit.",
                                 ),
                                 ..SchemaSpec::EMPTY
                             },
