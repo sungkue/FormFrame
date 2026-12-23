@@ -1648,3 +1648,28 @@ fn job_materials_reach_script_parts_and_unused_names_are_errors() {
     let bad_key = format!("{:?}", submit_err(&job(r#"{"lamp":{"nonsense":5}}"#)));
     assert!(bad_key.contains("nonsense"), "{bad_key}");
 }
+
+#[test]
+fn a_job_can_change_only_the_grain_scale_of_a_script_material() {
+    let tmp = TempDir::new("mm_script_grain");
+    let build = |file: &str, mat: &str, materials: &str| {
+        let out = tmp.path().join(file);
+        let job = format!(
+            r#"{{"op":"make-model","script":"a = box(1,1,1) | mat(\"m\",{mat})","materials":{materials},"output":{}}}"#,
+            json_quote(&out.to_string_lossy())
+        );
+        (job, out)
+    };
+    let glb = |file: &str, mat: &str, materials: &str| {
+        let (job, out) = build(file, mat, materials);
+        submit_ok(&job);
+        fs::read(out).unwrap()
+    };
+    let wood = "grain=\\\"wood\\\"";
+    let scaled = glb("a.glb", wood, r#"{"m":{"grain_scale":5}}"#);
+    assert_ne!(scaled, glb("b.glb", wood, "{}"));
+    assert_eq!(scaled, glb("c.glb", &format!("{wood},grain_scale=5"), "{}"));
+    let (job, _) = build("d.glb", "roughness=.5", r#"{"m":{"grain_scale":5}}"#);
+    let error = format!("{:?}", submit_err(&job));
+    assert!(error.contains("this material has no grain"), "{error}");
+}

@@ -233,6 +233,14 @@ pub fn override_materials(
         }
         if given(&["grain"]) {
             old.grain = new.grain;
+        } else if given(&["grain_scale"]) {
+            let Some((_, scale)) = &mut old.grain else {
+                return fail_hint(
+                    format!("materials.{name}.grain_scale: this material has no grain"),
+                    "Add \"grain\": \"cloth\", \"leather\", \"hammered\", \"brushed\", or \"wood\".",
+                );
+            };
+            *scale = def["grain_scale"].f()?;
         }
     }
     Ok(())
