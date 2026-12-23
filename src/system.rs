@@ -187,6 +187,23 @@ pub fn init(threads: usize, pin: bool, cpu_pct: Option<usize>, mem_mb: Option<us
     Ok(())
 }
 
+/// Only the memory budget of [`init`], for `ff-path`: `FORMFRAME_MEM_MB`, or the daemon's default.
+pub fn init_memory() -> R<()> {
+    let mem_mb = match std::env::var("FORMFRAME_MEM_MB") {
+        Ok(v) => Some(
+            v.trim()
+                .parse()
+                .ok()
+                .filter(|mb| (256..=usize::MAX >> 20).contains(mb))
+                .ok_or("FORMFRAME_MEM_MB must be an integer of at least 256")?,
+        ),
+        Err(_) => None,
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
+    Ok(())
+}
+
 /// One meter's `adjusted` rows, shared with the helper threads `worker_context` starts.
 type Adjusted = Arc<Mutex<Vec<J>>>;
 

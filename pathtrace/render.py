@@ -4,6 +4,8 @@ metal=sys.platform=="darwin"
 start=time.perf_counter()
 import contextlib,argparse,json,os,re,subprocess,tempfile
 from pathlib import Path
+# OpenBLAS reserves about 40 MB for each thread on import. Nothing here needs large matrix products.
+os.environ.setdefault('OPENBLAS_NUM_THREADS','4')
 import numpy as np
 from prepare import setup,auto_keys,scene_bounds,outdoor_air
 from exr import write
@@ -62,10 +64,13 @@ def run():
   base=args.job.parent
   hdr=base/'env.hdr'
   core_sky='atmosphere' in job
+  haze=None
   args.environment=hdr if hdr.exists() and not core_sky else None
   if core_sky:
    atmosphere=job.pop('atmosphere')
    if not isinstance(atmosphere,dict):a.error('atmosphere must be an object')
+   haze=atmosphere.get('haze_density')
+   if haze is not None and (type(haze) not in (float,int) or not np.isfinite(haze) or haze<0):a.error('atmosphere.haze_density must be a finite number of at least 0')
   if job.get('renderer')=='gpu':del job['renderer']
   if 'look_preset' in job:
    args.gpu_look_skipped=job.pop('look_preset')
@@ -155,7 +160,8 @@ def run():
     job['camera']=auto_camera(tmp/'scene',bounds,args.width,args.height,args.night)
    keys=job['camera_keys']=auto_keys(dict(job,width=args.width,height=args.height),tmp/'scene',args.first,args.count,bounds)
    if frame_automatically:args.auto_camera=keys[0]
-   args.medium=outdoor_air(bounds,keys)
+   # A medium on the command line wins, then the job's haze_density, then clear air for the set's size.
+   args.medium=args.medium or outdoor_air(bounds,keys,haze)
    if args.medium:env['FORMFRAME_PT_HAZE']='1'
    if core_sky:
     sky_job=dict(atmosphere=atmosphere,camera=keys[0],lighting=lighting,frame=args.first,fps=args.fps,width=args.width)
@@ -276,5 +282,9 @@ def run():
  return 0
 if __name__=='__main__':
  try:raise SystemExit(run())
- except subprocess.CalledProcessError as e:raise SystemExit(e.returncode)
+ except subprocess.CalledProcessError as e:
+  if e.stderr:print(e.stderr.rstrip(),file=sys.stderr)
+  # Status 2 is a rejected input, as in argparse. The caller must not blame the installation.
+  exporter=isinstance(e.cmd,(list,tuple)) and Path(e.cmd[0]).stem=='ff-path'
+  raise SystemExit(2 if exporter and e.returncode==1 else e.returncode)
  except (ValueError,KeyError,TypeError,OSError,RuntimeError) as e:raise SystemExit(f'path: {e}')

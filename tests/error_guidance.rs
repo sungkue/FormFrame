@@ -394,3 +394,48 @@ fn a_dry_run_refuses_what_the_run_refuses() {
         );
     }
 }
+
+#[test]
+fn photoreal_only_input_is_named_and_described() {
+    let run = |args: &[&str]| {
+        let out = run_cli(args, None, None);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let text = run(&["shot", "a.json", "--photoreal", "on", "--gloss", "1"]);
+    assert!(text.contains("--gloss") && text.contains("--spp"), "{text}");
+
+    let fields = "camera,path_materials,path_materials.emission";
+    for mode in ["--compact", "--full"] {
+        let text = run(&[
+            "tool", "describe", "--op", "shot", "--fields", fields, mode, "--json",
+        ]);
+        assert!(
+            text.contains("--photoreal on") && !text.contains("\"error\""),
+            "{text}"
+        );
+    }
+    let text = run(&["tool", "search", "path_materials", "--json"]);
+    assert!(text.contains("\"path\":\"path_materials\""), "{text}");
+    let text =
+        submit(r#"{"op":"shot","model":"a.glb","path_materials":[],"output":"a.png","frame":0}"#);
+    assert!(text.contains("--photoreal on"), "{text}");
+}
+
+#[test]
+fn a_reader_that_closes_the_pipe_does_not_fail_the_command() {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_formframe"))
+        .args(["schema"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}

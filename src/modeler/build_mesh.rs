@@ -1051,6 +1051,7 @@ fn tube(path: &[V], r_start: f64, r_end: f64, segs: usize, cap: bool) -> R<RawMe
 
 /// Profile `[r, y]` revolved around +Y. Endpoints on the axis become poles, endpoints off the
 /// axis get flat axis caps, and a partial sweep gets the profile polygon as its two side caps.
+/// A profile whose last point repeats its first is a closed wall section: it keeps its hole.
 fn revolve(profile: &[[f64; 2]], segs: usize, angle_deg: f64) -> R<RawMesh> {
     let mut prof: Vec<[f64; 2]> = Vec::with_capacity(profile.len());
     for p in profile {
@@ -1076,6 +1077,8 @@ fn revolve(profile: &[[f64; 2]], segs: usize, angle_deg: f64) -> R<RawMesh> {
     let full = angle_deg >= 360.0 - 1e-9;
     let ang = angle_deg.min(360.0).to_radians();
     let m = segs.max(3);
+    // A closed section that touches the axis has no hole. It keeps the poles and caps.
+    let wall = prof.len() > 3 && prof.first() == prof.last() && prof.iter().all(|p| p[0] > 0.0);
     let first_pole = prof[0][0] == 0.0;
     let last_pole = prof[prof.len() - 1][0] == 0.0;
     let ring_range = usize::from(first_pole)..prof.len() - usize::from(last_pole);
@@ -1089,7 +1092,7 @@ fn revolve(profile: &[[f64; 2]], segs: usize, angle_deg: f64) -> R<RawMesh> {
         .map(|i| circle(prof[i][0], prof[i][1], m, ang, full))
         .collect();
     let v: Vec<f64> = ring_range.clone().map(|i| arc[i] / total).collect();
-    let axis_caps = [!first_pole, !last_pole];
+    let axis_caps = [!first_pole && !wall, !last_pole && !wall];
     let n_caps = axis_caps.iter().filter(|&&c| c).count() + if full { 0 } else { 2 };
     let (body, cells) = atlas(1, n_caps);
     let mut mb = Mb::default();
@@ -1131,11 +1134,15 @@ fn revolve(profile: &[[f64; 2]], segs: usize, angle_deg: f64) -> R<RawMesh> {
         for (th, sign) in [(0.0, -1.0), (ang, 1.0)] {
             let dir = V(th.cos(), 0.0, th.sin());
             let mut loop3: Vec<V> = Vec::new();
-            if !first_pole {
+            if axis_caps[0] {
                 loop3.push(V(0.0, prof[0][1], 0.0));
             }
-            loop3.extend(prof.iter().map(|p| dir * p[0] + V::Y * p[1]));
-            if !last_pole {
+            loop3.extend(
+                prof.iter()
+                    .skip(usize::from(wall))
+                    .map(|p| dir * p[0] + V::Y * p[1]),
+            );
+            if axis_caps[1] {
                 loop3.push(V(0.0, y_end(false), 0.0));
             }
             let n = V(-th.sin(), 0.0, th.cos()) * sign;

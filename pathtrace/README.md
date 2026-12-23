@@ -6,7 +6,7 @@ Scene path integrator with Rust GLB ingestion (static or per-frame clip evaluati
 
 ## Core landscapes on Windows RTX
 
-Run the same shot through `formframe shot scene.json --photoreal on --dry-run` and then omit `--dry-run`. Choose a fresh output or omit it. `--inspect` checks the raw geometry input. Use the dry run for the full shot.
+Run the same shot through `formframe shot scene.json --photoreal on --dry-run` and then omit `--dry-run`. Choose a fresh output or omit it. Add `--spp`, `--depth`, `--seed`, `--denoise`, `--glass` or `--ior` to the same command. `--inspect` lists materials and unsupported fields. Use the dry run for the full shot.
 
 ```json
 {
@@ -21,9 +21,9 @@ Run the same shot through `formframe shot scene.json --photoreal on --dry-run` a
 }
 ```
 
-Paths are relative to the job. Use actual opaque meshes for branches, leaves and blades. Each group stores the original model once and shares it across placements. Supply multiple models for different shapes. Explicit transforms use world coordinates, scatter can follow the ground. Group tint is averaged. Animated wind, alpha cards, emissive instances and Metal instancing are unsupported.
+Paths are relative to the job. Use actual opaque meshes for branches, leaves and blades. Each group stores the original model once and shares it across placements. Supply multiple models for different shapes. Explicit transforms use world coordinates, scatter can follow the ground. Group tint is averaged. Animated wind, alpha cards, emissive instances and Metal instancing are unsupported. `wind_sway`, `cast_shadows: false` and `crown_shadow` have no effect and are listed in `warnings`.
 
-The exporter bakes terrain color and roughness. The worker traces the terrain and plant shadows. Explicit atmosphere takes precedence over an adjacent env.hdr and supplies the environment for illumination and reflections. The sky stays fixed at the first camera and frame. Cloud shadows use one average sun attenuation across the scene. Path uses its own air and exposure. The GPU look preset is skipped. Deploy ff-path, worker and device.ptx together for FFT2. Use FFT1 for legacy static scenes.
+The exporter bakes terrain color and roughness. The worker traces the terrain and plant shadows. Explicit atmosphere takes precedence over an adjacent env.hdr and supplies the environment for illumination and reflections. A sun below the horizon darkens the sky into night by -18 degrees. The sky stays fixed at the first camera and frame. Cloud shadows use one average sun attenuation across the scene. Path uses its own exposure. Its air follows the size of the set. Set `atmosphere.haze_density` (extinction per metre, 0 for none) to choose it. The GPU look preset is skipped. Deploy ff-path, worker and device.ptx together for FFT2. Use FFT1 for legacy static scenes.
 
 ### Repeated trees on OptiX
 
@@ -53,7 +53,8 @@ The last command reports the image or movie path. Read settings in timelog.json.
 - **Lighting.** The default is daylight outdoors or studio lighting. An adjacent
   env.hdr supplies the environment. At night, name emitting surfaces e.g.
   `warm_light`, `fluor_light`, `streetlight`, `lit_window`, `signal_red`,
-  `backlight` or `LED`. Use separate housing materials. An explicit glTF
+  `backlight`, `headlamp`, `tail_lamp` or `LED`. Turn signals named
+  `indicator_amber` stay off. Use separate housing materials. An explicit glTF
   emissive factor including zero is respected.
 - **Materials.** Names such as `oak`, `wet_concrete`, `brushed_steel`,
   `ceramic` and `rubber` fill missing PBR values. Textures, authored factors

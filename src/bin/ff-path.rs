@@ -4,12 +4,17 @@ fn main() {
     if a.len() == 4 && a[1] == "--sky" {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         if let Err(e) = formframe::system::init(threads, false, None, None)
+            .and_then(|_| formframe::system::init_memory())
             .and_then(|_| formframe::pt_sky::bake(Path::new(&a[2]), Path::new(&a[3])))
         {
             eprintln!("{e}");
             std::process::exit(1);
         }
         return;
+    }
+    if let Err(e) = formframe::system::init_memory() {
+        eprintln!("path: {e}");
+        std::process::exit(1);
     }
     if a.len() == 7 && a[1] == "--dof" {
         let parse_usize = |s: &std::ffi::OsStr| s.to_str().and_then(|v| v.parse::<usize>().ok());

@@ -168,6 +168,76 @@ pub fn resolve_materials(
     Ok(out)
 }
 
+/// Applies the job's `materials` to the materials a script already made. A key changes only what it
+/// names, so a role or grain from `mat()` stays. A name no part uses is an error, not a silent skip.
+pub fn override_materials(
+    materials_j: &J,
+    made: &mut BTreeMap<String, ResolvedMaterial>,
+    used: &BTreeSet<&str>,
+) -> R<()> {
+    if *materials_j == J::Null {
+        return Ok(());
+    }
+    // A row may name only what it changes, so the colour a definition must have is filled in here.
+    let mut defs = materials_j.clone();
+    if let J::Obj(rows) = &mut defs {
+        for row in rows.values_mut() {
+            if let J::Obj(keys) = row
+                && ["look", "srgb", "color"]
+                    .iter()
+                    .all(|k| !keys.contains_key(*k))
+            {
+                keys.insert("look".into(), crate::st("cloth"));
+            }
+        }
+    }
+    for (name, new) in resolve_materials(&defs, &BTreeSet::new())? {
+        let Some(old) = made.get_mut(&name).filter(|_| used.contains(name.as_str())) else {
+            return fail_hint(
+                format!("materials.{name}: the model has no material of this name"),
+                format!(
+                    "{}Material names: {}.",
+                    did_you_mean(&name, used.iter().copied()),
+                    used.iter().copied().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        };
+        let def = &materials_j[name.as_str()];
+        let given = |keys: &[&str]| keys.iter().any(|k| def[*k] != J::Null);
+        let look = matches!(def, J::Str(_)) || given(&["look"]);
+        if look {
+            old.look = new.look;
+            old.shot_preset = new.shot_preset;
+        }
+        if look || given(&["srgb", "color"]) {
+            (old.srgb, old.srgb_hex) = (new.srgb, new.srgb_hex);
+            old.linear_rgba[..3].copy_from_slice(&new.linear_rgba[..3]);
+        }
+        if given(&["alpha"]) {
+            old.linear_rgba[3] = new.linear_rgba[3];
+        }
+        if look || given(&["metallic", "metal"]) {
+            old.metallic = new.metallic;
+        }
+        if look || given(&["roughness", "rough"]) {
+            old.roughness = new.roughness;
+        }
+        if look || given(&["wear"]) {
+            old.wear = new.wear;
+        }
+        if given(&["double_sided"]) {
+            old.double_sided = new.double_sided;
+        }
+        if given(&["emissive", "emissive_srgb"]) {
+            old.emissive_linear = new.emissive_linear;
+        }
+        if given(&["grain"]) {
+            old.grain = new.grain;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_def(name: &str, def: &J) -> R<ResolvedMaterial> {
     let ctx = format!("materials.{name}");
     let empty = BTreeMap::new();

@@ -1199,6 +1199,7 @@ pub(crate) struct GpuMapDesc {
     pub uv: usize,
 }
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct GpuPaintDesc {
     pub timber: bool,
     pub factor: [f64; 4],
@@ -1849,14 +1850,28 @@ impl Materials {
             })
         }
         drop(rest_pose);
-        for (id, bytes) in sources {
+        let image_count = sources.len();
+        for (loaded, (id, bytes)) in sources.into_iter().enumerate() {
             crate::system::check_canceled()?;
             let available = remaining.saturating_sub(bytes_used + baked_bytes);
             let tex = if let Some(tex) = decoded.get(&id) {
                 crate::img_decode::check_working_bytes(tex.w, tex.h, tex.rgba.len(), available)?;
                 tex.clone()
             } else {
-                std::sync::Arc::new(Texture::decode(bytes, limit, available, true)?)
+                // `available` is what earlier images left over. Say so: one image is seldom too big.
+                let tex = Texture::decode(bytes, limit, available, true).map_err(|e| {
+                    if available >= bytes_used {
+                        return e;
+                    }
+                    let mb = |n: usize| n.div_ceil(1 << 20);
+                    format!(
+                        "{e}. Textures of this model: {loaded} of {image_count} loaded, {} of the {} MiB budget used. Raise FORMFRAME_MEM_MB or split the model",
+                        mb(bytes_used + baked_bytes),
+                        mb(remaining)
+                    )
+                    .into()
+                })?;
+                std::sync::Arc::new(tex)
             };
             bytes_used += tex.rgba.len();
             images.insert(id, tex);

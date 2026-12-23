@@ -305,8 +305,8 @@ pub(super) fn attach(
         pbr["baseColorTexture"] = obj([("index", num(ids[0]))]);
         pbr["metallicRoughnessTexture"] = obj([("index", num(ids[2]))]);
         let [a, b, c, d] = m.linear_rgba;
-        let tint = |v: f64| (v / 0.43).clamp(0.01, 1.);
-        pbr["baseColorFactor"] = nums([tint(a), tint(b), tint(c), d]);
+        let [a, b, c] = tint([a, b, c]);
+        pbr["baseColorFactor"] = nums([a, b, c, d]);
         pbr["roughnessFactor"] = J::Num((m.roughness / set.rough).clamp(0., 1.));
         if r != "metal" {
             pbr["metallicFactor"] = J::Num(0.);
@@ -378,6 +378,21 @@ pub(super) fn attach(
     ]);
     Ok((tiled, report))
 }
+/// Colour factor over a photo texture of mean 0.43. A factor cannot exceed 1, so a brighter colour
+/// is dimmed as a whole: clipping each channel alone would turn cream and pink into the same grey.
+fn tint(linear: [f64; 3]) -> [f64; 3] {
+    let peak = linear.iter().fold(0.43, |m, v| v.max(m));
+    linear.map(|v| (v / peak).clamp(0.01, 1.))
+}
+
+#[test]
+fn bright_tints_keep_their_hue() {
+    assert_eq!(tint([1.; 3]), [1.; 3]);
+    assert_eq!(tint([0.215, 0.043, 0.]), [0.5, 0.043 / 0.43, 0.01]);
+    let [r, g, b] = tint([0.578, 0.352, 0.117]);
+    assert!(r == 1. && (g - 0.352 / 0.578).abs() < 1e-9 && (b - 0.117 / 0.578).abs() < 1e-9);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

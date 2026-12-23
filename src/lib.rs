@@ -1,3 +1,41 @@
+/// `println!` for every module below. A reader that has seen enough (`head`, `Select-Object -First`)
+/// closes the pipe. The job is done by then, so that must not panic.
+#[cfg(not(test))]
+macro_rules! println {
+    ($($part:tt)*) => { $crate::write_stdout(format_args!("{}\n", format_args!($($part)*))) };
+}
+#[cfg(not(test))]
+macro_rules! print {
+    ($($part:tt)*) => { $crate::write_stdout(format_args!($($part)*)) };
+}
+
+#[doc(hidden)]
+pub fn write_stdout(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    accept_write(std::io::stdout().lock().write_fmt(text));
+}
+
+fn accept_write(result: std::io::Result<()>) {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            panic!("failed printing to stdout: {e}")
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn only_a_closed_pipe_is_a_quiet_end_of_output() {
+    use std::io::{Error, ErrorKind};
+    accept_write(Err(ErrorKind::BrokenPipe.into()));
+    #[cfg(windows)]
+    for code in [109, 232] {
+        accept_write(Err(Error::from_raw_os_error(code)));
+    }
+    let full = || accept_write(Err(Error::from(ErrorKind::StorageFull)));
+    assert!(std::panic::catch_unwind(full).is_err());
+}
+
 mod acting;
 mod anim_layers;
 mod assemble;
