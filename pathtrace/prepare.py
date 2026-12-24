@@ -80,19 +80,21 @@ def scene_bounds(scene):
  if not np.any(hi>lo):lo,hi=points.min(0).astype(float),points.max(0).astype(float)
  return lo,hi
 
-def outdoor_air(bounds,keys):
+def outdoor_air(bounds,keys,haze=None):
+ # haze: atmosphere.haze_density, extinction per metre as in the normal renderer. It also applies to
+ # small sets, and 0 turns the air off.
  lo,hi=bounds
  width,height,depth=hi-lo
  span=max(width,depth)
  # glTF metres. Broad, landscape-scale sets only. Keep studio assets clear.
- if span<12 or span<2*height:return None
+ if haze==0 or (haze is None and (span<12 or span<2*height)):return None
  eyes=np.asarray([k['pos'] for k in keys])
  pad=np.array([span,span*.02,span])
  bottom=np.minimum(lo,eyes.min(0))-pad
  top=np.maximum(hi,eyes.max(0))+pad
  top[1]=max(top[1],bottom[1]+span*.35)
  # Clear air: scale meteorological visibility with scene size, cap near extinction.
- extinction=-np.log(.02)/max(1000.,40*span)
+ extinction=-np.log(.02)/max(1000.,40*span) if haze is None else haze
  return [float(extinction),.91,.94,.98,*bottom.tolist(),*top.tolist()]
 
 def _visibility(xyz,faces):

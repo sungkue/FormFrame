@@ -1664,6 +1664,11 @@ fn field_at<'a>(schema: &'a J, defs: &'a J, op: &str, path: &str) -> R<&'a J> {
     let mut walked = String::new();
     for seg in path.split('.') {
         let n = deref(node, defs);
+        if walked.is_empty() && op == "shot" && seg == "path_materials" {
+            node = crate::pt_export::path_materials_schema();
+            walked.push_str("path_materials.");
+            continue;
+        }
         // Most paths use a direct lookup; arrays and alternatives share the search traversal.
         let next = match &n["properties"] {
             J::Obj(props) => props.get(seg),
@@ -2069,6 +2074,31 @@ pub fn search(words: &[String], only_op: Option<&str>, limit: usize) -> R<J> {
             ("query", arr(input.split_whitespace().map(st))),
             ("ops", arr(std::iter::once(shot).take(limit))),
             ("fields", arr([])),
+            ("total", num(1)),
+        ]));
+    }
+    if only_op.is_none_or(|op| op == "shot")
+        && matches!(
+            norm(&input).trim(),
+            "path materials" | "path material" | "실사 재질" | "실사화 재질"
+        )
+    {
+        let row = obj([
+            ("ops", arr([st("shot")])),
+            ("path", st("path_materials")),
+            (
+                "line",
+                crate::pt_export::path_materials_schema()["description"].clone(),
+            ),
+        ]);
+        return Ok(obj([
+            ("query", arr(input.split_whitespace().map(st))),
+            ("ops", arr([])),
+            ("fields", arr(std::iter::once(row).take(limit))),
+            (
+                "more",
+                st("formframe tool describe --op shot --fields path_materials"),
+            ),
             ("total", num(1)),
         ]));
     }

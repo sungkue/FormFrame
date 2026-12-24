@@ -1012,6 +1012,8 @@ impl Model {
         })
     }
 }
+/// Position and normal offsets of one morph target, and its weight.
+type ActiveTarget<'a> = (&'a (Vec<V>, Vec<V>), f64);
 impl Mesh {
     pub fn winding(&self, world: &World) -> f64 {
         if self.binds.is_empty() {
@@ -1045,17 +1047,22 @@ impl Mesh {
     pub fn oriented_tri(&self, world: &World, tri: [usize; 3]) -> [usize; 3] {
         M::orient_tri(self.winding(world), tri)
     }
-    fn morphed(&self, w: &World, i: usize, normal: bool) -> V {
+    /// The morph targets this pose moves. Most frames of a cloth clip use a few of hundreds.
+    fn active_targets(&self, w: &World) -> Vec<ActiveTarget<'_>> {
+        let weights = w.morph.get(&self.node).unwrap_or(&self.defaults);
+        self.targets
+            .iter()
+            .zip(weights.iter().copied())
+            .filter(|(_, weight)| *weight != 0.)
+            .collect()
+    }
+    fn morphed(&self, active: &[ActiveTarget<'_>], i: usize, normal: bool) -> V {
         let mut v = if normal {
             self.normals[i]
         } else {
             self.verts[i]
         };
-        for ((pos, n), &weight) in self
-            .targets
-            .iter()
-            .zip(w.morph.get(&self.node).unwrap_or(&self.defaults))
-        {
+        for &((pos, n), weight) in active {
             if let Some(d) = if normal { n.get(i) } else { pos.get(i) } {
                 v = v + *d * weight
             }
@@ -1064,12 +1071,13 @@ impl Mesh {
     }
 
     pub fn skin_normals(&self, w: &World) -> Vec<V> {
+        let active = self.active_targets(w);
         if self.binds.is_empty() {
             return self
                 .normals
                 .iter()
                 .enumerate()
-                .map(|(i, _)| w[self.node].normal(self.morphed(w, i, true)))
+                .map(|(i, _)| w[self.node].normal(self.morphed(&active, i, true)))
                 .collect();
         }
         let palette: Vec<_> = self.binds.iter().map(|(i, b)| w[*i].mul(*b)).collect();
@@ -1078,7 +1086,7 @@ impl Mesh {
             .zip(&self.weights)
             .enumerate()
             .map(|(i, (_, weights))| {
-                let n = self.morphed(w, i, true);
+                let n = self.morphed(&active, i, true);
                 if weights.is_empty() {
                     w[self.node].normal(n)
                 } else {
@@ -1099,6 +1107,7 @@ impl Mesh {
     pub fn skin_into(&self, w: &World, out: &mut Vec<V>) {
         out.clear();
         out.reserve(self.verts.len());
+        let active = self.active_targets(w);
         if self.binds.is_empty() || self.weights.is_empty() {
             let xf = w[self.node];
             if self.targets.is_empty() {
@@ -1107,7 +1116,7 @@ impl Mesh {
                 }
             } else {
                 for i in 0..self.verts.len() {
-                    out.push(xf.pt(self.morphed(w, i, false)));
+                    out.push(xf.pt(self.morphed(&active, i, false)));
                 }
             }
             return;
@@ -1118,7 +1127,7 @@ impl Mesh {
             let v = if self.targets.is_empty() {
                 self.verts[i]
             } else {
-                self.morphed(w, i, false)
+                self.morphed(&active, i, false)
             };
             let ws = self.weights.get(i).map(Vec::as_slice).unwrap_or_default();
             if ws.is_empty() {
@@ -1143,10 +1152,11 @@ impl Mesh {
         self.skin_indices(w, (0..self.verts.len()).step_by(stride))
     }
     pub(crate) fn skin_indices(&self, w: &World, indices: impl Iterator<Item = usize>) -> Vec<V> {
+        let active = self.active_targets(w);
         let palette: Vec<_> = self.binds.iter().map(|(i, b)| w[*i].mul(*b)).collect();
         indices
             .map(|i| {
-                let v = self.morphed(w, i, false);
+                let v = self.morphed(&active, i, false);
                 let ws = self.weights.get(i).map(Vec::as_slice).unwrap_or_default();
                 if palette.is_empty() || ws.is_empty() {
                     return w[self.node].pt(v);

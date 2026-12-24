@@ -370,6 +370,16 @@ fn dry_summary_reduces_the_preview_and_keeps_warnings() -> R<()> {
 
 const PHOTO_HELP: &str = "  Photoreal request: formframe shot JOB.json --photoreal on (off = normal). GLB (static or clip-animated) + camera motion, installed RTX or experimental Apple Silicon Metal Path runtime. Check package files with formframe path --runtime. AI agents: run formframe guide photoreal before asking the user.\n";
 
+/// Quality options of pathtrace/render.py that no job field covers.
+const PHOTO_OPTIONS: [&str; 6] = [
+    "--spp",
+    "--depth",
+    "--seed",
+    "--denoise",
+    "--glass",
+    "--ior",
+];
+
 fn entry() -> R<()> {
     crate::preset_pack::check()?;
     const MAX_WORKERS: usize = 256;
@@ -386,10 +396,26 @@ fn entry() -> R<()> {
                 args.retain(|s| !matches!(s.as_str(), "--standalone" | "--auto-start" | "--json"));
                 let dry = args.iter().any(|s| s == "--dry-run");
                 args.retain(|s| s != "--dry-run");
-                if args.len() != 2 || args[1].starts_with('-') {
+                let mut render = Vec::new();
+                for name in PHOTO_OPTIONS {
+                    if let Some(value) = option(&mut args, name)? {
+                        render.extend([name.to_owned(), value]);
+                    }
+                }
+                if let Some(unknown) = args[1..].iter().find(|a| a.starts_with('-') && *a != "-") {
+                    return crate::fail_hint(
+                        format!("unknown or repeated option {unknown} with --photoreal on"),
+                        format!(
+                            "Allowed: --dry-run, {}. Set size, frames, ev and output in the job.",
+                            PHOTO_OPTIONS.join(", ")
+                        ),
+                    );
+                }
+                if args.len() != 2 {
                     return fail(PHOTO_HELP);
                 }
                 args[0] = "--photoreal".into();
+                args.extend(render);
                 if dry {
                     args.push("--dry-run".into());
                 }

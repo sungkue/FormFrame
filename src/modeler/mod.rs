@@ -564,6 +564,8 @@ fn execute_script_job(job: &J, surface: Option<&std::path::Path>, images_only: b
         };
         script::eval_with_surface(&source, surface, &mut pivots)?
     };
+    let used = scene.parts.iter().map(|p| p.mat.as_str()).collect();
+    materials::override_materials(&job["materials"], &mut scene.materials, &used)?;
     let measuring = surface.is_some()
         && dry_run
         && !scene.landmarks.is_empty()
@@ -1160,6 +1162,7 @@ tube_on(target,points,r[,r_end,sink,segs,smooth,cap]). Default sink=.35.
 surface_hit(origin,dir) returns (point,normal) on --surface BASE.glb. Nonzero dir required. Miss raises an error.
 ## revolve | lathe
 revolve([(r,y),...],segs=36,angle_deg=360,axis="y",scale=(1,1,1))
+An open profile is filled to the axis. Repeat the first point at the end for a wall with a hole.
 ## patch
 patch(rows,wrap=False). rows is a rectangular grid of (x,y,z) points.
 ## loft
@@ -1199,6 +1202,7 @@ equalize_uv_density() requests cross-part UV density scaling.
 ## mat | color
 mat(mesh,name[,color,metallic,roughness,double_sided,grain,grain_scale]), color(mesh,color[,metallic,roughness,double_sided])
 Materials: {materials}
+The job's "materials" object adds emissive, alpha and other keys to these names.
 ## tag
 tag(mesh,deform,parent_bone). deform accepts "cloth", "skin", "rigid" or None.
 ## set_pivot

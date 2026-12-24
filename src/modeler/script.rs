@@ -7,6 +7,7 @@ use super::types::{
     DeformTag, Dir, FinishOp, GrooveOp, GrooveProfileKind, GrooveTarget, PartFrame, PatternMode,
     RawMesh, RegionBound, ResolvedMaterial, ShapeSpec, SinkSpec, SliceOp,
 };
+use crate::discovery::suggest;
 use crate::{J, Q, R, V};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -303,9 +304,20 @@ enum Stmt {
     Expr(Expr, usize),
 }
 
+/// Nested calls of script functions, as in job scripts. Endless recursion must be an error: a stack
+/// overflow aborts the process, and with it every other job of the daemon.
+const MAX_CALLS: usize = 200;
+/// Nested brackets and signs in one expression.
+const MAX_NEST: usize = 200;
+/// Operators in one unbracketed expression. Each one is a level of the syntax tree.
+const MAX_CHAIN: usize = 10_000;
+/// Holds `MAX_CALLS` calls of `MAX_NEST` expressions. Reserved, not committed.
+const STACK_BYTES: usize = 256 << 20;
+
 struct AstParser {
     tokens: Vec<(Tok, usize)>,
     pos: usize,
+    nest: usize,
 }
 
 impl AstParser {
@@ -590,12 +602,26 @@ impl AstParser {
     }
 
     fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, String> {
+        if self.nest >= MAX_NEST {
+            return Err(format!(
+                "line {}: expression nested deeper than {MAX_NEST}",
+                self.line()
+            ));
+        }
+        self.nest += 1;
+        let expr = self.parse_operators(min_prec);
+        self.nest -= 1;
+        expr
+    }
+
+    fn parse_operators(&mut self, min_prec: u8) -> Result<Expr, String> {
         let ln = self.line();
         let mut lhs = match self.take() {
             Tok::Num(n) => Expr::Num(n, ln),
             Tok::Str(s) => Expr::Str(s, ln),
             Tok::Sym(s) if s == "-" || s == "+" => {
-                Expr::Unary(s, Box::new(self.parse_prec(9)?), ln)
+                // As in Python, `**` binds tighter than a sign on its left: -x**2 is -(x**2).
+                Expr::Unary(s, Box::new(self.parse_prec(8)?), ln)
             }
             Tok::Sym(s) if s == "{" => {
                 let mut pairs = Vec::new();
@@ -691,8 +717,15 @@ impl AstParser {
             t => return Err(format!("line {ln}: expected expression, got {t:?}")),
         };
 
+        let mut chain = 0;
         loop {
             let opln = self.line();
+            chain += 1;
+            if chain > MAX_CHAIN {
+                return Err(format!(
+                    "line {opln}: expression longer than {MAX_CHAIN} operators"
+                ));
+            }
             if self.sym(".") {
                 let attr = self.expect_name()?;
                 lhs = Expr::Attr(Box::new(lhs), attr, opln);
@@ -1423,9 +1456,136 @@ struct Env {
     materials: BTreeMap<String, ResolvedMaterial>,
     pivot: Option<V>,
     landmarks: BTreeMap<String, V>,
+    calls: usize,
+    /// Closest known name for the error being returned.
+    did_you_mean: Option<String>,
 }
 
+/// Every built-in function and the keyword arguments it reads. `call` rejects any other keyword,
+/// so add new ones here.
+#[rustfmt::skip]
+const BUILTINS: &[(&[&str], &[&str])] = &[
+    (&["rock"], &["seed", "style"]),
+    (&["grain_uv", "bark_uv"], &["seed"]),
+    (&["box"], &["w", "h", "d", "bevel", "segs", "size"]),
+    (&["sphere"], &["scale", "r", "segs", "rings"]),
+    (&["cyl"], &["r", "h", "segs", "axis", "r_top", "r2"]),
+    (&["cone"], &["r_bottom", "h", "segs", "axis", "r", "r_top", "r2"]),
+    (&["capsule"], &["a", "b", "ra", "rb", "segs", "r"]),
+    (&["capsule_chain"], &["points", "segs", "smooth", "nodes"]),
+    (&["torus"], &["arc_deg", "r", "tube", "segs", "tube_segs", "start_deg", "center_deg", "axis", "facing"]),
+    (&["ring", "pipe"], &["r_outer", "r_inner", "h", "segs", "axis"]),
+    (&["tube"], &["points", "r", "r_end", "segs", "smooth", "cap", "path", "r_start"]),
+    (&["revolve", "lathe"], &["profile", "segs", "angle_deg", "scale", "start_deg", "center_deg", "axis", "facing"]),
+    (&["tube_on"], &["target", "points", "r", "r_end", "sink", "segs", "smooth", "cap", "on", "path", "r_start"]),
+    (&["equalize_uv_density"], &[]),
+    (&["patch"], &["rows", "wrap"]),
+    (&["loft"], &["sections", "closed_caps", "axis", "along"]),
+    (&["sweep"], &["section", "path", "scale_end", "twist_deg", "smooth", "closed_caps", "profile"]),
+    (&["extrude", "extrude2d"], &["polygon", "from_v", "to_v", "from", "to", "depth", "axis", "poly", "poly2d", "h"]),
+    (&["sin", "cos", "tan", "asin", "acos", "sqrt", "abs", "rad", "deg", "floor", "ceil", "round", "int", "float"], &["x"]),
+    (&["atan2"], &["y", "x"]),
+    (&["min", "max"], &[]),
+    (&["clamp"], &["x", "lo", "hi"]),
+    (&["lerp"], &["a", "b", "t"]),
+    (&["len"], &[]),
+    (&["enumerate"], &["start"]),
+    (&["zip"], &[]),
+    (&["range"], &["end", "start", "step"]),
+    (&["poly2d"], &[]),
+    (&["pleated2d", "pleated_circ"], &["r", "folds", "depth", "segs", "rz"]),
+    (&["circ", "circle"], &["r", "segs"]),
+    (&["ellipse"], &["rx", "rz", "segs"]),
+    (&["ngon"], &["r", "sides"]),
+    (&["rect2d"], &["w", "d", "bevel"]),
+    (&["diamond2d"], &["w", "d", "fuller", "fuller_w"]),
+    (&["move", "at", "translate"], &["x", "y", "z"]),
+    (&["rot"], &["rx", "ry", "rz"]),
+    (&["rot_x", "rot_y", "rot_z"], &["deg"]),
+    (&["aim"], &[]),
+    (&["align_ymin", "align_z0", "align_ymax", "on_top_of", "below", "center_xz"], &["z", "gap", "y"]),
+    (&["scale", "mirror_x", "mirror_z", "flip_x"], &["keep", "sx", "sy", "sz"]),
+    (&["radial"], &["n", "r", "arc_deg", "start_deg"]),
+    (&["linear_array"], &["n", "dx", "dy", "dz"]),
+    (&["grid_array"], &["nx", "nz", "dx", "dz", "centered"]),
+    (&["project_rows"], &["on", "y_from", "y_to", "rows", "spacing", "count", "sink", "stagger", "target", "angle_range"]),
+    (&["project_along"], &["curve", "on", "count", "spacing", "sink"]),
+    (&["add", "cut", "intersect"], &[]),
+    (&["blend", "smooth_union"], &["other", "r", "voxel", "b"]),
+    (&["snap_to", "on_surface"], &["target", "dir", "sink", "align_normal", "on"]),
+    (&["_sprigs"], &[]),
+    (&["union_all", "merge"], &[]),
+    (&["slice"], &["normal", "point", "cap"]),
+    (&["groove_ring"], &["y", "width", "depth", "profile", "axis"]),
+    (&["groove_line"], &["p0", "p1", "width", "depth", "profile"]),
+    (&["normals", "smooth"], &["crease_deg"]),
+    (&["mat"], &["name", "color", "metallic", "roughness", "double_sided", "grain", "srgb", "bump", "grain_scale", "bump_scale", "role"]),
+    (&["color"], &["color", "metallic", "roughness", "double_sided", "srgb"]),
+    (&["tag"], &["deform", "parent_bone"]),
+    (&["export", "part"], &["name", "mesh"]),
+    (&["hide", "del"], &[]),
+    (&["set_pivot"], &["x", "y", "z"]),
+    (&["surface_hit"], &["origin", "dir"]),
+    (&["set_landmark"], &["name", "pos"]),
+    (&["set_landmarks"], &[]),
+    (&["humanoid_landmarks"], &["H", "ground_y"]),
+];
+
+/// Names that other tools use for a built-in, too far apart for the spelling check.
+const FOREIGN_NAMES: &[(&str, &str)] = &[
+    ("cylinder", "cyl"),
+    ("rotate", "rot"),
+    ("cube", "box"),
+    ("cuboid", "box"),
+    ("union", "add"),
+    ("subtract", "cut"),
+    ("difference", "cut"),
+    ("intersection", "intersect"),
+    ("rectangle", "rect2d"),
+    ("material", "mat"),
+];
+
 impl Env {
+    fn unknown_function(&mut self, name: &str) -> String {
+        let foreign = FOREIGN_NAMES.iter().find(|row| row.0 == name);
+        self.did_you_mean = foreign.map(|row| row.1.to_owned()).or_else(|| {
+            let known = BUILTINS.iter().flat_map(|row| row.0.iter().copied());
+            // Names with a leading underscore serve the built-in generators.
+            let known = known.filter(|n| !n.starts_with('_'));
+            suggest(name, known.chain(self.funcs.keys().map(String::as_str)))
+                .first()
+                .map(ToString::to_string)
+        });
+        match &self.did_you_mean {
+            Some(near) => format!("unknown function {name:?}; did you mean {near}?"),
+            None => format!("unknown function {name:?}; run: formframe make-model spec"),
+        }
+    }
+
+    fn check_keywords(
+        &mut self,
+        name: &str,
+        given: &BTreeMap<String, Value>,
+        known: &[&str],
+    ) -> Result<(), String> {
+        let Some(bad) = given.keys().find(|k| !known.contains(&k.as_str())) else {
+            return Ok(());
+        };
+        self.did_you_mean = suggest(bad, known.iter().copied())
+            .first()
+            .map(ToString::to_string);
+        let near = self
+            .did_you_mean
+            .as_ref()
+            .map_or(String::new(), |n| format!("; did you mean {n}?"));
+        let list = if known.is_empty() {
+            "it takes no keyword arguments".to_owned()
+        } else {
+            format!("keywords: {}", known.join(", "))
+        };
+        Err(format!("{name}: unknown argument {bad:?}{near}; {list}"))
+    }
+
     fn set_var(&mut self, scopes: &mut [BTreeMap<String, Value>], name: String, val: Value) {
         if let Some(local) = scopes.last_mut() {
             local.insert(name, val);
@@ -1985,6 +2145,13 @@ impl Env {
         scopes: &mut Vec<BTreeMap<String, Value>>,
     ) -> Result<Value, String> {
         if let Some(ufn) = self.funcs.get(name).cloned() {
+            let params: Vec<&str> = ufn.params.iter().map(|p| p.0.as_str()).collect();
+            self.check_keywords(name, &k, &params)?;
+            if self.calls >= MAX_CALLS {
+                return Err(format!(
+                    "{name}: calls nested deeper than {MAX_CALLS} (endless recursion?)"
+                ));
+            }
             let mut local = BTreeMap::new();
             for (idx, (pname, def_expr)) in ufn.params.iter().enumerate() {
                 let val = if let Some(v) = k.get(pname) {
@@ -1999,11 +2166,37 @@ impl Env {
                 local.insert(pname.clone(), val);
             }
             scopes.push(local);
+            self.calls += 1;
             let res = self.exec_block(&ufn.body, scopes);
+            self.calls -= 1;
             scopes.pop();
             return Ok(res?.unwrap_or(Value::None));
         }
+        let Some((_, keywords)) = BUILTINS.iter().find(|row| row.0.contains(&name)) else {
+            return Err(self.unknown_function(name));
+        };
+        self.check_keywords(name, &k, keywords)?;
+        let out = self.call_builtin(name, a, k)?;
+        // Caught here, a non-finite size still has its line. The GLB writer only knows the vertex.
+        if let Value::Mesh(m) = &out
+            && m.mesh
+                .pos
+                .iter()
+                .any(|p| !(p.0.is_finite() && p.1.is_finite() && p.2.is_finite()))
+        {
+            return Err(format!(
+                "{name}: the mesh has a non-finite size or position (NaN or infinity)"
+            ));
+        }
+        Ok(out)
+    }
 
+    fn call_builtin(
+        &mut self,
+        name: &str,
+        a: Vec<Value>,
+        k: BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
         let arg = |n: usize, key: &str| k.get(key).or_else(|| a.get(n));
         let num = |n: usize, key: &str, default: f64| -> Result<f64, String> {
             match arg(n, key) {
@@ -2312,8 +2505,10 @@ impl Env {
                     .map(vec3)
                     .transpose()?
                     .unwrap_or(V(1.0, 1.0, 1.0));
+                // Off the axis, the repeated point marks a closed wall section: see `revolve`.
                 if angle_deg.abs() < 359.999
                     && prof.len() > 2
+                    && prof.iter().any(|p| p[0] <= 0.0)
                     && (prof[0][0] - prof.last().unwrap()[0])
                         .hypot(prof[0][1] - prof.last().unwrap()[1])
                         < 1e-8
@@ -3615,7 +3810,7 @@ impl Env {
                 }
                 Ok(Value::Dict(joints))
             }
-            _ => Err(format!("unknown function {name:?}")),
+            _ => Err(format!("{name}: built-in without an implementation")),
         }
     }
 }
@@ -3667,13 +3862,39 @@ pub(super) fn eval_with_surface(
     surface: Option<&std::path::Path>,
     pivots: &mut BTreeMap<String, V>,
 ) -> R<ScriptScene> {
+    let surface = surface.map(Surface::load).transpose()?;
+    let ctx = crate::system::worker_context();
+    // A daemon worker, or the main thread on Windows, has too little stack for deep recursion.
+    std::thread::scope(|s| {
+        let run = move || ctx.run(|| evaluate(source, surface, pivots));
+        match std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(s, run)?
+            .join()
+        {
+            Ok(scene) => scene,
+            // Callers already turn a panic into a job error.
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+fn evaluate(
+    source: &str,
+    surface: Option<Surface>,
+    pivots: &mut BTreeMap<String, V>,
+) -> R<ScriptScene> {
     let tokens = match lex(source) {
         Ok(t) => t,
         Err(e) => {
             return crate::fail_hint(e, "Check bracket matching, string quotes, and indentation.");
         }
     };
-    let mut parser = AstParser { tokens, pos: 0 };
+    let mut parser = AstParser {
+        tokens,
+        pos: 0,
+        nest: 0,
+    };
     let stmts = match parser.parse_program() {
         Ok(s) => s,
         Err(e) => {
@@ -3685,7 +3906,7 @@ pub(super) fn eval_with_surface(
     };
     let mut env = Env {
         equalize_uv_density: false,
-        surface: surface.map(Surface::load).transpose()?,
+        surface,
         globals: BTreeMap::new(),
         var_order: Vec::new(),
         explicit_parts: Vec::new(),
@@ -3693,11 +3914,14 @@ pub(super) fn eval_with_surface(
         materials: BTreeMap::new(),
         pivot: None,
         landmarks: BTreeMap::new(),
+        calls: 0,
+        did_you_mean: None,
     };
     let mut scopes = Vec::new();
     if let Err(e) = env.exec_block(&stmts, &mut scopes) {
-        return crate::fail_hint(
+        return crate::fail_heal(
             e,
+            env.did_you_mean,
             "Check function names, argument types, and mesh dimensions.",
         );
     }
@@ -3905,6 +4129,92 @@ probe = box(body.width, body.height, body.depth)
         ] {
             let err = eval_script(src).err().unwrap().to_string();
             assert!(err.contains(want), "{src:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn endless_recursion_and_deep_nesting_are_errors() {
+        let fails = |src: &str| eval_script(src).err().expect("must fail").to_string();
+        let direct = fails("def f(n):\n  return f(n+1)\nx = box(f(0),1,1)\n");
+        assert!(direct.starts_with("line ") && direct.contains("f: calls nested deeper"));
+        let mutual = "def f(n):\n  return g(n)\ndef g(n):\n  return f(n)\nx = box(f(0),1,1)\n";
+        assert!(fails(mutual).contains("endless recursion?"));
+        let nested = |n| format!("x = box({}1{},1,1)\n", "(".repeat(n), ")".repeat(n));
+        assert!(fails(&nested(100_000)).contains("nested deeper"));
+        assert!(fails(&format!("x = box({}1,1,1)", "1+".repeat(200_000))).contains("operators"));
+        // Recursion within the limit still works, also with a deep expression in each call.
+        let deep = format!(
+            "def f(n):\n  return 1 if n < 1 else {}f(n-1){}\nx = box(f(198),1,1)\n",
+            "(0+".repeat(90),
+            ")".repeat(90)
+        );
+        assert_eq!(eval_script(&deep).unwrap().parts.len(), 1);
+        assert!(eval_script(&nested(100)).is_ok());
+    }
+
+    #[test]
+    fn power_binds_tighter_than_a_sign_on_its_left() {
+        for (expr, want) in [
+            ("20+(-q**2)", 16.),
+            ("20-q**2", 16.),
+            ("20+(-q)**2", 24.),
+            ("2**-1", 0.5),
+            ("-2*-q**2", 8.),
+            ("2**3**2", 512.),
+            ("30--q**2", 34.),
+        ] {
+            let scene = eval_script(&format!("q = 2\na = box(1,{expr},1)")).unwrap();
+            let size = scene.parts[0].mesh.aabb().unwrap().size();
+            assert!((size.1 - want).abs() < 1e-9, "{expr}: {}", size.1);
+        }
+    }
+
+    #[test]
+    fn unknown_names_and_non_finite_sizes_name_the_line() {
+        for (src, want, near) in [
+            (
+                "a = cylinder(1,2)",
+                "unknown function \"cylinder\"",
+                Some("cyl"),
+            ),
+            ("a = box(1,1,1) | rotat(0,30,0)", "\"rotat\"", Some("rot")),
+            (
+                "def leaf(n):\n  return box(n,1,1)\na = leav(1)",
+                "\"leav\"",
+                Some("leaf"),
+            ),
+            ("a = box(xyzzy(3),1,1)", "make-model spec", None),
+            (
+                "a = box(1,1,1,bevell=.05)",
+                "unknown argument \"bevell\"",
+                Some("bevel"),
+            ),
+            (
+                "a = box(1,1,1) | mat(\"m\",opacity=.2)",
+                "\"opacity\"",
+                None,
+            ),
+            (
+                "a = extrude(circ(1),.2,bevel=.02)",
+                "extrude: unknown argument",
+                None,
+            ),
+            (
+                "def f(n):\n  return n\na = box(f(1,m=2),1,1)",
+                "f: unknown argument",
+                None,
+            ),
+            ("a = box((-8)**0.5,1,1)", "non-finite", None),
+        ] {
+            let error = eval_script(src).err().expect(src);
+            let error = error.downcast_ref::<crate::HintError>().unwrap();
+            assert!(
+                error.error.starts_with("line ") && error.error.contains(want),
+                "{error}"
+            );
+            if near.is_some() {
+                assert_eq!(error.did_you_mean.as_deref(), near, "{src}");
+            }
         }
     }
 

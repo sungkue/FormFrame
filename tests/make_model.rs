@@ -1585,3 +1585,91 @@ fn eval_shot_help_names_png_and_refuses_json_even_with_overwrite() {
     assert_eq!(fs::read(&existing).unwrap(), original);
     assert!(!out_glb.exists());
 }
+
+#[test]
+fn a_closed_revolve_profile_keeps_its_hole() {
+    let ring = "[(1,0),(1.2,0),(1.2,.5),(1,.5),(1,0)]";
+    let reversed = "[(1,0),(1,.5),(1.2,.5),(1.2,0),(1,0)]";
+    for (profile, angle) in [(ring, 360), (reversed, 360), (ring, 90), (reversed, 90)] {
+        let v = submit_ok(&format!(
+            r#"{{"op":"make-model","script":"a = revolve({profile},segs=32,angle_deg={angle})","dry_run":true}}"#
+        ));
+        let r = v.get("result").get("preview");
+        // Four walls of two triangles per segment, plus two square end caps on an open sweep.
+        let want = if angle == 360 {
+            4. * 2. * 32.
+        } else {
+            4. * 2. * 32. + 2. * 2.
+        };
+        assert_eq!(
+            r.get("parts").get("a").get("tris").as_f64(),
+            want,
+            "{profile} {angle}: {r:?}"
+        );
+        let alerts = format!("{:?}", r.get("alerts"));
+        for key in ["non_manifold_parts", "open_edge_parts", "inward"] {
+            assert!(!alerts.contains(key), "{profile} {angle}: {alerts}");
+        }
+    }
+}
+
+#[test]
+fn job_materials_reach_script_parts_and_unused_names_are_errors() {
+    let tmp = TempDir::new("mm_script_materials");
+    let out = tmp.path().join("a.glb");
+    let job = |materials: &str| {
+        format!(
+            r##"{{"op":"make-model","script":"a = box(1,1,1) | mat(\"lamp\",color=\"#204080\",roughness=.3)","materials":{materials},"output":{}}}"##,
+            json_quote(&out.to_string_lossy())
+        )
+    };
+    let v = submit_ok(&job(r##"{"lamp":{"emissive":"#ff0000","alpha":0.4}}"##));
+    assert!(out.is_file(), "{v:?}");
+    let glb = fs::read(&out).unwrap();
+    let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc = formframe::parse(&glb[20..20 + len]).unwrap();
+    let m = &doc["materials"].items().unwrap()[0];
+    assert_eq!(m["emissiveFactor"].numbers::<3>().unwrap(), [1., 0., 0.]);
+    let pbr = &m["pbrMetallicRoughness"];
+    let base = pbr["baseColorFactor"].numbers::<4>().unwrap();
+    // The colour and roughness of `mat()` stay: the job named neither.
+    assert!(
+        base[2] > base[1] && base[1] > base[0] && base[3] == 0.4,
+        "{base:?}"
+    );
+    assert_eq!(pbr["roughnessFactor"].f().unwrap(), 0.3);
+
+    fs::remove_file(&out).unwrap();
+    let missing = format!("{:?}", submit_err(&job(r##"{"lampp":{"color":"#fff"}}"##)));
+    assert!(
+        missing.contains("lampp") && missing.contains("Did you mean"),
+        "{missing}"
+    );
+    let bad_key = format!("{:?}", submit_err(&job(r#"{"lamp":{"nonsense":5}}"#)));
+    assert!(bad_key.contains("nonsense"), "{bad_key}");
+}
+
+#[test]
+fn a_job_can_change_only_the_grain_scale_of_a_script_material() {
+    let tmp = TempDir::new("mm_script_grain");
+    let build = |file: &str, mat: &str, materials: &str| {
+        let out = tmp.path().join(file);
+        let job = format!(
+            r#"{{"op":"make-model","script":"a = box(1,1,1) | mat(\"m\",{mat})","materials":{materials},"output":{}}}"#,
+            json_quote(&out.to_string_lossy())
+        );
+        (job, out)
+    };
+    let glb = |file: &str, mat: &str, materials: &str| {
+        let (job, out) = build(file, mat, materials);
+        submit_ok(&job);
+        fs::read(out).unwrap()
+    };
+    let wood = "grain=\\\"wood\\\"";
+    let scaled = glb("a.glb", wood, r#"{"m":{"grain_scale":5}}"#);
+    assert_ne!(scaled, glb("b.glb", wood, "{}"));
+    assert_eq!(scaled, glb("c.glb", &format!("{wood},grain_scale=5"), "{}"));
+    let (job, _) = build("d.glb", "roughness=.5", r#"{"m":{"grain_scale":5}}"#);
+    let error = format!("{:?}", submit_err(&job));
+    assert!(error.contains("this material has no grain"), "{error}");
+}

@@ -332,8 +332,11 @@ fn lamp(key: &str, color: [f64; 3]) -> Option<[f64; 3]> {
         "light" | "tube" if has("fluor") || has("fluorescent") || has("cool") => [14., 18., 21.],
         "bulb" | "전구" | "電球" => [14., 7.9, 3.9],
         "light" if has("warm") || has("pendant") || has("ceiling") => [14., 7.9, 3.9],
-        "led" | "neon" | "네온" | "ネオン" | "headlight" | "taillight" | "downlight"
-        | "spotlight" => color.map(|x| 14. * x),
+        "led" | "neon" | "네온" | "ネオン" | "headlight" | "headlamp" | "taillight"
+        | "taillamp" | "downlight" | "spotlight" => color.map(|x| 14. * x),
+        "lamp" | "light" if has("head") || has("tail") || has("brake") => color.map(|x| 14. * x),
+        // A turn signal is off unless the scene says otherwise.
+        "amber" | "yellow" if has("indicator") => return None,
         "red" | "green" | "blue" | "amber" | "yellow"
             if has("signal") || has("indicator") || has("warning") || has("led") =>
         {
@@ -503,6 +506,28 @@ fn validate_dof(j: &J, unsupported: &mut Vec<String>) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// Root fields that `render.py --photoreal` handles itself. Keep in step with its `job.pop` calls.
+fn photoreal_field(key: &str, value: &J) -> bool {
+    match key {
+        "lighting" | "ev" | "auto_exposure" | "look_preset" | "size" | "width" | "height"
+        | "fps" | "start_frame" | "end_frame" | "frame" | "output" => true,
+        "atmosphere" => matches!(value, J::Obj(_)),
+        "auto" => *value == J::Bool(true),
+        "renderer" => value.s().is_ok_and(|v| v == "gpu"),
+        _ => false,
+    }
+}
+
+/// `path_materials` for `tool describe` and `tool search`. It is not in the shot schema because the
+/// normal renderer does not read it. `overrides` below checks it.
+pub(crate) fn path_materials_schema() -> &'static J {
+    static SCHEMA: std::sync::LazyLock<J> = std::sync::LazyLock::new(|| {
+        parse(br#"{"type":"array","description":"Photoreal only (formframe shot JOB.json --photoreal on). The normal renderer rejects it and uses material_overrides. Factors for the GLB material of this exact name. List names with: formframe path --inspect JOB.json","items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{"name":{"type":"string","description":"GLB material name, exact."},"base":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Linear RGB base color factor, 0..1."},"metallic":{"type":"number","minimum":0,"maximum":1},"roughness":{"type":"number","minimum":0,"maximum":1},"emission":{"type":"array","items":{"type":"number","minimum":0},"minItems":3,"maxItems":3,"description":"Linear RGB radiance, for example [12,6,2]. Values above 1 are allowed."},"diffuse_transmission":{"type":"number","minimum":0,"maximum":1,"description":"Light passed through a thin sheet such as a leaf."}}}}"#)
+            .expect("path_materials schema")
+    });
+    &SCHEMA
 }
 
 fn validate(a: &J, root: bool, unsupported: &mut Vec<String>, prefix: &str) -> R<()> {
@@ -680,6 +705,14 @@ impl Scene<'_> {
             }
             p.metallic = rule["metallic"].opt_f(p.metallic)?;
             p.rough = rule["roughness"].opt_f(p.rough)?;
+        }
+        // The worker rejects these too, but without a name and only after the export.
+        for (field, value) in [("metallicFactor", p.metallic), ("roughnessFactor", p.rough)] {
+            if !(0.0..=1.0).contains(&value) {
+                return fail(&format!(
+                    "path: material '{name}': {field} {value} is outside 0..1"
+                ));
+            }
         }
         for f in [
             p.factor[0],
@@ -937,6 +970,17 @@ fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &
     let j = parse(&crate::buffers::read_file(job, budget as u64)?)?;
     let mut unsupported = Vec::new();
     validate(&j, true, &mut unsupported, "")?;
+    // `--photoreal on` takes these off before the export. Inspection reads the job as written.
+    let mut photoreal_fields = Vec::new();
+    if out.is_none() {
+        unsupported.retain(|field| {
+            let handled = photoreal_field(field, &j[field.as_str()]);
+            if handled {
+                photoreal_fields.push(field.clone());
+            }
+            !handled
+        });
+    }
     validate_dof(&j, &mut unsupported)?;
     for (i, a) in j["actors"].list()?.iter().enumerate() {
         validate(a, false, &mut unsupported, &format!("actors[{i}]."))?;
@@ -1087,8 +1131,6 @@ fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &
         scene.terrain(&cfg, &built)?;
         ground = Some((cfg, built));
     }
-    // ff-path never runs system::init. Give all groups together what a default Core job gets.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut prototypes = HashMap::new();
     let groups = parse_instance_groups(
         &surroundings,
@@ -1102,7 +1144,7 @@ fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &
             prototypes.insert(path.to_owned(), Arc::clone(&model));
             Ok(model)
         },
-        crate::system::compute_mem_budget(threads, None).max(budget),
+        budget,
         &mut 0,
     )?;
     scene.warnings.extend(ext_warnings);
@@ -1112,6 +1154,22 @@ fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &
             "path: unsupported glTF extensions {}",
             list.join(", ")
         ));
+    }
+    for (i, group) in j["instances"].list()?.iter().enumerate() {
+        let ignored: Vec<&str> = [
+            ("wind_sway", group["wind_sway"].opt_f(0.)? != 0.),
+            ("cast_shadows", group["cast_shadows"] == J::Bool(false)),
+            ("crown_shadow", group["crown_shadow"] == J::Bool(true)),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect();
+        if !ignored.is_empty() {
+            scene.warnings.push(format!(
+                "path: instances[{i}]: {} not supported in photoreal renders. Plants stay still and always cast shadows",
+                ignored.join(", ")
+            ));
+        }
     }
     let static_ir = crate::shot::StaticSceneIR::from_static_parts(
         static_actors,
@@ -1216,6 +1274,10 @@ fn write_scene_inner(job: &Path, out: Option<&Path>, time_s: f64, extra_times: &
                 })),
             ),
         ]);
+        if !photoreal_fields.is_empty() {
+            summary["photoreal_fields"] = arr(photoreal_fields.iter().map(|s| st(s)));
+            summary["command"] = st("formframe shot JOB.json --photoreal on");
+        }
         if !supported {
             summary["fallback"] = st("formframe shot JOB.json --photoreal off");
         }
@@ -1588,6 +1650,41 @@ fn animated_clip_exports_distinct_vertices_over_time() {
 }
 
 #[test]
+fn generated_cars_light_at_night_except_their_turn_signals() {
+    let on = |name: &str| lamp(&material_key(name), [1., 0.5, 0.25]);
+    for name in ["beam_headlamp", "car_tail_lamp", "Brake.Light", "headlight"] {
+        assert_eq!(on(name), Some([14., 7., 3.5]), "{name}");
+    }
+    for name in ["car_indicator_amber", "headlamp_housing", "tail_lamp_off"] {
+        assert_eq!(on(name), None, "{name}");
+    }
+    assert!(on("signal_amber").is_some() && on("indicator_green").is_some());
+}
+
+#[test]
+fn material_factors_outside_gltf_ranges_name_the_material() {
+    let paint = |metallic, rough| GpuPaintDesc {
+        metallic,
+        rough,
+        ..Default::default()
+    };
+    let mut scene = Scene::default();
+    let mut add = |p| scene.material("gear_7", p, None, [-1; 4], [1.; 3]);
+    assert!(add(paint(0., 1.)).is_ok());
+    let e = add(paint(0., 1.3)).unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "path: material 'gear_7': roughnessFactor 1.3 is outside 0..1"
+    );
+    assert!(
+        add(paint(-0.1, 1.))
+            .unwrap_err()
+            .to_string()
+            .contains("metallicFactor")
+    );
+}
+
+#[test]
 fn path_overrides_validate_types_and_ranges() {
     let valid=parse(br#"{"path_materials":[{"name":"Lamp","emission":[5,0,2],"base":[1,0,0],"metallic":0,"roughness":1}]}"#).unwrap();
     assert_eq!(overrides(&valid).unwrap().len(), 1);
@@ -1723,6 +1820,13 @@ pub(crate) fn command(args: &[String]) -> R<()> {
         .status();
     match status {
         Ok(s) if s.success() => (),
+        // The message above names the bad input. The installation is fine.
+        Ok(s) if s.code() == Some(2) => {
+            return crate::fail_hint(
+                "path: the request was rejected, see the message above",
+                "Fix the named input, then check it with formframe shot JOB.json --photoreal on --dry-run.",
+            );
+        }
         Ok(s) => {
             return crate::fail_hint(
                 format!("path rendering failed; no preview substituted ({s})"),

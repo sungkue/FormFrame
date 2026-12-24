@@ -550,6 +550,13 @@ pub const SELF_HEALING_ALIASES: &[SelfHealAlias] = &[
     },
     // Photoreal CLI flags (non-JSON target)
     SelfHealAlias {
+        alias: "path_materials",
+        op: Some("shot"),
+        target: "--photoreal on",
+        snippet: "formframe shot JOB.json --photoreal on",
+        note: "path_materials is read only by photoreal renders. For the normal renderer use material_overrides.",
+    },
+    SelfHealAlias {
         alias: "photoreal",
         op: Some("shot"),
         target: "--photoreal on",

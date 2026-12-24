@@ -2,6 +2,32 @@
 
 All notable changes to **FormFrame** are documented in this file.
 
+## [Unreleased] - 2026-12-23
+
+### Fixed — Modeling scripts
+- **Behavior change:** `-x**2` is `-(x**2)`, as in Python. It was `(-x)**2`.
+- **Behavior change:** an unknown keyword argument is an error that names the closest one. It was ignored.
+- **Behavior change:** the job's `materials` apply to script materials of the same name (emissive, alpha and the other keys). A name no part uses is an error.
+- Endless recursion and very deep expressions are errors with a line number. They aborted the process and the daemon with it.
+- `revolve` with a profile that ends at its first point keeps its hole. It was filled to the axis with non-manifold edges.
+- A bright colour with a photo `role` keeps its hue instead of clipping to grey.
+- An unknown function names the closest one. A non-finite size names its line.
+
+### Fixed — Photoreal
+- `path --inspect` accepts every field that `shot --photoreal on` handles and lists them in `photoreal_fields`.
+- **Behavior change:** the sky darkens into night while the sun sinks from 0 to -18 degrees. It returned to a day sky.
+- **Behavior change:** `atmosphere.haze_density` and `render.py --medium` set the air. Both were ignored.
+- `headlamp` and `tail_lamp` materials light at night. Amber turn signals no longer do.
+- Rejected input keeps its message for models with clips and no longer blames the installation. Out-of-range roughness and metallic factors name the material.
+- `shot --photoreal on` accepts `--spp`, `--depth`, `--seed`, `--denoise`, `--glass` and `--ior`, and names an option it does not know.
+- `wind_sway`, `cast_shadows` and `crown_shadow` on instances give a warning.
+- The exporter follows `FORMFRAME_MEM_MB`, and the texture budget error gives the total.
+- `tool describe`, `tool search` and the normal renderer's error explain `path_materials`.
+- Export time of morph clips follows the active targets, not all of them. The Python side reserves less memory on PCs with many cores.
+
+### Fixed — CLI
+- A reader that closes the output pipe early (`head`, `Select-Object -First`) no longer turns a finished job into exit code 101.
+
 ## [Unreleased] - 2026-12-22
 
 ### Changed — Guide by topic

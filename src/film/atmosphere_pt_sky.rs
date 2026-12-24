@@ -134,7 +134,8 @@ fn cumulus_profile(y: f32) -> f32 {
 }
 
 /// CPU port of `vol_sky_bake_fs` (gpu/shaders.rs) with `u_cloud_detail` on, the cinematic
-/// profile. Constants and order follow the shader; change both together.
+/// profile. Constants and order follow the shader; change both together. Twilight differs: the shader
+/// keeps a day sky under a sun that has set, here it darkens into `NIGHT`.
 struct Sky {
     atmo: AtmosphereConfig,
     /// World x, altitude, world z in metres.
@@ -165,6 +166,15 @@ impl Sky {
                 Vec::new()
             },
             atmo,
+        }
+    }
+
+    /// Share of daylight left: 1 with the sun up, 0 from 18 degrees below the horizon.
+    fn daylight(&self) -> f32 {
+        if self.night {
+            0.
+        } else {
+            cloud_smooth(-0.309, 0., self.atmo.sun_dir[1])
         }
     }
 
@@ -366,29 +376,33 @@ impl Sky {
     /// Linear radiance along the unit ray `rd`, and the share of light the cumulus layer passes.
     /// `jitter` is the shader's `gl_FragCoord`.
     fn radiance(&self, rd: [f32; 3], jitter: [f32; 2]) -> ([f32; 3], f32) {
-        let (sd, sc, eye) = (self.atmo.sun_dir, self.sun, self.origin);
+        let (sd, eye, day) = (self.atmo.sun_dir, self.origin, self.daylight());
+        let sc = self.sun.map(|c| c * day);
         let cloud_storm = self.atmo.clouds.map_or(0., |c| c.storm);
         let storm = cloud_storm * ((2600. - eye[1]) / 1400.).clamp(0., 1.);
         let rayleigh = (-eye[1] / 8000.).exp();
         let mie_density = (-eye[1] / 1200.).exp();
         let cos_t = (rd[0] * sd[0] + rd[1] * sd[1] + rd[2] * sd[2]).clamp(-1., 1.);
         let zenith_t = rd[1].clamp(0., 1.).powf(0.45);
-        let dusk = if self.night {
+        let low_sun = if self.night {
             0.
         } else {
-            (1. - cloud_smooth(0.02, 0.36, sd[1])) * cloud_smooth(-0.18, 0., sd[1]) * rayleigh
+            (1. - cloud_smooth(0.02, 0.36, sd[1])) * rayleigh
         };
-        let (haze, zenith, mut sky) = if self.night {
-            let at = |y: f32| NIGHT.map(|c| c * (0.27 + 1.65 * (-5. * y).exp()));
-            (at(0.), at(1.), at(rd[1].max(0.)))
+        let dusk = low_sun * cloud_smooth(-0.18, 0., sd[1]);
+        let night_at = |y: f32| NIGHT.map(|c| c * (0.27 + 1.65 * (-5. * y).exp()));
+        let night = (night_at(0.), night_at(1.), night_at(rd[1].max(0.)));
+        let (haze, zenith, mut sky) = if day == 0. {
+            night
         } else {
+            let sc = self.sun;
             let haze = directional_haze_color(rd, sd, sc);
             let zenith = [
                 0.14 * (1. - storm * 0.45),
                 0.26 * (1. - storm * 0.42),
                 0.52 * (1. - storm * 0.30),
             ];
-            let cool = dusk * cloud_smooth(0., 0.68, rd[1]);
+            let cool = low_sun * cloud_smooth(0., 0.68, rd[1]);
             let band = dusk * cos_t.max(0.).powi(2) * (-(rd[1] - sd[1]).abs() * 4.5).exp();
             let mie = (phase(cos_t, 0.72) * 0.65 + phase(cos_t, 0.96) * 0.35)
                 * 0.75
@@ -403,7 +417,12 @@ impl Sky {
                 ) * mix(1., [0.29, 0.46, 0.72][k], cool)
                     + sc[k] * (band * [0.92, 0.16, 0.09][k] + mie + disc)
             });
-            (haze, zenith, sky)
+            let blend = |a: [f32; 3], b: [f32; 3]| from_fn(|k| mix(a[k], b[k], day));
+            (
+                blend(night.0, haze),
+                blend(night.1, zenith),
+                blend(night.2, sky),
+            )
         };
         // Shader peak. The clamp also drops negative light from out-of-range cloud settings.
         let capped = |sky| clamp_lum(sky, 14.).map(|v| v.clamp(0., 14.));
@@ -411,7 +430,7 @@ impl Sky {
             return (capped(sky), 1.);
         };
         // Core's cloud fill light is daytime skylight.
-        let skylight = if self.night { NIGHT } else { [1.; 3] };
+        let skylight: [f32; 3] = NIGHT.map(|c| mix(c, 1., day));
         let deck = |height: f32| Some((height - eye[1]) / rd[1]).filter(|t| *t > 0.);
 
         if c.cirrus > 0.01
@@ -466,11 +485,7 @@ impl Sky {
                     continue;
                 }
                 // Without a sun there is no beam to shadow.
-                let tau = if self.night {
-                    0.
-                } else {
-                    self.sun_depth(&c, p)
-                };
+                let tau = if day == 0. { 0. } else { self.sun_depth(&c, p) };
                 let h = cumulus_height(p[1]);
                 let (lobe, iso) = (0.62 + 0.95 * wrap, 0.80 + 0.30 * h);
                 let (mut scatter, mut oa, mut ob, mut oc) = (0f32, 1f32, 1.32f32, 1f32);
@@ -544,6 +559,26 @@ mod sky_tests {
         let v = sd[1].acos() / PI;
         assert!(((peak % w) as f32 + 0.5 - u * w as f32).abs() <= 1.);
         assert!(((peak / w) as f32 + 0.5 - v * h as f32).abs() <= 1.);
+    }
+
+    #[test]
+    fn the_sky_darkens_into_night_as_the_sun_sinks() {
+        let up = |elevation: f64, rd: [f32; 3]| {
+            let a = atmo(&format!(r#"{{"sun_elevation_deg":{elevation}}}"#));
+            let c = Sky::new(a, [0.; 3], 0., false).radiance(rd, [0.5; 2]).0;
+            0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        };
+        for rd in [[0., 1., 0.], [0.6, 0.8, 0.], [0., 0.1, -0.995]] {
+            let steps: Vec<f32> = (0..=45).map(|e| up(f64::from(-e), rd)).collect();
+            for (e, pair) in steps.windows(2).enumerate() {
+                assert!(pair[1] <= pair[0] * 1.0001, "{rd:?} -{e}: {pair:?}");
+            }
+        }
+        let night = Sky::new(atmo(r#"{"sun_elevation_deg":-40}"#), [0.; 3], 0., true);
+        let zenith = night.radiance([0., 1., 0.], [0.5; 2]).0;
+        let deep = Sky::new(atmo(r#"{"sun_elevation_deg":-40}"#), [0.; 3], 0., false);
+        assert_eq!(deep.radiance([0., 1., 0.], [0.5; 2]).0, zenith);
+        assert!(up(-40., [0., 1., 0.]) < 0.2 * up(3., [0., 1., 0.]));
     }
 
     #[test]
