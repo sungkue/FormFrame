@@ -21,6 +21,7 @@
 | [pathtrace/README.md](../pathtrace/README.md) | Job authors & Maintainers | Optional photoreal Path runtime: workflow, builds, movie output, limits |
 | [AGENTS.md](../AGENTS.md) | AI Agents | First-task router (photoreal setup order, goal-to-op table, dry-run/recommendation rules, pointers to `CLI.md`/`GUIDE.md`; `CLAUDE.md` delegates via `@AGENTS.md`) |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, structure audit, staged refactoring and expansion design |
+| [엔진 원칙](ENGINE_PRINCIPLES.md) | Maintainers & AI agents changing physics (한국어) | 물리를 고칠 때의 원칙, 넣어도 되는 것, 고치는 순서, 합치기 전 확인 |
 | [측정 사전](measurements.md) | AI operators (한국어) | 결과 경로, 측정 조건과 단위, 누락 사유, 보존된 결과 조회 및 대조 사례 |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero external `crates.io` crates & clean-room code purity rules, verification workflow, CLA requirement |
 | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | `AGPL-3.0-or-later` / Commercial dual-license core, zero external `crates.io` deps, in-tree `mjcore` MIT & CC0/CC-BY-4.0 asset credits, and subprocess isolation (FFmpeg, optional Instant Meshes, NeDO, `pathtrace`) |

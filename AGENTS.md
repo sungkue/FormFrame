@@ -59,6 +59,7 @@ Photoreal: formframe shot JOB.json --photoreal on (static or clip-animated GLB +
 
 ## 엔진 유지보수 원칙
 
+- **물리를 고치거나 더하기 전에 [엔진 원칙](docs/ENGINE_PRINCIPLES.md)을 읽고 따른다.** 결과는 물리 법칙과 실제 재료 값에서만 나온다. 땜질, 임의 상한, 손으로 맞춘 계수, 정해 둔 흐름을 넣지 않고 원인을 고친다.
 - Cargo 의존성 0개와 단일 패키지를 유지한다. 외부 도구는 서브프로세스·IPC로만 연결한다.
 - 연산자와 필드는 `src/spec/`의 `OpSpec`에서 정의하고 스키마·문서·CLI 검색 결과를 함께 검증한다. 자동 생성 구간은 직접 편집하지 않는다.
 - 렌더러는 `FrameIR`·`DualClock`을 공유하고 지원 여부는 `BackendCaps`에서 판단한다. CPU 출력은 1·4스레드 간 SHA-256이 같아야 한다.
